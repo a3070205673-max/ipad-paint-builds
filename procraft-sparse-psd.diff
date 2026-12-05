@@ -1,0 +1,145 @@
+diff --git a/crates/core/src/project.rs b/crates/core/src/project.rs
+index 1e26bae..1bff5ab 100644
+--- a/crates/core/src/project.rs
++++ b/crates/core/src/project.rs
+@@ -3339,7 +3339,7 @@ pub fn import_psd(path: String, dir: String, name: String) -> PsdOutcome {
+             return PsdOutcome::Unreadable;
+         }
+     };
+-    let art = match psd::open(&file) {
++    let art = match psd::open_with_layer_cache(&file, crate::layers::resident_budget()) {
+         Ok(a) => a,
+         Err(PsdError::TooManyLayers(most)) => {
+             return PsdOutcome::TooManyLayers { most: u32::try_from(most).unwrap_or(u32::MAX) };
+diff --git a/crates/engine/src/psd.rs b/crates/engine/src/psd.rs
+index c7166a4..3d83894 100644
+--- a/crates/engine/src/psd.rs
++++ b/crates/engine/src/psd.rs
+@@ -279,6 +279,12 @@ impl<S: Source + ?Sized> PsdArtwork<'_, S> {
+ 
+ /// Opens a PSD or PSB from `src`: its document, its layers' pixels read as they are asked for.
+ pub fn open<S: Source + ?Sized>(src: &S) -> Result<PsdArtwork<'_, S>, PsdError> {
++    open_with_layer_cache(src, 0)
++}
++
++/// Opens for a canvas that can park inactive GPU textures as compressed painted rectangles.
++/// Passing zero keeps the full-canvas-per-layer check for renderers without this cache.
++pub fn open_with_layer_cache<S: Source + ?Sized>(src: &S, cache_bytes: u64) -> Result<PsdArtwork<'_, S>, PsdError> {
+     let psd = parse(src)?;
+     let (w, h) = (psd.format.width, psd.format.height);
+     // a canvas this device can't hold (its sides, or not one layer's worth of memory for it) is
+@@ -287,22 +293,55 @@ pub fn open<S: Source + ?Sized>(src: &S) -> Result<PsdArtwork<'_, S>, PsdError>
+     if w > most || h > most || layer_room_for(w, h) == 0 {
+         return Err(PsdError::TooLarge);
+     }
+-    open_within(psd, layer_cap_for(w, h))
++    open_within(psd, layer_cap_for(w, h), cache_bytes)
++}
++
++fn fits_parked_layers<S: Source + ?Sized>(
++    psd: &Parsed<'_, S>, pixels: &[(LayerId, Pixels)], cap: usize, cache_bytes: u64, omit_possible_background: bool,
++) -> bool {
++    if cache_bytes == 0 {
++        return false;
++    }
++    let canvas = u64::from(psd.format.width) * u64::from(psd.format.height) * 4;
++    // The ordinary cap already reserves four canvas buffers. Also leave the resident cache
++    // and two full-sized buffers for decoding/uploading, even for very small painted regions.
++    let mut remaining = (cap as u64 * canvas).saturating_sub(cache_bytes).saturating_sub(2 * canvas);
++    let mut count = 0;
++    for (_, source) in pixels {
++        if omit_possible_background && matches!(source, Pixels::Record(0)) {
++            continue;
++        }
++        count += 1;
++        if count > crate::document::MOST_LAYERS {
++            return false;
++        }
++        let bytes = match source {
++            Pixels::Record(i) => psd.records.get(*i).and_then(|record| record.window(&psd.format))
++                .map_or(canvas, |win| win.width() as u64 * win.height() as u64 * 4),
++            // Masks can be opaque outside their PSD record. The merged fallback is full size.
++            Pixels::Mask(_) | Pixels::Flat => canvas,
++        };
++        // No compression savings assumed. Allow for expansion, two 192px RGBA previews,
++        // their allocations and the layer record.
++        let charge = bytes + bytes.div_ceil(128) + (512 << 10);
++        let Some(rest) = remaining.checked_sub(charge) else { return false };
++        remaining = rest;
++    }
++    true
+ }
+ 
+-/// [`open`] past the device's checks: `cap` layers with pixels at most, or none of it comes in.
+-fn open_within<S: Source + ?Sized>(psd: Parsed<'_, S>, cap: usize) -> Result<PsdArtwork<'_, S>, PsdError> {
++fn open_within<S: Source + ?Sized>(psd: Parsed<'_, S>, cap: usize, cache_bytes: u64) -> Result<PsdArtwork<'_, S>, PsdError> {
+     let f = psd.format;
+     let (w, h) = (f.width, f.height);
+     // too many layers: the whole file turned away (a bottom layer that is the background doesn't
+     // count, so only that one is looked at before)
+-    let counted = plan(&psd.records, &f, false).pixels.len();
+-    if counted > cap.saturating_add(1) {
++    let initial = plan(&psd.records, &f, false);
++    if initial.pixels.len() > cap.saturating_add(1) && !fits_parked_layers(&psd, &initial.pixels, cap, cache_bytes, true) {
+         return Err(PsdError::TooManyLayers(cap));
+     }
+     let background = psd.records.first().and_then(|r| psd.uniform(r));
+-    let mut made = plan(&psd.records, &f, background.is_some());
+-    if made.pixels.len() > cap {
++    let mut made = if background.is_some() { plan(&psd.records, &f, true) } else { initial };
++    if made.pixels.len() > cap && !fits_parked_layers(&psd, &made.pixels, cap, cache_bytes, false) {
+         return Err(PsdError::TooManyLayers(cap));
+     }
+     // nothing to bring, or the records unread: the flattened picture
+diff --git a/crates/engine/src/psd/tests.rs b/crates/engine/src/psd/tests.rs
+index 1c22fd2..1d50e1d 100644
+--- a/crates/engine/src/psd/tests.rs
++++ b/crates/engine/src/psd/tests.rs
+@@ -1019,7 +1019,7 @@ fn past_the_layer_cap_the_whole_file_is_turned_away() {
+     // five with pixels: the base, three layers and a mask; four when the base is the background
+     for (bottom, count) in [(two, 5), (plain, 4)] {
+         let bytes = raw_psd(w, h, &records(bottom), [0; 4]);
+-        let opened = |cap: usize| open_within(parse(bytes.as_slice()).unwrap(), cap).map(|a| a.document);
++        let opened = |cap: usize| open_within(parse(bytes.as_slice()).unwrap(), cap, 0).map(|a| a.document);
+         let doc = opened(count).unwrap();
+         assert_eq!(doc.pixel_layer_ids().count(), count);
+         assert_eq!(opened(count - 1).err(), Some(PsdError::TooManyLayers(count - 1)));
+@@ -1027,6 +1027,38 @@ fn past_the_layer_cap_the_whole_file_is_turned_away() {
+     }
+ }
+ 
++#[test]
++fn parked_sparse_psd_preserves_layers_beyond_the_full_canvas_cap() {
++    let (w, h) = (512, 512);
++    let records: Vec<_> = (1..=32).map(|n| {
++        Raw { rect: [n, n, n + 1, n + 1], name: "Motif", ..Raw::default() }.filled([n as u8, 80, 160, 255])
++    }).collect();
++    let bytes = raw_psd(w, h, &records, [0; 4]);
++    let open_file = |cache| open_within(parse(bytes.as_slice()).unwrap(), 25, cache);
++    assert_eq!(open_file(0).err(), Some(PsdError::TooManyLayers(25)));
++    assert_eq!(open_file(25 << 20).err(), Some(PsdError::TooManyLayers(25)));
++    let art = open_file(2 << 20).unwrap();
++    assert_eq!(art.document.layers().len(), 32);
++    let ids = art.layers_with_pixels();
++    assert_eq!(ids.len(), 32);
++    for (i, id) in ids.into_iter().enumerate() {
++        let rgba = art.pixels(id).unwrap();
++        let n = i + 1;
++        let offset = (n * w as usize + n) * 4;
++        assert_eq!(&rgba[offset..offset + 4], &[n as u8, 80, 160, 255]);
++        assert_eq!(&rgba[..4], &[0; 4]);
++    }
++}
++
++#[test]
++fn parked_sparse_psd_still_limits_full_canvas_layers() {
++    let records: Vec<_> = (0..27).map(|n| {
++        Raw { rect: [0, 0, 32, 32], ..Raw::default() }.filled([n, 70, 95, 255])
++    }).collect();
++    let bytes = raw_psd(32, 32, &records, [255; 4]);
++    assert_eq!(open_within(parse(bytes.as_slice()).unwrap(), 25, 4096).err(), Some(PsdError::TooManyLayers(25)));
++}
++
+ #[test]
+ fn a_canvas_no_device_holds_is_turned_away_before_anything_is_read() {
+     // a few bytes saying a canvas of a gigabyte a layer: turned away, nothing made for it

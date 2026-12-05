@@ -84,11 +84,19 @@ jobs:
           repository: lashmanRB/procraft
           ref: 9e49109786df5f56dc42aac869bf48be984460ed
           persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: build-recipe
+          persist-credentials: false
+      - name: Apply the sparse PSD import change
+        run: git apply build-recipe/procraft-sparse-psd.diff
       - name: Prepare the build tools
         run: |
           rustup toolchain install 1.99.0 --profile minimal --target aarch64-apple-ios
           rustup override set 1.99.0
           brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+      - name: Test sparse PSD import and the dense-layer limit
+        run: cargo test --locked -p procraft-engine --lib psd::tests
       - name: Build and verify the Chinese resources
         run: |
           bash ios/build-ipa.sh
