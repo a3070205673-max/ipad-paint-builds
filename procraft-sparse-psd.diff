@@ -170,10 +170,37 @@ index 0fd0e13..371380b 100644
              .unwrap_or(0);
          if id != 0 {
 diff --git a/crates/core/src/project.rs b/crates/core/src/project.rs
-index 1e26bae..1bff5ab 100644
+index 1e26bae..b92ef4c 100644
 --- a/crates/core/src/project.rs
 +++ b/crates/core/src/project.rs
-@@ -3339,7 +3339,7 @@ pub fn import_psd(path: String, dir: String, name: String) -> PsdOutcome {
+@@ -19,6 +19,7 @@ use procraft_engine::document::{BlendMode, Document, LayerId, LayerKind};
+ use procraft_engine::formats::{self, PsdKind, PsdLayer};
+ 
+ use crate::{CanvasSession, MobileError};
++mod preserved_psd;
+ 
+ /// The gallery thumbnail's longest side, pixels.
+ pub const THUMBNAIL_SIDE: u32 = 512;
+@@ -3332,14 +3333,25 @@ const PACKAGE_PREVIEW: &str = "QuickLook/Thumbnail.png";
+ #[uniffi::export]
+ pub fn import_psd(path: String, dir: String, name: String) -> PsdOutcome {
+     use procraft_engine::psd::{self, FileSource, PsdError};
+-    let file = match FileSource::open(Path::new(&path)) {
++    if Path::new(&dir).join("artwork.json").exists() { return PsdOutcome::Unreadable; }
++    let importing = crate::gallery::Importing::begin(Path::new(&dir));
++    let original = Path::new(&dir).join("photoshop-source.psd");
++    // Import from this exact snapshot. An external File Provider may replace the picked file.
++    let snapshot = write_atomically(&original, |to| {
++        fs::copy(&path, to).map(|_| ()).map_err(|e| file_error("copying the original PSD", e))
++    });
++    if let Err(e) = snapshot {
++        log::error!("retaining the original PSD: {e}");
++        return PsdOutcome::Unreadable;
++    }
++    let file = match FileSource::open(&original) {
+         Ok(f) => f,
+         Err(e) => {
+             log::error!("opening a PSD: {e}");
              return PsdOutcome::Unreadable;
          }
      };
@@ -182,6 +209,146 @@ index 1e26bae..1bff5ab 100644
          Ok(a) => a,
          Err(PsdError::TooManyLayers(most)) => {
              return PsdOutcome::TooManyLayers { most: u32::try_from(most).unwrap_or(u32::MAX) };
+@@ -3361,7 +3373,6 @@ pub fn import_psd(path: String, dir: String, name: String) -> PsdOutcome {
+         art.document.layers().len()
+     );
+     // the folder isn't an artwork until it is whole (taken away if the app stops meanwhile)
+-    let importing = crate::gallery::Importing::begin(Path::new(&dir));
+     match write_psd_artwork(&art, Path::new(&dir), name) {
+         Ok(()) => {
+             importing.done();
+@@ -3410,6 +3421,7 @@ fn write_psd_artwork<S: procraft_engine::psd::Source + ?Sized>(
+     // the document last, its layers the files just written
+     let name = if name.trim().is_empty() { "Untitled Artwork".to_owned() } else { name };
+     let session = CanvasSession::with_document(art.document.clone(), name, Vec::new());
++    preserved_psd::remember(art, dir)?;
+     session.shared.lock().pending_pixels = files;
+     session.save(dir.to_string_lossy().into_owned())
+ }
+diff --git a/crates/core/src/project/preserved_psd.rs b/crates/core/src/project/preserved_psd.rs
+new file mode 100644
+index 0000000..2c770be
+--- /dev/null
++++ b/crates/core/src/project/preserved_psd.rs
+@@ -0,0 +1,118 @@
++use super::*;
++use procraft_engine::psd::{FileSource, PsdArtwork, Source, preserve};
++use std::collections::{BTreeMap, BTreeSet};
++use std::io::{self, Read};
++
++const BASE: &str = "photoshop-baseline";
++
++#[derive(serde::Serialize, serde::Deserialize)]
++struct Baseline {
++    document: Document,
++    // IDs from this import refer to original records by index, even for identical layer names.
++    records: BTreeMap<u64, Option<usize>>,
++    present: BTreeSet<u64>,
++    salvaged: bool,
++}
++
++pub(super) fn remember<S: Source + ?Sized>(art: &PsdArtwork<'_, S>, dir: &Path) -> Result<(), MobileError> {
++    let base = dir.join(BASE);
++    fs::create_dir_all(&base).map_err(problem)?;
++    let mut manifest = Baseline {
++        document: art.document.clone(), records: BTreeMap::new(), present: BTreeSet::new(), salvaged: art.salvaged,
++    };
++    for l in art.document.layers().iter().filter(|l| l.kind != LayerKind::Group) {
++        manifest.records.insert(l.id.0, art.source_record(l.id));
++        let source=layer_path(dir,l.id);
++        if source.try_exists().map_err(problem)? {
++            let dest=base.join(format!("{}.png",l.id.0));
++            // ProCraft saves PNGs by rename. This inode remains the immutable import version.
++            if fs::hard_link(&source,&dest).is_err() { fs::copy(&source,&dest).map_err(problem)?; }
++            manifest.present.insert(l.id.0);
++        }
++    }
++    let bytes=serde_json::to_vec(&manifest).map_err(problem)?;
++    write_atomically(&base.join("index.json"), |p| crate::storage::write(p,&bytes).map_err(problem))
++}
++
++fn problem(e: impl std::fmt::Display) -> MobileError { file_error("PSD", e) }
++
++fn same_file_bytes(a:&Path,b:&Path) -> io::Result<bool> {
++    let (mut a,mut b)=(fs::File::open(a)?,fs::File::open(b)?);
++    let (ma,mb)=(a.metadata()?,b.metadata()?);
++    if ma.len()!=mb.len() { return Ok(false); }
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::MetadataExt;
++        if ma.ino()==mb.ino() && ma.dev()==mb.dev() {return Ok(true);}
++    }
++    let (mut left,mut right)=(vec![0;65536],vec![0;65536]);
++    let mut remaining=ma.len();
++    while remaining>0 {
++        let n=remaining.min(left.len() as u64) as usize;
++        a.read_exact(&mut left[..n])?;
++        b.read_exact(&mut right[..n])?;
++        if left[..n]!=right[..n] { return Ok(false); }
++        remaining-=n as u64;
++    }
++    Ok(true)
++}
++
++fn same_structure(original:&Document, current:&Document) -> bool {
++    original.width()==current.width() && original.height()==current.height() && original.dpi==current.dpi
++        && original.background==current.background && original.background_visible==current.background_visible
++        && original.profile==current.profile && original.icc==current.icc && current.solo.is_none()
++        && original.layers().len()==current.layers().len()
++        && original.layers().iter().zip(current.layers()).all(|(old,new)| {
++            let mut old=old.clone();
++            old.collapsed=new.collapsed; // opening a group in the panel only changes its disclosure
++            &old==new
++        })
++}
++
++#[uniffi::export]
++impl CanvasSession {
++    /// Photoshop's original layer records with edits to existing raster layers only.
++    pub fn export_original_psd(&self, dir:String, path:String) -> Result<(),MobileError> {
++        let run=self.begin_export("Photoshop PSD");
++        let result=(|| {
++            let dir=Path::new(&dir);
++            let base=dir.join(BASE);
++            let bytes=fs::read(base.join("index.json")).map_err(|_|problem("请在此版本中重新导入原 PSD，再使用保真导出。"))?;
++            let original:Baseline=serde_json::from_slice(&bytes).map_err(problem)?;
++            if original.salvaged {return Err(problem("原 PSD 的图层记录不完整。"));}
++            let (image,edits)=self.picture(&run)?;
++            if !same_structure(&original.document,&image.doc) {
++                return Err(problem("此导出支持在原有像素层上绘画。请撤销对图层结构、属性或画布的更改。"));
++            }
++            self.save_into(dir)?;
++            // A concurrent autosave cannot change these files during the export.
++            let _saving=self.shared.saving.lock().unwrap_or_else(|e|e.into_inner());
++            let mut changed=BTreeMap::new();
++            for (&id,record) in &original.records {
++                run.check()?;
++                let file=layer_path(dir,LayerId(id));
++                let different=if original.present.contains(&id) {
++                    !same_file_bytes(&base.join(format!("{id}.png")), &file).map_err(problem)?
++                } else { file.try_exists().map_err(problem)? };
++                if different {
++                    let index=record.ok_or_else(||problem("修改的蒙版或特殊图层暂不支持保真回写。"))?;
++                    changed.insert(index,file);
++                }
++            }
++            let source=FileSource::open(&dir.join("photoshop-source.psd")).map_err(problem)?;
++            let indices=changed.keys().copied().collect();
++            run.stage("writing the file","")?;
++            write_file_atomically(Path::new(&path), |out| {
++                preserve::write(&source,out,&indices,|i|{
++                    run.check().map_err(io::Error::other)?;
++                    let file=changed.get(&i).ok_or_else(||io::Error::other("missing layer"))?;
++                    Opened::File(file.clone()).pixels(image.width,image.height).map_err(io::Error::other)
++                },&image.composite)?;
++                run.check().map_err(io::Error::other)?;
++                if self.edits()!=edits {return Err(io::Error::other("画稿仍在修改，请重新导出。"));}
++                Ok(())
++            })
++        })();
++        run.end(result, |_| file_said(&path))
++    }
++}
 diff --git a/crates/core/src/text.rs b/crates/core/src/text.rs
 index 42aff02..d21b7f2 100644
 --- a/crates/core/src/text.rs
@@ -289,11 +456,32 @@ index 41a2aa3..2c2772f 100644
  /// Layers' worth of the budget kept back for the canvas's own work (the composite, a stroke, a
  /// layer being changed), as the original keeps four.
  const LAYERS_KEPT_BACK: u64 = 4;
+diff --git a/crates/engine/src/formats.rs b/crates/engine/src/formats.rs
+index 8ee9775..c388f7d 100644
+--- a/crates/engine/src/formats.rs
++++ b/crates/engine/src/formats.rs
+@@ -439,7 +439,7 @@ fn bounds(rgba: &[u8], width: u32, height: u32) -> Option<[u32; 4]> {
+ }
+ 
+ /// PackBits: runs of a repeated byte, and stretches of different ones, at most 128 each.
+-fn packbits(row: &[u8]) -> Vec<u8> {
++pub(crate) fn packbits(row: &[u8]) -> Vec<u8> {
+     let mut out = Vec::with_capacity(row.len() + row.len() / 128 + 1);
+     let mut i = 0;
+     while i < row.len() {
 diff --git a/crates/engine/src/psd.rs b/crates/engine/src/psd.rs
-index c7166a4..8e58e22 100644
+index c7166a4..64853aa 100644
 --- a/crates/engine/src/psd.rs
 +++ b/crates/engine/src/psd.rs
-@@ -279,6 +279,12 @@ impl<S: Source + ?Sized> PsdArtwork<'_, S> {
+@@ -15,6 +15,7 @@
+ //! short, or that doesn't unpack, comes in as far as it reads.
+ 
+ mod text;
++pub mod preserve;
+ 
+ #[cfg(test)]
+ mod tests;
+@@ -279,6 +280,12 @@ impl<S: Source + ?Sized> PsdArtwork<'_, S> {
  
  /// Opens a PSD or PSB from `src`: its document, its layers' pixels read as they are asked for.
  pub fn open<S: Source + ?Sized>(src: &S) -> Result<PsdArtwork<'_, S>, PsdError> {
@@ -306,7 +494,7 @@ index c7166a4..8e58e22 100644
      let psd = parse(src)?;
      let (w, h) = (psd.format.width, psd.format.height);
      // a canvas this device can't hold (its sides, or not one layer's worth of memory for it) is
-@@ -287,22 +293,53 @@ pub fn open<S: Source + ?Sized>(src: &S) -> Result<PsdArtwork<'_, S>, PsdError>
+@@ -287,22 +294,53 @@ pub fn open<S: Source + ?Sized>(src: &S) -> Result<PsdArtwork<'_, S>, PsdError>
      if w > most || h > most || layer_room_for(w, h) == 0 {
          return Err(PsdError::TooLarge);
      }
@@ -367,6 +555,334 @@ index c7166a4..8e58e22 100644
          return Err(PsdError::TooManyLayers(cap));
      }
      // nothing to bring, or the records unread: the flattened picture
+@@ -470,6 +508,8 @@ impl Window {
+ 
+ /// A layer as the file has it.
+ struct Record {
++    start: u64,
++    pixel_editable: bool,
+     rect: Rect,
+     /// Each channel (0.. colours, -1 alpha, -2 mask) and where its data is.
+     channels: Vec<Channel>,
+@@ -636,6 +676,7 @@ fn layer_info<S: Source + ?Sized>(mut c: Cursor<'_, S>, f: &Format) -> Result<Ve
+     let count = usize::from(c.i16().ok_or(damaged("layers"))?.unsigned_abs());
+     let mut records = Vec::with_capacity(count.min(1024));
+     for _ in 0..count {
++        let start = c.at;
+         let (top, left, bottom, right) = (c.i32(), c.i32(), c.i32(), c.i32());
+         let (Some(top), Some(left), Some(bottom), Some(right)) = (top, left, bottom, right) else {
+             return Err(damaged("layer"));
+@@ -660,6 +701,8 @@ fn layer_info<S: Source + ?Sized>(mut c: Cursor<'_, S>, f: &Format) -> Result<Ve
+         let extra = c.sub(extra).ok_or(damaged("layer"))?;
+         let rect = Rect { top, left, bottom, right };
+         let mut record = Record {
++            start,
++            pixel_editable: true,
+             rect,
+             channels,
+             blend,
+@@ -715,6 +758,9 @@ fn read_extra<S: Source + ?Sized>(mut x: Cursor<'_, S>, f: &Format, record: &mut
+     record.name = String::from_utf8_lossy(&pascal).replace('\u{FFFD}', "");
+     let _ = x.skip(u64::from((4 - (u32::from(len) + 1) % 4) % 4));
+     while let Some(mut b) = next_block(&mut x, f.big) {
++        // Unknown/generated layer types may regenerate their raster preview in Photoshop.
++        // Their records can travel verbatim but are not targets for raster write-back.
++        record.pixel_editable &= matches!(&b.key, b"luni"|b"lyid"|b"lspf"|b"lclr"|b"fxrp"|b"lfx2"|b"lmfx"|b"lfxs"|b"lrFX"|b"iOpa"|b"knko"|b"clbl"|b"infx"|b"brst"|b"tsly"|b"lyvr"|b"shmd"|b"lmgm"|b"vmgm"|b"vmsk"|b"vsms"|b"lnsr"|b"lmos"|b"artb");
+         match &b.key {
+             b"luni" if b.data.remaining() <= MOST_NAME => {
+                 let data = b.data.bytes(b.data.remaining()).unwrap_or_default();
+diff --git a/crates/engine/src/psd/preserve.rs b/crates/engine/src/psd/preserve.rs
+new file mode 100644
+index 0000000..eaaffc9
+--- /dev/null
++++ b/crates/engine/src/psd/preserve.rs
+@@ -0,0 +1,286 @@
++//! Save pixel edits into a copy of the original Photoshop layer records.
++use super::*;
++use std::collections::BTreeSet;
++use std::io::{self, Seek, SeekFrom, Write};
++
++fn invalid(reason: &str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, reason) }
++
++pub fn copy_source(src: &(impl Source + ?Sized), out: &mut impl Write) -> io::Result<()> {
++    copy_range(src, out, 0, src.size())
++}
++
++fn copy_range(src: &(impl Source + ?Sized), out: &mut impl Write, from: u64, end: u64) -> io::Result<()> {
++    if from > end || end > src.size() { return Err(invalid("PSD section bounds")); }
++    let mut at = from;
++    let mut buf = vec![0; (end - from).min(128 * 1024) as usize];
++    while at < end {
++        let n = (end - at).min(buf.len() as u64) as usize;
++        if !src.read_at(at, &mut buf[..n]) { return Err(invalid("PSD read failed")); }
++        out.write_all(&buf[..n])?;
++        at += n as u64;
++    }
++    Ok(())
++}
++
++fn set_u32(out: &mut (impl Write + Seek), at: u64, value: u64) -> io::Result<()> {
++    out.seek(SeekFrom::Start(at))?;
++    out.write_all(&u32::try_from(value).map_err(|_| invalid("PSD section exceeds 4 GiB"))?.to_be_bytes())
++}
++
++impl<S: Source + ?Sized> PsdArtwork<'_, S> {
++    pub fn source_record(&self, id: LayerId) -> Option<usize> {
++        self.sources.iter().find_map(|(layer, source)| match source {
++            Pixels::Record(i) if *layer == id => Some(*i),
++            _ => None,
++        })
++    }
++}
++
++/// Unchanged layer data, including private PSD blocks, never visits ProCraft's document encoder.
++/// The callback supplies saved, premultiplied canvas pixels for a changed record only.
++pub fn write<S: Source + ?Sized, W: Write + Seek>(
++    src: &S, out: &mut W, changes: &BTreeSet<usize>,
++    mut pixels: impl FnMut(usize) -> io::Result<Vec<u8>>, composite: &[u8],
++) -> io::Result<()> {
++    if changes.is_empty() { return copy_source(src, out); }
++    let head = head(src).map_err(|_| invalid("PSD header"))?;
++    let f = &head.format;
++    if f.big || f.colour != Colour::Rgb || f.sample != 1 {
++        return Err(invalid("保真导出目前支持 RGB、8 位的 PSD。"));
++    }
++    let (start, end) = head.section;
++    if end != head.flat || start < 4 { return Err(invalid("PSD layer section")); }
++    let mut section = Cursor::new(src, start, end);
++    let size = section.u32().ok_or_else(|| invalid("PSD layer info"))?;
++    let mut info = section.sub(u64::from(size)).ok_or_else(|| invalid("PSD layer info size"))?;
++    let count = info.i16().ok_or_else(|| invalid("PSD layer count"))?;
++    info.at -= 2;
++    let info_end = info.end;
++    let records = layer_info(info, f).map_err(|_| invalid("PSD records"))?;
++    if records.is_empty() || changes.last().is_some_and(|&i| i >= records.len())
++        || !(head.channels == 3 || (head.channels == 4 && count < 0)) {
++        return Err(invalid("当前 PSD 的图层布局或附加通道尚不支持保真回写。"));
++    }
++    if composite.len() != f.width as usize * f.height as usize * 4 { return Err(invalid("composite dimensions")); }
++    // A second layer-info block could supersede these records in Photoshop.
++    if section.remaining() > 0 {
++        let global = section.u32().ok_or_else(|| invalid("PSD global mask"))?;
++        section.skip(global.into()).ok_or_else(|| invalid("PSD global mask bounds"))?;
++        while section.remaining() > 3 {
++            let block = next_block(&mut section, false).ok_or_else(|| invalid("PSD global tagged block"))?;
++            if matches!(&block.key, b"Layr"|b"Lr16"|b"Lr32") { return Err(invalid("PSD has alternate layer data")); }
++        }
++    }
++    let data_at = records.iter().flat_map(|r| &r.channels).next().ok_or_else(|| invalid("PSD channels"))?.at;
++    write_resources(src, out, start - 4)?;
++    let new_section_size_at = out.stream_position()?;
++    copy_range(src, out, start - 4, data_at)?;
++    let new_start = new_section_size_at + 4;
++    let mut old_end = data_at;
++    for (index, record) in records.iter().enumerate() {
++        for (n, ch) in record.channels.iter().enumerate() {
++            let mut declared = [0u8; 4];
++            if !src.read_at(record.start + 20 + 6*n as u64, &mut declared)
++                || ch.len != u64::from(u32::from_be_bytes(declared)) || ch.at != old_end || ch.len < 2 {
++                return Err(invalid("Incomplete PSD channel"));
++            }
++            // The ordinary importer can recover truncated channels. A preserving writer may not.
++            old_end = ch.at.checked_add(ch.len).ok_or_else(|| invalid("PSD channel size"))?;
++        }
++        if !changes.contains(&index) {
++            if let Some(first) = record.channels.first() { copy_range(src, out, first.at, old_end)?; }
++            continue;
++        }
++        let rgba = pixels(index)?;
++        let record_at = new_start + (record.start - start);
++        write_layer(src, out, record_at, record, f, &rgba)?;
++    }
++    if old_end > info_end || info_end - old_end > 3 { return Err(invalid("Unexpected PSD layer padding")); }
++    let mut new_info = out.stream_position()? - (new_start + 4);
++    if new_info % 2 == 1 { out.write_all(&[0])?; new_info += 1; }
++    copy_range(src, out, info_end, end)?;
++    let merged_at = out.stream_position()?;
++    set_u32(out, new_section_size_at, merged_at - new_start)?;
++    set_u32(out, new_start, new_info)?;
++    out.seek(SeekFrom::Start(merged_at))?;
++    write_preview(out, f, head.channels, composite)
++}
++
++// Preserve image resources other than obsolete thumbnails; mark the app-rendered preview
++// non-authoritative so Photoshop can render original effects and smart objects from the layers.
++fn write_resources(src: &(impl Source + ?Sized), out: &mut (impl Write + Seek), end: u64) -> io::Result<()> {
++    let mut c = Cursor::new(src, 26, end);
++    let colors = c.u32().ok_or_else(|| invalid("PSD colors"))?;
++    c.skip(colors.into()).ok_or_else(|| invalid("PSD colors size"))?;
++    let length_at = c.at;
++    let size = c.u32().ok_or_else(|| invalid("PSD resources"))?;
++    if end - c.at != u64::from(size) { return Err(invalid("PSD image resource size")); }
++    copy_range(src, out, 0, c.at)?;
++    let mut version = false;
++    while c.remaining() > 0 {
++        let begin = c.at;
++        c.skip(4).ok_or_else(|| invalid("PSD resource header"))?;
++        let id = c.u16().ok_or_else(|| invalid("PSD resource id"))?;
++        let n = c.u8().ok_or_else(|| invalid("PSD resource name"))?;
++        c.skip(u64::from(n) + u64::from(n % 2 == 0)).ok_or_else(|| invalid("PSD resource name size"))?;
++        let size = c.u32().ok_or_else(|| invalid("PSD resource data"))?;
++        let data = c.at;
++        c.skip(u64::from(size) + u64::from(size % 2)).ok_or_else(|| invalid("PSD resource length"))?;
++        match id {
++            1033 | 1036 => {}
++            1057 => {
++                if size < 5 { return Err(invalid("PSD version info")); }
++                copy_range(src, out, begin, data + 4)?;
++                out.write_all(&[0])?;
++                copy_range(src, out, data + 5, c.at)?;
++                version = true;
++            }
++            _ => copy_range(src, out, begin, c.at)?,
++        }
++    }
++    if !version {
++        out.write_all(b"8BIM\x04\x21\0\0\0\0\0\x11")?;
++        out.write_all(&1u32.to_be_bytes())?; // version
++        out.write_all(&[0; 9])?; // hasRealMergedData=false, two empty Unicode strings
++        out.write_all(&1u32.to_be_bytes())?;
++        out.write_all(&[0])?;
++    }
++    let after = out.stream_position()?;
++    set_u32(out, length_at, after - length_at - 4)?;
++    out.seek(SeekFrom::Start(after))?;
++    Ok(())
++}
++
++fn write_layer(src: &(impl Source + ?Sized), out: &mut (impl Write + Seek), at: u64,
++               record: &Record, f: &Format, rgba: &[u8]) -> io::Result<()> {
++    if !record.pixel_editable || record.section.is_some_and(|s| s != 0) || record.locked() {
++        return Err(invalid("修改的图层含有特殊 Photoshop 对象或受保护。请选择普通像素层。"));
++    }
++    let old = record.rect;
++    let Some(original) = old.on_canvas(f) else { return Err(invalid("PSD layer bounds")); };
++    if old.top < 0 || old.left < 0 || old.bottom > f.height as i32 || old.right > f.width as i32 {
++        return Err(invalid("这个图层有画布外像素，暂不支持保真回写。"));
++    }
++    let (w, h) = f.canvas();
++    if rgba.len() != w*h*4 { return Err(invalid("saved layer dimensions")); }
++    let mut bounds = original;
++    for (y, row) in rgba.chunks_exact(w*4).enumerate() {
++        if let Some(x) = row.chunks_exact(4).position(|p| p[3] != 0) {
++            bounds.x0 = bounds.x0.min(x);
++            bounds.x1 = bounds.x1.max(row.chunks_exact(4).rposition(|p| p[3] != 0).unwrap_or(x)+1);
++            bounds.y0 = bounds.y0.min(y);
++            bounds.y1 = bounds.y1.max(y+1);
++        }
++    }
++    let ids: BTreeSet<_> = record.channels.iter().map(|ch| ch.id).collect();
++    if ids.len()!=record.channels.len() || ![0,1,2].iter().all(|id| ids.contains(id))
++        || ids.iter().any(|&id| !(-3..=2).contains(&id))
++        || (bounds != original && (ids.contains(&-2) || ids.contains(&-3))) {
++        return Err(invalid("此图层的通道或蒙版范围尚不支持保真回写。"));
++    }
++    // Retain original straight RGB, including hidden colors and partial-alpha precision,
++    // for every untouched pixel even on an edited layer.
++    let mut old_planes = Vec::new();
++    for id in [0,1,2,-1] {
++        old_planes.push(match record.channel(id) {
++            Some(ch) => decode(src, ch, original.width(), original.height())?,
++            None => vec![255; original.width()*original.height()],
++        });
++    }
++    let mut end = out.stream_position()?;
++    out.seek(SeekFrom::Start(at))?;
++    for coord in [bounds.y0,bounds.x0,bounds.y1,bounds.x1] { out.write_all(&(coord as i32).to_be_bytes())?; }
++    out.seek(SeekFrom::Start(end))?;
++    for (n, ch) in record.channels.iter().enumerate() {
++        let start = end;
++        if ch.id < -1 { copy_range(src, out, ch.at, ch.at+ch.len)?; }
++        else {
++            let component = if ch.id == -1 {3} else {ch.id as usize};
++            let mut plane = Vec::with_capacity(bounds.width()*bounds.height());
++            for y in bounds.y0..bounds.y1 {
++                for x in bounds.x0..bounds.x1 {
++                    let inside = (original.x0..original.x1).contains(&x) && (original.y0..original.y1).contains(&y);
++                    let mut before = [0;4];
++                    if inside {
++                        let i=(y-original.y0)*original.width()+x-original.x0;
++                        for k in 0..4 { before[k]=old_planes[k][i]; }
++                    }
++                    let off=(y*w+x)*4;
++                    let now=&rgba[off..off+4];
++                    if !ids.contains(&-1) && now[3]!=255 { return Err(invalid("此图层缺少 Photoshop 透明度通道。")); }
++                    let value = if now[3] == before[3] && now[component] == premultiply(before)[component] { before[component] }
++                        else if component==3 { now[3] }
++                        else { ((u32::from(now[component])*255+u32::from(now[3])/2)
++                            .checked_div(u32::from(now[3])).unwrap_or(0).min(255)) as u8 };
++                    plane.push(value);
++                }
++            }
++            out.write_all(&2u16.to_be_bytes())?;
++            out.write_all(&miniz_oxide::deflate::compress_to_vec_zlib(&plane, 3))?;
++        }
++        end = out.stream_position()?;
++        set_u32(out, at+20+6*n as u64, end-start)?;
++        out.seek(SeekFrom::Start(end))?;
++    }
++    Ok(())
++}
++
++fn decode(src: &(impl Source + ?Sized), ch: &Channel, w: usize, h: usize) -> io::Result<Vec<u8>> {
++    let mut c = Cursor::new(src, ch.at, ch.at + ch.len);
++    let n = w*h;
++    let compression = c.u16().ok_or_else(|| invalid("PSD compression"))?;
++    let bad = || invalid("不能完整读取原图层通道。");
++    match compression {
++        0 if c.remaining() == n as u64 => c.bytes(n as u64).ok_or_else(bad),
++        1 => {
++            let sizes: Vec<_> = (0..h).map(|_| c.u16().ok_or_else(bad)).collect::<io::Result<_>>()?;
++            let mut out = Vec::with_capacity(n);
++            for size in sizes {
++                let end = out.len()+w;
++                let data = c.slice(size.into()).ok_or_else(bad)?;
++                let mut i=0;
++                while i<data.len() {
++                    let code=data[i] as i8; i+=1;
++                    match code {
++                        0..=127 => { let next=i+code as usize+1; out.extend_from_slice(data.get(i..next).ok_or_else(bad)?); i=next; }
++                        -127..=-1 => { let v=*data.get(i).ok_or_else(bad)?; i+=1; out.resize(out.len()+(1-i16::from(code)) as usize,v); }
++                        -128 => {}
++                    }
++                    if out.len()>end { return Err(bad()); }
++                }
++                if out.len()!=end {return Err(bad());}
++            }
++            if c.remaining()!=0 { return Err(bad()); }
++            Ok(out)
++        }
++        2 | 3 => {
++            let packed=c.bytes(c.remaining()).ok_or_else(bad)?;
++            let mut result=miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&packed,n).map_err(|_|bad())?;
++            if result.len()!=n { return Err(bad()); }
++            if compression==3 {
++                for row in result.chunks_exact_mut(w) { for x in 1..w { row[x]=row[x].wrapping_add(row[x-1]); } }
++            }
++            Ok(result)
++        }
++        _ => Err(bad()),
++    }
++}
++
++fn write_preview(out:&mut (impl Write+Seek), f:&Format, channels:u16, rgba:&[u8]) -> io::Result<()> {
++    let (w,h)=f.canvas();
++    out.write_all(&1u16.to_be_bytes())?;
++    let at=out.stream_position()?;
++    let mut sizes=Vec::with_capacity(h*usize::from(channels)*2);
++    out.write_all(&vec![0;h*usize::from(channels)*2])?;
++    for channel in 0..usize::from(channels) {
++        for row in rgba.chunks_exact(w*4) {
++            let samples:Vec<_>=row.chunks_exact(4).map(|p| p[channel]).collect();
++            let packed=crate::formats::packbits(&samples);
++            sizes.extend_from_slice(&u16::try_from(packed.len()).map_err(|_|invalid("PSD row too wide"))?.to_be_bytes());
++            out.write_all(&packed)?;
++        }
++    }
++    let end=out.stream_position()?;
++    out.seek(SeekFrom::Start(at))?; out.write_all(&sizes)?; out.seek(SeekFrom::Start(end))?;
++    Ok(())
++}
 diff --git a/crates/engine/src/psd/tests.rs b/crates/engine/src/psd/tests.rs
 index 1c22fd2..28cd6a2 100644
 --- a/crates/engine/src/psd/tests.rs
@@ -562,6 +1078,60 @@ index c46c7e7..41721d8 100644
  #[test]
  fn layers_uploaded_with_their_copies_are_let_go_without_reading_them_back() {
      let Some((gpu, _, _)) = setup() else { return };
+diff --git a/ios/ProCraft/ActionsPanel.swift b/ios/ProCraft/ActionsPanel.swift
+index 9e5aa87..4987619 100644
+--- a/ios/ProCraft/ActionsPanel.swift
++++ b/ios/ProCraft/ActionsPanel.swift
+@@ -378,6 +378,7 @@ struct ActionsPanel: View {
+                     // ours first, then the same package named for the other app
+                     .act(tr("ProCraft"), action: { model.sharePackage(suffix: ".procraft") }),
+                     .act(tr("Procreate"), action: { model.sharePackage(suffix: ".procreate") }),
++                    .act("PSD（保留原稿结构）", action: { model.share(.originalPsd) }),
+                     .act(tr("PSD"), action: { model.share(.psd) }),
+                     .act(tr("PDF"), action: { model.pdfAsking = .pdf }),
+                     .act(tr("JPEG"), action: { model.share(.jpeg) }),
+diff --git a/ios/ProCraft/CanvasActions.swift b/ios/ProCraft/CanvasActions.swift
+index 63f39eb..676b8db 100644
+--- a/ios/ProCraft/CanvasActions.swift
++++ b/ios/ProCraft/CanvasActions.swift
+@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
+ 
+ /// What the Share tab makes.
+ enum ShareKind {
+-    case psd, pdf, tiff, jpeg, png, layersPdf, layerPngs
++    case psd, originalPsd, pdf, tiff, jpeg, png, layersPdf, layerPngs
+     /// A plugin's artwork, its shapes kept.
+     case svg
+ }
+@@ -183,6 +183,7 @@ extension CanvasModel {
+     }
+ 
+     func share(_ kind: ShareKind, quality: UInt8 = PdfQuality.best) {
++        let artworkDir = dir
+         exporting(failed: tr("The artwork couldn't be exported.")) { session in
+             let dir = Sharing.exportsDir
+             let base = exportFileName(name: session.name(), package: false)
+@@ -191,6 +192,10 @@ extension CanvasModel {
+             }
+             do {
+                 switch kind {
++                case .originalPsd:
++                    let url = file("-edited.psd")
++                    try session.exportOriginalPsd(dir: artworkDir, path: url.path)
++                    return [url]
+                 case .psd:
+                     try session.exportPsd(path: file(".psd").path)
+                     return [file(".psd")]
+@@ -221,6 +226,9 @@ extension CanvasModel {
+             } catch {
+                 // (the core's own line says the stage it got to)
+                 AppLog.warn("ProCraft", "exporting \(kind): \(error)")
++                if kind == .originalPsd {
++                    DispatchQueue.main.async { self.saying = ("PSD（保留原稿结构）", String(describing: error)) }
++                }
+                 return []
+             }
+         }
 diff --git a/ios/ProCraft/CanvasModel.swift b/ios/ProCraft/CanvasModel.swift
 index 68a4edb..468f828 100644
 --- a/ios/ProCraft/CanvasModel.swift
