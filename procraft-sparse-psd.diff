@@ -833,16 +833,40 @@ index 0000000..90f90f7
 +    f.write(bytes(4)+pack(">I",len(resources))+resources+pack(">I",len(groupdata))+groupdata+pack(">H",1)+counts+merged)
 diff --git a/crates/core/tests/preserved_psd.rs b/crates/core/tests/preserved_psd.rs
 new file mode 100644
-index 0000000..ae57669
+index 0000000..7b0dcd6
 --- /dev/null
 +++ b/crates/core/tests/preserved_psd.rs
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,68 @@
 +//! Use the actual editor, save, and protected export on the full-size synthetic PSD.
 +#![allow(clippy::unwrap_used)]
 +
 +use procraft_core::{CanvasSession, PsdOutcome, import_psd, keep_device, set_layer_budget, set_resident_budget};
 +use procraft_gpu::Gpu;
 +use std::{fs, path::PathBuf};
++
++#[test]
++#[ignore = "uses the local Japan Color synthetic test card"]
++fn native_print_style_from_editor() {
++    let fixture=std::env::var("PRINT_TEST_PSD").unwrap();
++    let output=std::env::var("PRINT_EDITOR_OUTPUT").unwrap();
++    let project=std::env::temp_dir().join(format!("color-overlay-test-{}",std::process::id()));
++    let path=project.to_str().unwrap().to_owned();
++    let gpu=Gpu::headless().unwrap();
++    keep_device(&gpu);
++    assert_eq!(import_psd(fixture,path.clone(),"Synthetic ink swatches".into()),PsdOutcome::Imported);
++    let session=CanvasSession::open(path.clone()).unwrap();
++    session.use_gpu(gpu.clone());assert!(session.canvas_made());
++    let layer=session.layers().into_iter().find(|l|l.name=="Ink swatches").unwrap();
++    assert!(session.set_color_overlay(layer.id,0xb36a92,57.,true));
++    session.save(path.clone()).unwrap();
++    drop(session);
++    let session=CanvasSession::open(path.clone()).unwrap();
++    session.use_gpu(gpu);assert!(session.canvas_made());
++    assert_eq!(session.color_overlay(layer.id).unwrap().percent,57.);
++    session.export_original_psd(path,output).unwrap();
++    drop(session);
++    fs::remove_dir_all(project).unwrap();
++}
 +
 +#[test]
 +#[ignore = "requires the generated document and a Vulkan adapter"]
@@ -1352,7 +1376,7 @@ index c7166a4..3e156a4 100644
          if on_canvas {
 diff --git a/crates/engine/src/psd/overlay.rs b/crates/engine/src/psd/overlay.rs
 new file mode 100644
-index 0000000..225106a
+index 0000000..eec0287
 --- /dev/null
 +++ b/crates/engine/src/psd/overlay.rs
 @@ -0,0 +1,136 @@
@@ -1379,7 +1403,7 @@ index 0000000..225106a
 +        let key=text::id(&mut r)?;
 +        let kind=r.take(4)?;
 +        let start=r.at;
-+        text::value(&mut r,kind,0)?;
++        text::skip_value(&mut r,kind)?;
 +        fields.push(Field{key,kind,data:start..r.at});
 +    }
 +    Some(Object{class,count_at,end:r.at,fields})
@@ -2079,7 +2103,7 @@ index 0000000..d38045e
 +    }
 +}
 diff --git a/crates/engine/src/psd/tests.rs b/crates/engine/src/psd/tests.rs
-index 1c22fd2..7b1e819 100644
+index 1c22fd2..77a3e08 100644
 --- a/crates/engine/src/psd/tests.rs
 +++ b/crates/engine/src/psd/tests.rs
 @@ -1,6 +1,64 @@
@@ -2125,7 +2149,7 @@ index 1c22fd2..7b1e819 100644
 +    use std::io::Cursor as Output;
 +    let path=std::env::var("PRINT_320_PSD").unwrap();
 +    let file=FileSource::open(std::path::Path::new(&path)).unwrap();
-+    let art=open_with_layer_cache(&file,3_000_000_000).unwrap();
++    let art=open_within(parse(&file).unwrap(),25,4*7087*7087*4).unwrap();
 +    let target=art.document.layers().iter().find(|l|l.name=="Inset-159").unwrap();
 +    let new_fx=art.document.layers().iter().find(|l|l.name=="Base-001").unwrap();
 +    let clip=art.source_record(target.id).unwrap();
@@ -2199,28 +2223,21 @@ index 1c22fd2..7b1e819 100644
  fn a_canvas_no_device_holds_is_turned_away_before_anything_is_read() {
      // a few bytes saying a canvas of a gigabyte a layer: turned away, nothing made for it
 diff --git a/crates/engine/src/psd/text.rs b/crates/engine/src/psd/text.rs
-index 8a2ee9b..e9ab62a 100644
+index 8a2ee9b..46e0fca 100644
 --- a/crates/engine/src/psd/text.rs
 +++ b/crates/engine/src/psd/text.rs
-@@ -191,7 +191,7 @@ impl<'a> Desc<'a> {
- }
- 
- /// A descriptor item's value, as far as text needs one.
--enum Item<'a> {
-+pub(super) enum Item<'a> {
-     Desc(Desc<'a>),
-     Number(f64),
-     Enum(&'a [u8]),
-@@ -215,7 +215,7 @@ fn descriptor<'a>(r: &mut Reader<'a>, depth: usize) -> Option<Desc<'a>> {
+@@ -215,6 +215,10 @@ fn descriptor<'a>(r: &mut Reader<'a>, depth: usize) -> Option<Desc<'a>> {
      Some(Desc { items })
  }
  
--fn value<'a>(r: &mut Reader<'a>, kind: &[u8], depth: usize) -> Option<Item<'a>> {
-+pub(super) fn value<'a>(r: &mut Reader<'a>, kind: &[u8], depth: usize) -> Option<Item<'a>> {
++pub(super) fn skip_value(r: &mut Reader<'_>, kind: &[u8]) -> Option<()> {
++    value(r, kind, 0).map(|_| ())
++}
++
+ fn value<'a>(r: &mut Reader<'a>, kind: &[u8], depth: usize) -> Option<Item<'a>> {
      if depth > DEEPEST {
          return None;
-     }
-@@ -311,7 +311,7 @@ fn unicode(r: &mut Reader<'_>) -> Option<String> {
+@@ -311,7 +315,7 @@ fn unicode(r: &mut Reader<'_>) -> Option<String> {
  }
  
  /// A key or class: four bytes, or as many as its length says.
@@ -2230,9 +2247,18 @@ index 8a2ee9b..e9ab62a 100644
      r.take(if n == 0 { 4 } else { n })
  }
 diff --git a/crates/gpu/src/canvas.rs b/crates/gpu/src/canvas.rs
-index 4efaa63..1cc62fe 100644
+index 4efaa63..6da19b5 100644
 --- a/crates/gpu/src/canvas.rs
 +++ b/crates/gpu/src/canvas.rs
+@@ -57,7 +57,7 @@ const STROKE_LUMINANCE: u32 = 0x100;
+ const STROKE_MIXES: u32 = 0x200;
+ 
+ /// The largest uniform block a shader reads.
+-const UNIFORM_SIZE: u64 = 176;
++const UNIFORM_SIZE: u64 = 192;
+ const _: () = assert!(
+     size_of::<LayerUniform>() as u64 <= UNIFORM_SIZE
+         && size_of::<StampUniform>() as u64 <= UNIFORM_SIZE
 @@ -1616,6 +1616,7 @@ struct LayerUniform {
      paper: [f32; 4],
      /// Where the grain fixed to the canvas starts, in tiles (x, y; the rest unused).
