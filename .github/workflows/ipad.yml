@@ -52,7 +52,7 @@ jobs:
             experimental-features = nix-command flakes
             sandbox = true
             sandbox-fallback = false
-            extra-allowed-impure-host-deps = /Applications/Xcode.app
+            allowed-impure-host-deps = /Applications/Xcode.app
       - name: Build and verify the unsigned IPA
         working-directory: librepaint
         run: |
