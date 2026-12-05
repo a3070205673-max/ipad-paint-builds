@@ -177,7 +177,7 @@ jobs:
         run: cargo test --locked -p procraft-engine --lib psd::tests
       - name: Build and verify the Chinese resources
         run: |
-          BUILD=802 bash ios/build-ipa.sh
+          BUILD=803 bash ios/build-ipa.sh
           python3 - <<'PY'
           import glob, plistlib, zipfile
           [ipa] = glob.glob("dist/*-ipados-unsigned.ipa")
