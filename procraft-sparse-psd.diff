@@ -227,10 +227,10 @@ index 1e26bae..b92ef4c 100644
  }
 diff --git a/crates/core/src/project/preserved_psd.rs b/crates/core/src/project/preserved_psd.rs
 new file mode 100644
-index 0000000..2c770be
+index 0000000..1fe7202
 --- /dev/null
 +++ b/crates/core/src/project/preserved_psd.rs
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,149 @@
 +use super::*;
 +use procraft_engine::psd::{FileSource, PsdArtwork, Source, preserve};
 +use std::collections::{BTreeMap, BTreeSet};
@@ -251,98 +251,129 @@ index 0000000..2c770be
 +    let base = dir.join(BASE);
 +    fs::create_dir_all(&base).map_err(problem)?;
 +    let mut manifest = Baseline {
-+        document: art.document.clone(), records: BTreeMap::new(), present: BTreeSet::new(), salvaged: art.salvaged,
++        document: art.document.clone(),
++        records: BTreeMap::new(),
++        present: BTreeSet::new(),
++        salvaged: art.salvaged,
 +    };
 +    for l in art.document.layers().iter().filter(|l| l.kind != LayerKind::Group) {
 +        manifest.records.insert(l.id.0, art.source_record(l.id));
-+        let source=layer_path(dir,l.id);
++        let source = layer_path(dir, l.id);
 +        if source.try_exists().map_err(problem)? {
-+            let dest=base.join(format!("{}.png",l.id.0));
++            let dest = base.join(format!("{}.png", l.id.0));
 +            // ProCraft saves PNGs by rename. This inode remains the immutable import version.
-+            if fs::hard_link(&source,&dest).is_err() { fs::copy(&source,&dest).map_err(problem)?; }
++            if fs::hard_link(&source, &dest).is_err() {
++                fs::copy(&source, &dest).map_err(problem)?;
++            }
 +            manifest.present.insert(l.id.0);
 +        }
 +    }
-+    let bytes=serde_json::to_vec(&manifest).map_err(problem)?;
-+    write_atomically(&base.join("index.json"), |p| crate::storage::write(p,&bytes).map_err(problem))
++    let bytes = serde_json::to_vec(&manifest).map_err(problem)?;
++    write_atomically(&base.join("index.json"), |p| crate::storage::write(p, &bytes).map_err(problem))
 +}
 +
-+fn problem(e: impl std::fmt::Display) -> MobileError { file_error("PSD", e) }
++fn problem(e: impl std::fmt::Display) -> MobileError {
++    file_error("PSD", e)
++}
 +
-+fn same_file_bytes(a:&Path,b:&Path) -> io::Result<bool> {
-+    let (mut a,mut b)=(fs::File::open(a)?,fs::File::open(b)?);
-+    let (ma,mb)=(a.metadata()?,b.metadata()?);
-+    if ma.len()!=mb.len() { return Ok(false); }
++fn same_file_bytes(a: &Path, b: &Path) -> io::Result<bool> {
++    let (mut a, mut b) = (fs::File::open(a)?, fs::File::open(b)?);
++    let (ma, mb) = (a.metadata()?, b.metadata()?);
++    if ma.len() != mb.len() {
++        return Ok(false);
++    }
 +    #[cfg(unix)]
 +    {
 +        use std::os::unix::fs::MetadataExt;
-+        if ma.ino()==mb.ino() && ma.dev()==mb.dev() {return Ok(true);}
++        if ma.ino() == mb.ino() && ma.dev() == mb.dev() {
++            return Ok(true);
++        }
 +    }
-+    let (mut left,mut right)=(vec![0;65536],vec![0;65536]);
-+    let mut remaining=ma.len();
-+    while remaining>0 {
-+        let n=remaining.min(left.len() as u64) as usize;
++    let (mut left, mut right) = (vec![0; 65536], vec![0; 65536]);
++    let mut remaining = ma.len();
++    while remaining > 0 {
++        let n = remaining.min(left.len() as u64) as usize;
 +        a.read_exact(&mut left[..n])?;
 +        b.read_exact(&mut right[..n])?;
-+        if left[..n]!=right[..n] { return Ok(false); }
-+        remaining-=n as u64;
++        if left[..n] != right[..n] {
++            return Ok(false);
++        }
++        remaining -= n as u64;
 +    }
 +    Ok(true)
 +}
 +
-+fn same_structure(original:&Document, current:&Document) -> bool {
-+    original.width()==current.width() && original.height()==current.height() && original.dpi==current.dpi
-+        && original.background==current.background && original.background_visible==current.background_visible
-+        && original.profile==current.profile && original.icc==current.icc && current.solo.is_none()
-+        && original.layers().len()==current.layers().len()
-+        && original.layers().iter().zip(current.layers()).all(|(old,new)| {
-+            let mut old=old.clone();
-+            old.collapsed=new.collapsed; // opening a group in the panel only changes its disclosure
-+            &old==new
++fn same_structure(original: &Document, current: &Document) -> bool {
++    original.width() == current.width()
++        && original.height() == current.height()
++        && original.dpi == current.dpi
++        && original.background == current.background
++        && original.background_visible == current.background_visible
++        && original.profile == current.profile
++        && original.icc == current.icc
++        && current.solo.is_none()
++        && original.layers().len() == current.layers().len()
++        && original.layers().iter().zip(current.layers()).all(|(old, new)| {
++            let mut old = old.clone();
++            old.collapsed = new.collapsed; // opening a group in the panel only changes its disclosure
++            &old == new
 +        })
 +}
 +
 +#[uniffi::export]
 +impl CanvasSession {
 +    /// Photoshop's original layer records with edits to existing raster layers only.
-+    pub fn export_original_psd(&self, dir:String, path:String) -> Result<(),MobileError> {
-+        let run=self.begin_export("Photoshop PSD");
-+        let result=(|| {
-+            let dir=Path::new(&dir);
-+            let base=dir.join(BASE);
-+            let bytes=fs::read(base.join("index.json")).map_err(|_|problem("请在此版本中重新导入原 PSD，再使用保真导出。"))?;
-+            let original:Baseline=serde_json::from_slice(&bytes).map_err(problem)?;
-+            if original.salvaged {return Err(problem("原 PSD 的图层记录不完整。"));}
-+            let (image,edits)=self.picture(&run)?;
-+            if !same_structure(&original.document,&image.doc) {
++    pub fn export_original_psd(&self, dir: String, path: String) -> Result<(), MobileError> {
++        let run = self.begin_export("Photoshop PSD");
++        let result = (|| {
++            let dir = Path::new(&dir);
++            let base = dir.join(BASE);
++            let bytes = fs::read(base.join("index.json"))
++                .map_err(|_| problem("请在此版本中重新导入原 PSD，再使用保真导出。"))?;
++            let original: Baseline = serde_json::from_slice(&bytes).map_err(problem)?;
++            if original.salvaged {
++                return Err(problem("原 PSD 的图层记录不完整。"));
++            }
++            let (image, edits) = self.picture(&run)?;
++            if !same_structure(&original.document, &image.doc) {
 +                return Err(problem("此导出支持在原有像素层上绘画。请撤销对图层结构、属性或画布的更改。"));
 +            }
 +            self.save_into(dir)?;
 +            // A concurrent autosave cannot change these files during the export.
-+            let _saving=self.shared.saving.lock().unwrap_or_else(|e|e.into_inner());
-+            let mut changed=BTreeMap::new();
-+            for (&id,record) in &original.records {
++            let _saving = self.shared.saving.lock().unwrap_or_else(|e| e.into_inner());
++            let mut changed = BTreeMap::new();
++            for (&id, record) in &original.records {
 +                run.check()?;
-+                let file=layer_path(dir,LayerId(id));
-+                let different=if original.present.contains(&id) {
++                let file = layer_path(dir, LayerId(id));
++                let different = if original.present.contains(&id) {
 +                    !same_file_bytes(&base.join(format!("{id}.png")), &file).map_err(problem)?
-+                } else { file.try_exists().map_err(problem)? };
++                } else {
++                    file.try_exists().map_err(problem)?
++                };
 +                if different {
-+                    let index=record.ok_or_else(||problem("修改的蒙版或特殊图层暂不支持保真回写。"))?;
-+                    changed.insert(index,file);
++                    let index = record.ok_or_else(|| problem("修改的蒙版或特殊图层暂不支持保真回写。"))?;
++                    changed.insert(index, file);
 +                }
 +            }
-+            let source=FileSource::open(&dir.join("photoshop-source.psd")).map_err(problem)?;
-+            let indices=changed.keys().copied().collect();
-+            run.stage("writing the file","")?;
++            let source = FileSource::open(&dir.join("photoshop-source.psd")).map_err(problem)?;
++            let indices = changed.keys().copied().collect();
++            run.stage("writing the file", "")?;
 +            write_file_atomically(Path::new(&path), |out| {
-+                preserve::write(&source,out,&indices,|i|{
-+                    run.check().map_err(io::Error::other)?;
-+                    let file=changed.get(&i).ok_or_else(||io::Error::other("missing layer"))?;
-+                    Opened::File(file.clone()).pixels(image.width,image.height).map_err(io::Error::other)
-+                },&image.composite)?;
++                preserve::write(
++                    &source,
++                    out,
++                    &indices,
++                    |i| {
++                        run.check().map_err(io::Error::other)?;
++                        let file = changed.get(&i).ok_or_else(|| io::Error::other("missing layer"))?;
++                        Opened::File(file.clone()).pixels(image.width, image.height).map_err(io::Error::other)
++                    },
++                    &image.composite,
++                )?;
 +                run.check().map_err(io::Error::other)?;
-+                if self.edits()!=edits {return Err(io::Error::other("画稿仍在修改，请重新导出。"));}
++                if self.edits() != edits {
++                    return Err(io::Error::other("画稿仍在修改，请重新导出。"));
++                }
 +                Ok(())
 +            })
 +        })();
@@ -386,16 +417,17 @@ index fdde4cf..7ec1d3f 100644
          let before = st.doc.clone();
 diff --git a/crates/core/tests/fixtures/check_320.py b/crates/core/tests/fixtures/check_320.py
 new file mode 100644
-index 0000000..7e09d3b
+index 0000000..44a2ea7
 --- /dev/null
 +++ b/crates/core/tests/fixtures/check_320.py
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,97 @@
 +"""Independently check Adobe layer records and decoded pixels in a returned test PSD."""
 +import argparse
 +from pathlib import Path
 +import struct
 +
 +from psd_tools import PSDImage
++from PIL import ImageOps
 +
 +
 +def raw_records(path):
@@ -469,7 +501,9 @@ index 0000000..7e09d3b
 +                assert old.bbox != new.bbox or original.tobytes() != edited.tobytes()
 +            else:
 +                assert old.bbox == new.bbox and original.size == edited.size
-+                assert all((255-r, 255-g, 255-b, a) == dst for (r,g,b,a), dst in zip(original.getdata(), edited.getdata()))
++                expected = ImageOps.invert(original.convert("RGB")).convert("RGBA")
++                expected.putalpha(original.getchannel("A"))
++                assert expected.tobytes() == edited.tobytes()
 +        else:
 +            assert old.bbox == new.bbox
 +            assert old.topil().tobytes() == new.topil().tobytes(), old.name
@@ -484,6 +518,78 @@ index 0000000..7e09d3b
 +    parser.add_argument("--manual", action="store_true")
 +    args = parser.parse_args()
 +    check(args.source, args.result, args.manual)
+diff --git a/crates/core/tests/fixtures/check_320_preview.py b/crates/core/tests/fixtures/check_320_preview.py
+new file mode 100644
+index 0000000..27dba83
+--- /dev/null
++++ b/crates/core/tests/fixtures/check_320_preview.py
+@@ -0,0 +1,66 @@
++"""Sample the actual embedded composite without allocating a 200 MB image."""
++import argparse
++import struct
++from pathlib import Path
++
++
++def unpack(row, width):
++    decoded = bytearray()
++    i = 0
++    while i < len(row):
++        code = row[i]
++        i += 1
++        if code < 128:
++            decoded.extend(row[i:i+code+1])
++            i += code+1
++        elif code > 128:
++            decoded.extend(row[i:i+1] * (257-code))
++            i += 1
++    assert len(decoded) == width
++    return decoded
++
++
++def check(path, edited):
++    data = path.read_bytes()
++    n, h, w = struct.unpack_from(">HII", data, 12)
++    assert (n, h, w) == (4, 7087, 7087)
++    pos = 26
++    for _ in range(3):
++        pos += 4 + struct.unpack_from(">I", data, pos)[0]
++    assert struct.unpack_from(">H", data, pos)[0] == 1
++    pos += 2
++    counts = struct.unpack_from(f">{n*h}H", data, pos)
++    pos += 2*n*h
++    offsets = [pos]
++    for length in counts:
++        offsets.append(offsets[-1]+length)
++    assert offsets[-1] == len(data)
++    rows = {}
++    def pixel(x, y):
++        result = []
++        for c in range(4):
++            index = c*h+y
++            if index not in rows:
++                rows[index] = unpack(data[offsets[index]:offsets[index+1]], w)
++            result.append(rows[index][x])
++        return tuple(result)
++    errors = []
++    for i in range(160):
++        x,y = 200+(i%16)*407, 260+(i//16)*600
++        top = (10+i, 213, 50, 255)
++        for px, py, expected in ((x+10,y+10,(90,24+i,200,255)),(x+55,y+50,top),(x+117,y+50,(0,0,0,0))):
++            value = pixel(px, py)
++            if i == 159 and px == x+55 and edited:
++                expected = tuple(255-v if j < 3 else v for j,v in enumerate(expected))
++            if value[3] != expected[3] or (value[3] and max(abs(a-b) for a,b in zip(value,expected)) > 1):
++                errors.append((i, px, py, expected, value))
++    print(f"{480-len(errors)}/480 composite samples matched the editable artwork. {errors[:4]}")
++    return not errors
++
++
++if __name__ == "__main__":
++    args = argparse.ArgumentParser()
++    args.add_argument("file", type=Path)
++    args.add_argument("--edited", action="store_true")
++    params = args.parse_args()
++    raise SystemExit(0 if check(params.file, params.edited) else 1)
 diff --git a/crates/core/tests/fixtures/make_320.py b/crates/core/tests/fixtures/make_320.py
 new file mode 100644
 index 0000000..9e61cde
@@ -611,14 +717,14 @@ index 0000000..9e61cde
 +    f.write(bytes(8)+pack(">I",len(groupdata))+groupdata+pack(">H",1)+counts+merged)
 diff --git a/crates/core/tests/preserved_psd.rs b/crates/core/tests/preserved_psd.rs
 new file mode 100644
-index 0000000..50dcfbe
+index 0000000..ae57669
 --- /dev/null
 +++ b/crates/core/tests/preserved_psd.rs
 @@ -0,0 +1,44 @@
 +//! Use the actual editor, save, and protected export on the full-size synthetic PSD.
 +#![allow(clippy::unwrap_used)]
 +
-+use procraft_core::{import_psd, keep_device, set_layer_budget, set_resident_budget, CanvasSession, PsdOutcome};
++use procraft_core::{CanvasSession, PsdOutcome, import_psd, keep_device, set_layer_budget, set_resident_budget};
 +use procraft_gpu::Gpu;
 +use std::{fs, path::PathBuf};
 +
@@ -868,28 +974,34 @@ index c7166a4..64853aa 100644
                  let data = b.data.bytes(b.data.remaining()).unwrap_or_default();
 diff --git a/crates/engine/src/psd/preserve.rs b/crates/engine/src/psd/preserve.rs
 new file mode 100644
-index 0000000..eaaffc9
+index 0000000..99ba7df
 --- /dev/null
 +++ b/crates/engine/src/psd/preserve.rs
-@@ -0,0 +1,286 @@
+@@ -0,0 +1,369 @@
 +//! Save pixel edits into a copy of the original Photoshop layer records.
 +use super::*;
 +use std::collections::BTreeSet;
 +use std::io::{self, Seek, SeekFrom, Write};
 +
-+fn invalid(reason: &str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, reason) }
++fn invalid(reason: &str) -> io::Error {
++    io::Error::new(io::ErrorKind::InvalidData, reason)
++}
 +
 +pub fn copy_source(src: &(impl Source + ?Sized), out: &mut impl Write) -> io::Result<()> {
 +    copy_range(src, out, 0, src.size())
 +}
 +
 +fn copy_range(src: &(impl Source + ?Sized), out: &mut impl Write, from: u64, end: u64) -> io::Result<()> {
-+    if from > end || end > src.size() { return Err(invalid("PSD section bounds")); }
++    if from > end || end > src.size() {
++        return Err(invalid("PSD section bounds"));
++    }
 +    let mut at = from;
 +    let mut buf = vec![0; (end - from).min(128 * 1024) as usize];
 +    while at < end {
 +        let n = (end - at).min(buf.len() as u64) as usize;
-+        if !src.read_at(at, &mut buf[..n]) { return Err(invalid("PSD read failed")); }
++        if !src.read_at(at, &mut buf[..n]) {
++            return Err(invalid("PSD read failed"));
++        }
 +        out.write_all(&buf[..n])?;
 +        at += n as u64;
 +    }
@@ -913,17 +1025,24 @@ index 0000000..eaaffc9
 +/// Unchanged layer data, including private PSD blocks, never visits ProCraft's document encoder.
 +/// The callback supplies saved, premultiplied canvas pixels for a changed record only.
 +pub fn write<S: Source + ?Sized, W: Write + Seek>(
-+    src: &S, out: &mut W, changes: &BTreeSet<usize>,
-+    mut pixels: impl FnMut(usize) -> io::Result<Vec<u8>>, composite: &[u8],
++    src: &S,
++    out: &mut W,
++    changes: &BTreeSet<usize>,
++    mut pixels: impl FnMut(usize) -> io::Result<Vec<u8>>,
++    composite: &[u8],
 +) -> io::Result<()> {
-+    if changes.is_empty() { return copy_source(src, out); }
++    if changes.is_empty() {
++        return copy_source(src, out);
++    }
 +    let head = head(src).map_err(|_| invalid("PSD header"))?;
 +    let f = &head.format;
 +    if f.big || f.colour != Colour::Rgb || f.sample != 1 {
 +        return Err(invalid("保真导出目前支持 RGB、8 位的 PSD。"));
 +    }
 +    let (start, end) = head.section;
-+    if end != head.flat || start < 4 { return Err(invalid("PSD layer section")); }
++    if end != head.flat || start < 4 {
++        return Err(invalid("PSD layer section"));
++    }
 +    let mut section = Cursor::new(src, start, end);
 +    let size = section.u32().ok_or_else(|| invalid("PSD layer info"))?;
 +    let mut info = section.sub(u64::from(size)).ok_or_else(|| invalid("PSD layer info size"))?;
@@ -931,18 +1050,24 @@ index 0000000..eaaffc9
 +    info.at -= 2;
 +    let info_end = info.end;
 +    let records = layer_info(info, f).map_err(|_| invalid("PSD records"))?;
-+    if records.is_empty() || changes.last().is_some_and(|&i| i >= records.len())
-+        || !(head.channels == 3 || (head.channels == 4 && count < 0)) {
++    if records.is_empty()
++        || changes.last().is_some_and(|&i| i >= records.len())
++        || !(head.channels == 3 || (head.channels == 4 && count < 0))
++    {
 +        return Err(invalid("当前 PSD 的图层布局或附加通道尚不支持保真回写。"));
 +    }
-+    if composite.len() != f.width as usize * f.height as usize * 4 { return Err(invalid("composite dimensions")); }
++    if composite.len() != f.width as usize * f.height as usize * 4 {
++        return Err(invalid("composite dimensions"));
++    }
 +    // A second layer-info block could supersede these records in Photoshop.
 +    if section.remaining() > 0 {
 +        let global = section.u32().ok_or_else(|| invalid("PSD global mask"))?;
 +        section.skip(global.into()).ok_or_else(|| invalid("PSD global mask bounds"))?;
 +        while section.remaining() > 3 {
 +            let block = next_block(&mut section, false).ok_or_else(|| invalid("PSD global tagged block"))?;
-+            if matches!(&block.key, b"Layr"|b"Lr16"|b"Lr32") { return Err(invalid("PSD has alternate layer data")); }
++            if matches!(&block.key, b"Layr" | b"Lr16" | b"Lr32") {
++                return Err(invalid("PSD has alternate layer data"));
++            }
 +        }
 +    }
 +    let data_at = records.iter().flat_map(|r| &r.channels).next().ok_or_else(|| invalid("PSD channels"))?.at;
@@ -954,24 +1079,34 @@ index 0000000..eaaffc9
 +    for (index, record) in records.iter().enumerate() {
 +        for (n, ch) in record.channels.iter().enumerate() {
 +            let mut declared = [0u8; 4];
-+            if !src.read_at(record.start + 20 + 6*n as u64, &mut declared)
-+                || ch.len != u64::from(u32::from_be_bytes(declared)) || ch.at != old_end || ch.len < 2 {
++            if !src.read_at(record.start + 20 + 6 * n as u64, &mut declared)
++                || ch.len != u64::from(u32::from_be_bytes(declared))
++                || ch.at != old_end
++                || ch.len < 2
++            {
 +                return Err(invalid("Incomplete PSD channel"));
 +            }
 +            // The ordinary importer can recover truncated channels. A preserving writer may not.
 +            old_end = ch.at.checked_add(ch.len).ok_or_else(|| invalid("PSD channel size"))?;
 +        }
 +        if !changes.contains(&index) {
-+            if let Some(first) = record.channels.first() { copy_range(src, out, first.at, old_end)?; }
++            if let Some(first) = record.channels.first() {
++                copy_range(src, out, first.at, old_end)?;
++            }
 +            continue;
 +        }
 +        let rgba = pixels(index)?;
 +        let record_at = new_start + (record.start - start);
 +        write_layer(src, out, record_at, record, f, &rgba)?;
 +    }
-+    if old_end > info_end || info_end - old_end > 3 { return Err(invalid("Unexpected PSD layer padding")); }
++    if old_end > info_end || info_end - old_end > 3 {
++        return Err(invalid("Unexpected PSD layer padding"));
++    }
 +    let mut new_info = out.stream_position()? - (new_start + 4);
-+    if new_info % 2 == 1 { out.write_all(&[0])?; new_info += 1; }
++    if new_info % 2 == 1 {
++        out.write_all(&[0])?;
++        new_info += 1;
++    }
 +    copy_range(src, out, info_end, end)?;
 +    let merged_at = out.stream_position()?;
 +    set_u32(out, new_section_size_at, merged_at - new_start)?;
@@ -988,7 +1123,9 @@ index 0000000..eaaffc9
 +    c.skip(colors.into()).ok_or_else(|| invalid("PSD colors size"))?;
 +    let length_at = c.at;
 +    let size = c.u32().ok_or_else(|| invalid("PSD resources"))?;
-+    if end - c.at != u64::from(size) { return Err(invalid("PSD image resource size")); }
++    if end - c.at != u64::from(size) {
++        return Err(invalid("PSD image resource size"));
++    }
 +    copy_range(src, out, 0, c.at)?;
 +    let mut version = false;
 +    while c.remaining() > 0 {
@@ -1003,7 +1140,9 @@ index 0000000..eaaffc9
 +        match id {
 +            1033 | 1036 => {}
 +            1057 => {
-+                if size < 5 { return Err(invalid("PSD version info")); }
++                if size < 5 {
++                    return Err(invalid("PSD version info"));
++                }
 +                copy_range(src, out, begin, data + 4)?;
 +                out.write_all(&[0])?;
 +                copy_range(src, out, data + 5, c.at)?;
@@ -1025,67 +1164,92 @@ index 0000000..eaaffc9
 +    Ok(())
 +}
 +
-+fn write_layer(src: &(impl Source + ?Sized), out: &mut (impl Write + Seek), at: u64,
-+               record: &Record, f: &Format, rgba: &[u8]) -> io::Result<()> {
++fn write_layer(
++    src: &(impl Source + ?Sized),
++    out: &mut (impl Write + Seek),
++    at: u64,
++    record: &Record,
++    f: &Format,
++    rgba: &[u8],
++) -> io::Result<()> {
 +    if !record.pixel_editable || record.section.is_some_and(|s| s != 0) || record.locked() {
 +        return Err(invalid("修改的图层含有特殊 Photoshop 对象或受保护。请选择普通像素层。"));
 +    }
 +    let old = record.rect;
-+    let Some(original) = old.on_canvas(f) else { return Err(invalid("PSD layer bounds")); };
++    let Some(original) = old.on_canvas(f) else {
++        return Err(invalid("PSD layer bounds"));
++    };
 +    if old.top < 0 || old.left < 0 || old.bottom > f.height as i32 || old.right > f.width as i32 {
 +        return Err(invalid("这个图层有画布外像素，暂不支持保真回写。"));
 +    }
 +    let (w, h) = f.canvas();
-+    if rgba.len() != w*h*4 { return Err(invalid("saved layer dimensions")); }
++    if rgba.len() != w * h * 4 {
++        return Err(invalid("saved layer dimensions"));
++    }
 +    let mut bounds = original;
-+    for (y, row) in rgba.chunks_exact(w*4).enumerate() {
++    for (y, row) in rgba.chunks_exact(w * 4).enumerate() {
 +        if let Some(x) = row.chunks_exact(4).position(|p| p[3] != 0) {
 +            bounds.x0 = bounds.x0.min(x);
-+            bounds.x1 = bounds.x1.max(row.chunks_exact(4).rposition(|p| p[3] != 0).unwrap_or(x)+1);
++            bounds.x1 = bounds.x1.max(row.chunks_exact(4).rposition(|p| p[3] != 0).unwrap_or(x) + 1);
 +            bounds.y0 = bounds.y0.min(y);
-+            bounds.y1 = bounds.y1.max(y+1);
++            bounds.y1 = bounds.y1.max(y + 1);
 +        }
 +    }
 +    let ids: BTreeSet<_> = record.channels.iter().map(|ch| ch.id).collect();
-+    if ids.len()!=record.channels.len() || ![0,1,2].iter().all(|id| ids.contains(id))
++    if ids.len() != record.channels.len()
++        || ![0, 1, 2].iter().all(|id| ids.contains(id))
 +        || ids.iter().any(|&id| !(-3..=2).contains(&id))
-+        || (bounds != original && (ids.contains(&-2) || ids.contains(&-3))) {
++        || (bounds != original && (ids.contains(&-2) || ids.contains(&-3)))
++    {
 +        return Err(invalid("此图层的通道或蒙版范围尚不支持保真回写。"));
 +    }
 +    // Retain original straight RGB, including hidden colors and partial-alpha precision,
 +    // for every untouched pixel even on an edited layer.
 +    let mut old_planes = Vec::new();
-+    for id in [0,1,2,-1] {
++    for id in [0, 1, 2, -1] {
 +        old_planes.push(match record.channel(id) {
 +            Some(ch) => decode(src, ch, original.width(), original.height())?,
-+            None => vec![255; original.width()*original.height()],
++            None => vec![255; original.width() * original.height()],
 +        });
 +    }
 +    let mut end = out.stream_position()?;
 +    out.seek(SeekFrom::Start(at))?;
-+    for coord in [bounds.y0,bounds.x0,bounds.y1,bounds.x1] { out.write_all(&(coord as i32).to_be_bytes())?; }
++    for coord in [bounds.y0, bounds.x0, bounds.y1, bounds.x1] {
++        out.write_all(&(coord as i32).to_be_bytes())?;
++    }
 +    out.seek(SeekFrom::Start(end))?;
 +    for (n, ch) in record.channels.iter().enumerate() {
 +        let start = end;
-+        if ch.id < -1 { copy_range(src, out, ch.at, ch.at+ch.len)?; }
-+        else {
-+            let component = if ch.id == -1 {3} else {ch.id as usize};
-+            let mut plane = Vec::with_capacity(bounds.width()*bounds.height());
++        if ch.id < -1 {
++            copy_range(src, out, ch.at, ch.at + ch.len)?;
++        } else {
++            let component = if ch.id == -1 { 3 } else { ch.id as usize };
++            let mut plane = Vec::with_capacity(bounds.width() * bounds.height());
 +            for y in bounds.y0..bounds.y1 {
 +                for x in bounds.x0..bounds.x1 {
 +                    let inside = (original.x0..original.x1).contains(&x) && (original.y0..original.y1).contains(&y);
-+                    let mut before = [0;4];
++                    let mut before = [0; 4];
 +                    if inside {
-+                        let i=(y-original.y0)*original.width()+x-original.x0;
-+                        for k in 0..4 { before[k]=old_planes[k][i]; }
++                        let i = (y - original.y0) * original.width() + x - original.x0;
++                        for k in 0..4 {
++                            before[k] = old_planes[k][i];
++                        }
 +                    }
-+                    let off=(y*w+x)*4;
-+                    let now=&rgba[off..off+4];
-+                    if !ids.contains(&-1) && now[3]!=255 { return Err(invalid("此图层缺少 Photoshop 透明度通道。")); }
-+                    let value = if now[3] == before[3] && now[component] == premultiply(before)[component] { before[component] }
-+                        else if component==3 { now[3] }
-+                        else { ((u32::from(now[component])*255+u32::from(now[3])/2)
-+                            .checked_div(u32::from(now[3])).unwrap_or(0).min(255)) as u8 };
++                    let off = (y * w + x) * 4;
++                    let now = &rgba[off..off + 4];
++                    if !ids.contains(&-1) && now[3] != 255 {
++                        return Err(invalid("此图层缺少 Photoshop 透明度通道。"));
++                    }
++                    let value = if now[3] == before[3] && now[component] == premultiply(before)[component] {
++                        before[component]
++                    } else if component == 3 {
++                        now[3]
++                    } else {
++                        ((u32::from(now[component]) * 255 + u32::from(now[3]) / 2)
++                            .checked_div(u32::from(now[3]))
++                            .unwrap_or(0)
++                            .min(255)) as u8
++                    };
 +                    plane.push(value);
 +                }
 +            }
@@ -1093,7 +1257,7 @@ index 0000000..eaaffc9
 +            out.write_all(&miniz_oxide::deflate::compress_to_vec_zlib(&plane, 3))?;
 +        }
 +        end = out.stream_position()?;
-+        set_u32(out, at+20+6*n as u64, end-start)?;
++        set_u32(out, at + 20 + 6 * n as u64, end - start)?;
 +        out.seek(SeekFrom::Start(end))?;
 +    }
 +    Ok(())
@@ -1101,7 +1265,7 @@ index 0000000..eaaffc9
 +
 +fn decode(src: &(impl Source + ?Sized), ch: &Channel, w: usize, h: usize) -> io::Result<Vec<u8>> {
 +    let mut c = Cursor::new(src, ch.at, ch.at + ch.len);
-+    let n = w*h;
++    let n = w * h;
 +    let compression = c.u16().ok_or_else(|| invalid("PSD compression"))?;
 +    let bad = || invalid("不能完整读取原图层通道。");
 +    match compression {
@@ -1110,29 +1274,50 @@ index 0000000..eaaffc9
 +            let sizes: Vec<_> = (0..h).map(|_| c.u16().ok_or_else(bad)).collect::<io::Result<_>>()?;
 +            let mut out = Vec::with_capacity(n);
 +            for size in sizes {
-+                let end = out.len()+w;
++                let end = out.len() + w;
 +                let data = c.slice(size.into()).ok_or_else(bad)?;
-+                let mut i=0;
-+                while i<data.len() {
-+                    let code=data[i] as i8; i+=1;
++                let mut i = 0;
++                while i < data.len() {
++                    let code = data[i] as i8;
++                    i += 1;
 +                    match code {
-+                        0..=127 => { let next=i+code as usize+1; out.extend_from_slice(data.get(i..next).ok_or_else(bad)?); i=next; }
-+                        -127..=-1 => { let v=*data.get(i).ok_or_else(bad)?; i+=1; out.resize(out.len()+(1-i16::from(code)) as usize,v); }
++                        0..=127 => {
++                            let next = i + code as usize + 1;
++                            out.extend_from_slice(data.get(i..next).ok_or_else(bad)?);
++                            i = next;
++                        }
++                        -127..=-1 => {
++                            let v = *data.get(i).ok_or_else(bad)?;
++                            i += 1;
++                            out.resize(out.len() + (1 - i16::from(code)) as usize, v);
++                        }
 +                        -128 => {}
 +                    }
-+                    if out.len()>end { return Err(bad()); }
++                    if out.len() > end {
++                        return Err(bad());
++                    }
 +                }
-+                if out.len()!=end {return Err(bad());}
++                if out.len() != end {
++                    return Err(bad());
++                }
 +            }
-+            if c.remaining()!=0 { return Err(bad()); }
++            if c.remaining() != 0 {
++                return Err(bad());
++            }
 +            Ok(out)
 +        }
 +        2 | 3 => {
-+            let packed=c.bytes(c.remaining()).ok_or_else(bad)?;
-+            let mut result=miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&packed,n).map_err(|_|bad())?;
-+            if result.len()!=n { return Err(bad()); }
-+            if compression==3 {
-+                for row in result.chunks_exact_mut(w) { for x in 1..w { row[x]=row[x].wrapping_add(row[x-1]); } }
++            let packed = c.bytes(c.remaining()).ok_or_else(bad)?;
++            let mut result = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&packed, n).map_err(|_| bad())?;
++            if result.len() != n {
++                return Err(bad());
++            }
++            if compression == 3 {
++                for row in result.chunks_exact_mut(w) {
++                    for x in 1..w {
++                        row[x] = row[x].wrapping_add(row[x - 1]);
++                    }
++                }
 +            }
 +            Ok(result)
 +        }
@@ -1140,22 +1325,26 @@ index 0000000..eaaffc9
 +    }
 +}
 +
-+fn write_preview(out:&mut (impl Write+Seek), f:&Format, channels:u16, rgba:&[u8]) -> io::Result<()> {
-+    let (w,h)=f.canvas();
++fn write_preview(out: &mut (impl Write + Seek), f: &Format, channels: u16, rgba: &[u8]) -> io::Result<()> {
++    let (w, h) = f.canvas();
 +    out.write_all(&1u16.to_be_bytes())?;
-+    let at=out.stream_position()?;
-+    let mut sizes=Vec::with_capacity(h*usize::from(channels)*2);
-+    out.write_all(&vec![0;h*usize::from(channels)*2])?;
++    let at = out.stream_position()?;
++    let mut sizes = Vec::with_capacity(h * usize::from(channels) * 2);
++    out.write_all(&vec![0; h * usize::from(channels) * 2])?;
 +    for channel in 0..usize::from(channels) {
-+        for row in rgba.chunks_exact(w*4) {
-+            let samples:Vec<_>=row.chunks_exact(4).map(|p| p[channel]).collect();
-+            let packed=crate::formats::packbits(&samples);
-+            sizes.extend_from_slice(&u16::try_from(packed.len()).map_err(|_|invalid("PSD row too wide"))?.to_be_bytes());
++        for row in rgba.chunks_exact(w * 4) {
++            let samples: Vec<_> = row.chunks_exact(4).map(|p| p[channel]).collect();
++            let packed = crate::formats::packbits(&samples);
++            sizes.extend_from_slice(
++                &u16::try_from(packed.len()).map_err(|_| invalid("PSD row too wide"))?.to_be_bytes(),
++            );
 +            out.write_all(&packed)?;
 +        }
 +    }
-+    let end=out.stream_position()?;
-+    out.seek(SeekFrom::Start(at))?; out.write_all(&sizes)?; out.seek(SeekFrom::Start(end))?;
++    let end = out.stream_position()?;
++    out.seek(SeekFrom::Start(at))?;
++    out.write_all(&sizes)?;
++    out.seek(SeekFrom::Start(end))?;
 +    Ok(())
 +}
 diff --git a/crates/engine/src/psd/tests.rs b/crates/engine/src/psd/tests.rs

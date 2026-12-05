@@ -142,6 +142,9 @@ jobs:
             fi
             cargo test --locked -p procraft-core --test preserved_psd -- --ignored --nocapture
             "$py" crates/core/tests/fixtures/check_320.py "$PROCRAFT_ROUNDTRIP_PSD" "$PROCRAFT_ROUNDTRIP_OUTPUT"
+            if [[ "$variant" == original ]]; then
+              "$py" crates/core/tests/fixtures/check_320_preview.py "$PROCRAFT_ROUNDTRIP_OUTPUT" --edited
+            fi
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -174,7 +177,7 @@ jobs:
         run: cargo test --locked -p procraft-engine --lib psd::tests
       - name: Build and verify the Chinese resources
         run: |
-          bash ios/build-ipa.sh
+          BUILD=802 bash ios/build-ipa.sh
           python3 - <<'PY'
           import glob, plistlib, zipfile
           [ipa] = glob.glob("dist/*-ipados-unsigned.ipa")
