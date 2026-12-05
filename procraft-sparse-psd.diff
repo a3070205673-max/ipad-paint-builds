@@ -384,6 +384,281 @@ index fdde4cf..7ec1d3f 100644
              return None;
          }
          let before = st.doc.clone();
+diff --git a/crates/core/tests/fixtures/check_320.py b/crates/core/tests/fixtures/check_320.py
+new file mode 100644
+index 0000000..7e09d3b
+--- /dev/null
++++ b/crates/core/tests/fixtures/check_320.py
+@@ -0,0 +1,94 @@
++"""Independently check Adobe layer records and decoded pixels in a returned test PSD."""
++import argparse
++from pathlib import Path
++import struct
++
++from psd_tools import PSDImage
++
++
++def raw_records(path):
++    data = path.read_bytes()
++    def u32(offset):
++        return struct.unpack_from(">I", data, offset)[0]
++    pos = 26
++    for _ in range(2):
++        pos += 4 + u32(pos)
++    pos += 8
++    count = abs(struct.unpack_from(">h", data, pos)[0])
++    pos += 2
++    records = []
++    for _ in range(count):
++        start = pos
++        n = struct.unpack_from(">H", data, pos + 16)[0]
++        pos += 18
++        channels = [struct.unpack_from(">hI", data, pos + i * 6) for i in range(n)]
++        pos += n * 6
++        extra = pos
++        pos += 16 + u32(pos + 12)
++        records.append((data[start:start+18], channels, data[extra:pos]))
++    result = []
++    for rect, channels, extra in records:
++        encoded = []
++        for channel, length in channels:
++            encoded.append((channel, data[pos:pos+length]))
++            pos += length
++        result.append((rect, extra, encoded))
++    return result
++
++
++def check(source, result, manual=False):
++    before, after = (PSDImage.open(p) for p in (source, result))
++    assert before.size == after.size == (7087, 7087)
++    with_effects = any(l.has_effects() for l in before.descendants())
++    assert len(before) == len(after) == 1
++    def check_tree(doc):
++        outer = doc[0]
++        assert outer.name == "All motifs" and len(outer) == 20
++        for i, group in enumerate(outer):
++            assert group.name == f"Set-{i:02d}" and len(group) == 16
++            for j in range(8):
++                base, inset = group[2*j], group[2*j+1]
++                k = 8*i+j
++                assert base.name == f"Base-{k:03d}" and inset.name == f"Inset-{k:03d}"
++                assert not base.clipping and inset.clipping and list(base.clip_layers) == [inset]
++    check_tree(before)
++    check_tree(after)
++    a, b = raw_records(source), raw_records(result)
++    assert len(a) == len(b) == 362
++    changed = []
++    for i, ((rect, extra, channels), (rect2, extra2, channels2)) in enumerate(zip(a, b)):
++        assert extra == extra2, f"record {i}: original layer metadata changed"
++        assert [k for k, _ in channels] == [k for k, _ in channels2]
++        if channels != channels2 or rect != rect2:
++            changed.append(i)
++    assert len(changed) == 1, changed
++    for old, new in zip(before.descendants(), after.descendants()):
++        assert old.name == new.name and old.layer_id == new.layer_id
++        if old.is_group():
++            continue
++        if with_effects and old.name in ("Base-000", "Inset-159"):
++            for layer in (old, new):
++                assert layer.effects.enabled
++                assert [(e.name, e.opacity, e.enabled) for e in layer.effects] == [("ColorOverlay", 35.0, True)]
++        if old.name == "Inset-159":
++            original = old.topil().convert("RGBA")
++            edited = new.topil().convert("RGBA")
++            if manual:
++                assert old.bbox != new.bbox or original.tobytes() != edited.tobytes()
++            else:
++                assert old.bbox == new.bbox and original.size == edited.size
++                assert all((255-r, 255-g, 255-b, a) == dst for (r,g,b,a), dst in zip(original.getdata(), edited.getdata()))
++        else:
++            assert old.bbox == new.bbox
++            assert old.topil().tobytes() == new.topil().tobytes(), old.name
++    print(f"320 raster layers, 21 groups, 160 exact clip-to-base relationships, 319 unchanged layers; "
++          f"changed original Inset-159; {2 if with_effects else 0} editable color overlays.", flush=True)
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser()
++    parser.add_argument("source", type=Path)
++    parser.add_argument("result", type=Path)
++    parser.add_argument("--manual", action="store_true")
++    args = parser.parse_args()
++    check(args.source, args.result, args.manual)
+diff --git a/crates/core/tests/fixtures/make_320.py b/crates/core/tests/fixtures/make_320.py
+new file mode 100644
+index 0000000..9e61cde
+--- /dev/null
++++ b/crates/core/tests/fixtures/make_320.py
+@@ -0,0 +1,119 @@
++"""Generate a synthetic Photoshop document for the ProCraft round-trip regression."""
++import argparse
++import io
++import struct
++from pathlib import Path
++
++parser = argparse.ArgumentParser()
++parser.add_argument("output", type=Path)
++parser.add_argument("--effects", action="store_true")
++args = parser.parse_args()
++width = height = 7087
++pack = struct.pack
++records = []
++planes = []
++
++def identifier(code):
++    return pack(">I", 0 if len(code) == 4 else len(code)) + code
++
++
++def descriptor(kind, fields):
++    return bytes(4) + identifier(kind) + pack(">I", len(fields)) + b"".join(
++        identifier(key) + value for key, value in fields
++    )
++
++
++def color_overlay(rgb):
++    def percent(value):
++        return b"UntF#Prc" + pack(">d", value)
++
++    color = descriptor(b"RGBC", [(k, b"doub" + pack(">d", v)) for k, v in zip((b"Rd  ", b"Grn ", b"Bl  "), rgb)])
++    overlay = descriptor(b"SoFi", [
++        (b"enab", b"bool" + bytes([1])), (b"present", b"bool" + bytes([1])),
++        (b"showInDialog", b"bool" + bytes([1])),
++        (b"Md  ", b"enum" + identifier(b"BlnM") + identifier(b"Nrml")),
++        (b"Opct", percent(35)), (b"Clr ", b"Objc" + color),
++    ])
++    effects = descriptor(b"Lefx", [(b"masterFXSwitch", b"bool" + bytes([1])),
++                                   (b"Scl ", percent(100)), (b"SoFi", b"Objc" + overlay)])
++    return pack(">II", 0, 16) + effects
++
++
++def block(tag, payload):
++    return b"8BIM" + tag + pack(">I", len(payload)) + payload + bytes(len(payload) % 2)
++
++
++def record(name, rect=(0, 0, 0, 0), color=None, clipped=False, section=0):
++    y0, x0, y1, x1 = rect
++    data = io.BytesIO()
++    data.write(pack(">4iH", *rect, 4))
++    for chan in (0, 1, 2, -1):
++        plane = bytes([color[chan]]) * ((y1-y0)*(x1-x0)) if color else b""
++        data.write(pack(">hI", chan, 2 + len(plane)))
++        planes.append(bytes(2) + plane)
++    latin = name.encode("ascii")
++    pascal = bytes([len(latin)]) + latin
++    extra = bytes(8) + pascal + bytes((-len(pascal)) % 4)
++    uname = pack(">I", len(name)) + name.encode("utf-16-be")
++    extra += b"8BIMluni" + pack(">I", len(uname)) + uname + bytes(len(uname) % 2)
++    if args.effects:
++        extra += block(b"lyid", pack(">I", len(records) + 1))
++        if name in ("Inset-159", "Base-000"):
++            extra += block(b"lfx2", color_overlay(color[:3]))
++    if section:
++        lsct = pack(">I",section) + b"8BIMpass"
++        extra += b"8BIMlsct" + pack(">I",len(lsct)) + lsct
++    blend = b"pass" if section == 1 else b"norm"
++    data.write(b"8BIM" + blend + bytes([255, int(clipped), 0, 0]) + pack(">I", len(extra)) + extra)
++    records.append(data.getvalue())
++
++def runs(value, length):
++    encoded = bytearray()
++    while length:
++        n = min(128, length)
++        encoded.extend((257-n if n>1 else 0, value))
++        length -= n
++    return encoded
++
++stacks = []
++record("</Layer group>", section=3)
++for group in range(20):
++    record("</Layer group>", section=3)
++    for item in range(8):
++        i = group*8+item
++        x, y = 200+(i%16)*407, 260+(i//16)*600
++        base = (90, 24+i, 200, 255)
++        top = (10+i, 213, 50, 255)
++        record(f"Base-{i:03d}", (y,x,y+100,x+100), base)
++        record(f"Inset-{i:03d}", (y+40,x+36,y+80,x+156), top, clipped=True)
++        stacks.append((x,y,base,top))
++    record(f"Set-{group:02d}", section=1)
++record("All motifs", section=1)
++
++source = args.output
++rowspans = [[] for _ in range(height)]
++for x,y,base,top in stacks:
++    for offset in range(100):
++        rowspans[y+offset].extend([(x,x+36,base),(x+36,x+100,top)] if 40<=offset<80 else [(x,x+100,base)])
++info = pack(">h",-len(records)) + b"".join(records) + b"".join(planes)
++info += bytes(len(info)%2)
++groupdata = pack(">I",len(info)) + info + bytes(4)
++counts, merged = bytearray(), bytearray()
++for chan in range(4):
++    row_cache = {}
++    for line in rowspans:
++        key = tuple((x,end,rgba[chan]) for x,end,rgba in line)
++        if key not in row_cache:
++            out, last = bytearray(), 0
++            for x,end,val in key:
++                out.extend(runs(0,x-last))
++                out.extend(runs(val,end-x))
++                last=end
++            out.extend(runs(0,width-last))
++            row_cache[key] = out
++        blob = row_cache[key]
++        counts.extend(pack(">H",len(blob)))
++        merged.extend(blob)
++with source.open("wb") as f:
++    f.write(b"8BPS"+pack(">H6xHIIHH",1,4,height,width,8,3))
++    f.write(bytes(8)+pack(">I",len(groupdata))+groupdata+pack(">H",1)+counts+merged)
+diff --git a/crates/core/tests/preserved_psd.rs b/crates/core/tests/preserved_psd.rs
+new file mode 100644
+index 0000000..50dcfbe
+--- /dev/null
++++ b/crates/core/tests/preserved_psd.rs
+@@ -0,0 +1,44 @@
++//! Use the actual editor, save, and protected export on the full-size synthetic PSD.
++#![allow(clippy::unwrap_used)]
++
++use procraft_core::{import_psd, keep_device, set_layer_budget, set_resident_budget, CanvasSession, PsdOutcome};
++use procraft_gpu::Gpu;
++use std::{fs, path::PathBuf};
++
++#[test]
++#[ignore = "requires the generated document and a Vulkan adapter"]
++fn edit_existing_clipped_pixels_and_return_to_photoshop() {
++    let fixture = PathBuf::from(std::env::var_os("PROCRAFT_ROUNDTRIP_PSD").unwrap());
++    let output = PathBuf::from(std::env::var_os("PROCRAFT_ROUNDTRIP_OUTPUT").unwrap());
++    let project = std::env::temp_dir().join(format!("photoshop-roundtrip-{}", std::process::id()));
++    let path = project.to_str().unwrap().to_owned();
++    let per = 7087u64 * 7087 * 4;
++    set_layer_budget(30 * per);
++    set_resident_budget(4 * per);
++    let gpu = Gpu::headless().unwrap();
++    keep_device(&gpu);
++    eprintln!("Importing the 7087 by 7087 fixture");
++    assert_eq!(import_psd(fixture.to_str().unwrap().into(), path.clone(), "320 layers".into()), PsdOutcome::Imported);
++    let session = CanvasSession::open(path.clone()).unwrap();
++    session.use_gpu(gpu.clone());
++    assert!(session.canvas_made());
++    let layer = session.layers().into_iter().find(|l| l.name == "Inset-159").unwrap();
++    assert!(session.select_layer(layer.id));
++    let unedited = project.join("untouched.psd");
++    eprintln!("Verifying an untouched export is identical");
++    session.export_original_psd(path.clone(), unedited.to_str().unwrap().into()).unwrap();
++    assert_eq!(fs::read(&fixture).unwrap() == fs::read(&unedited).unwrap(), true);
++    assert!(session.invert_layer(layer.id));
++    session.save(path.clone()).unwrap();
++    drop(session);
++    eprintln!("Reopening the saved drawing and exporting the edited existing layer");
++    let reopened = CanvasSession::open(path.clone()).unwrap();
++    reopened.use_gpu(gpu);
++    assert!(reopened.canvas_made());
++    reopened.export_original_psd(path.clone(), output.to_str().unwrap().into()).unwrap();
++    assert!(reopened.rename_layer(layer.id, "Changed layout".into()));
++    assert!(reopened.export_original_psd(path, unedited.to_str().unwrap().into()).is_err());
++    assert!(fs::read(&fixture).unwrap() == fs::read(&unedited).unwrap());
++    drop(reopened);
++    fs::remove_dir_all(project).unwrap();
++}
 diff --git a/crates/core/tests/sparse_editing.rs b/crates/core/tests/sparse_editing.rs
 new file mode 100644
 index 0000000..220d397

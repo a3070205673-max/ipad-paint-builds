@@ -122,6 +122,32 @@ jobs:
           test -s "$PROCRAFT_SPARSE_TEST_FILE"
           cargo test --locked -p procraft-core --test sparse_editing -- --ignored --nocapture
           cargo test --locked -p procraft-gpu --test layers nested_pass_through_groups_page_their_members_without_changing_the_composite -- --exact
+      - name: Round-trip both print-size 320-layer files through the editor
+        run: |
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP"
+          VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp*.json' -print -quit)"
+          export VK_ICD_FILENAMES
+          python3 -m venv "$RUNNER_TEMP/psd-check"
+          py="$RUNNER_TEMP/psd-check/bin/python"
+          "$py" -m pip install 'psd-tools==1.27.0'
+          mkdir -p roundtrip
+          for variant in original effects; do
+            flags=()
+            if [[ "$variant" == effects ]]; then flags+=(--effects); fi
+            export PROCRAFT_ROUNDTRIP_PSD="$RUNNER_TEMP/$variant.psd"
+            export PROCRAFT_ROUNDTRIP_OUTPUT="$PWD/roundtrip/$variant-edited.psd"
+            "$py" crates/core/tests/fixtures/make_320.py "$PROCRAFT_ROUNDTRIP_PSD" "${flags[@]}"
+            if [[ "$variant" == original ]]; then
+              echo "4f1c6e152333ca90d57b8ced26c8fc58ddfd883b202370dbc910017a96cec85c  $PROCRAFT_ROUNDTRIP_PSD" | sha256sum -c -
+            fi
+            cargo test --locked -p procraft-core --test preserved_psd -- --ignored --nocapture
+            "$py" crates/core/tests/fixtures/check_320.py "$PROCRAFT_ROUNDTRIP_PSD" "$PROCRAFT_ROUNDTRIP_OUTPUT"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: PSD-320-roundtrip
+          path: roundtrip/*-edited.psd
+          if-no-files-found: error
 
   procraft:
     if: inputs.app != 'LibrePaint'
