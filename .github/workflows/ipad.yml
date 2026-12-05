@@ -121,6 +121,7 @@ jobs:
           cargo test --locked -p procraft-engine --lib parked_sparse_psd
           test -s "$PROCRAFT_SPARSE_TEST_FILE"
           cargo test --locked -p procraft-core --test sparse_editing -- --ignored --nocapture
+          cargo test --locked -p procraft-gpu --test layers nested_pass_through_groups_page_their_members_without_changing_the_composite -- --exact
 
   procraft:
     if: inputs.app != 'LibrePaint'
