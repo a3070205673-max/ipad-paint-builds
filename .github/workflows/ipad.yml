@@ -11,13 +11,14 @@ on:
           - both
           - LibrePaint
           - ProCraft
+          - ProCraft-tests
 
 permissions:
   contents: read
 
 jobs:
   librepaint:
-    if: inputs.app != 'ProCraft'
+    if: inputs.app == 'LibrePaint' || inputs.app == 'both'
     runs-on: macos-26
     timeout-minutes: 360
     steps:
@@ -140,12 +141,42 @@ jobs:
             if [[ "$variant" == original ]]; then
               echo "4f1c6e152333ca90d57b8ced26c8fc58ddfd883b202370dbc910017a96cec85c  $PROCRAFT_ROUNDTRIP_PSD" | sha256sum -c -
             fi
-            cargo test --locked -p procraft-core --test preserved_psd -- --ignored --nocapture
+            cargo test --locked -p procraft-core --test preserved_psd edit_existing_clipped_pixels_and_return_to_photoshop -- --exact --ignored --nocapture
             "$py" crates/core/tests/fixtures/check_320.py "$PROCRAFT_ROUNDTRIP_PSD" "$PROCRAFT_ROUNDTRIP_OUTPUT"
             if [[ "$variant" == original ]]; then
               "$py" crates/core/tests/fixtures/check_320_preview.py "$PROCRAFT_ROUNDTRIP_OUTPUT" --edited
             fi
           done
+          export PROCRAFT_CMYK="$RUNNER_TEMP/fixture-press.icc"
+          cargo test --locked -p procraft-engine --lib cmyk::tests::write_cmyk -- --exact --ignored
+          export PRINT_TEST_PSD="$RUNNER_TEMP/press-card.psd"
+          export PRINT_EDITOR_OUTPUT="$RUNNER_TEMP/press-card-edited.psd"
+          "$py" - <<'PY'
+          import os
+          from pathlib import Path
+          from PIL import Image
+          from psd_tools import PSDImage
+          from psd_tools.constants import Resource
+          from psd_tools.psd.image_resources import ImageResource
+          ink = Image.new("CMYK", (32, 16), (0, 105, 30, 10))
+          ink.paste((65, 0, 130, 100), (16, 0, 32, 16))
+          doc = PSDImage.new("CMYK", ink.size)
+          doc.create_pixel_layer(ink, name="Ink swatches")
+          icc = Path(os.environ["PROCRAFT_CMYK"]).read_bytes()
+          doc.image_resources[Resource.ICC_PROFILE] = ImageResource(key=Resource.ICC_PROFILE, data=icc)
+          doc.save(os.environ["PRINT_TEST_PSD"])
+          PY
+          cargo test --locked -p procraft-core --test preserved_psd native_print_style_from_editor -- --exact --ignored --nocapture
+          "$py" - <<'PY'
+          import os
+          from psd_tools import PSDImage
+          from psd_tools.constants import Resource
+          a, b = (PSDImage.open(os.environ[key]) for key in ("PRINT_TEST_PSD", "PRINT_EDITOR_OUTPUT"))
+          assert a.image_resources.get_data(Resource.ICC_PROFILE) == b.image_resources.get_data(Resource.ICC_PROFILE)
+          assert a[0]._channels.tobytes() == b[0]._channels.tobytes()
+          effects = list(b[0].effects)
+          assert len(effects) == 1 and type(effects[0]).__name__ == "ColorOverlay" and effects[0].opacity == 57
+          PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: PSD-320-roundtrip
@@ -153,7 +184,7 @@ jobs:
           if-no-files-found: error
 
   procraft:
-    if: inputs.app != 'LibrePaint'
+    if: inputs.app == 'ProCraft' || inputs.app == 'both'
     runs-on: macos-15
     timeout-minutes: 300
     steps:
