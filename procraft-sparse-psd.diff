@@ -1,3 +1,174 @@
+diff --git a/crates/core/src/clipboard.rs b/crates/core/src/clipboard.rs
+index b4a1c9a..bf9d750 100644
+--- a/crates/core/src/clipboard.rs
++++ b/crates/core/src/clipboard.rs
+@@ -418,12 +418,10 @@ impl CanvasSession {
+         };
+         let pixels = placed(image, w, h, fit)?;
+         // none if there is no room for it (the new layer may take the last)
+-        let id = self.change(crate::message!("new layer"), |d| {
+-            d.has_room(1).then(|| {
+-                let id = d.add_layer();
+-                d.set_private(id, private);
+-                id.0
+-            })
++        let id = self.change_with_room(crate::message!("new layer"), 1, |d| {
++            let id = d.add_layer();
++            d.set_private(id, private);
++            Some(id.0)
+         })?;
+         let mut guard = self.shared.lock();
+         let st = &mut *guard;
+diff --git a/crates/core/src/filter_layers.rs b/crates/core/src/filter_layers.rs
+index 1c0084c..32d856b 100644
+--- a/crates/core/src/filter_layers.rs
++++ b/crates/core/src/filter_layers.rs
+@@ -483,10 +483,7 @@ impl CanvasSession {
+             filter.set_table(&key, &numbers);
+         }
+         let id = self
+-            .change(NEW_STEP, |d| {
+-                // named after its filter alone
+-                d.has_room(1).then(|| d.add_filter_layer(filter, &def.label).0)
+-            })
++            .change_with_room(NEW_STEP, 1, |d| Some(d.add_filter_layer(filter, &def.label).0))
+             .unwrap_or(0);
+         if id != 0 {
+             let mut st = self.shared.lock();
+diff --git a/crates/core/src/layer_bundle.rs b/crates/core/src/layer_bundle.rs
+index 2a583da..bc302ad 100644
+--- a/crates/core/src/layer_bundle.rs
++++ b/crates/core/src/layer_bundle.rs
+@@ -257,7 +257,7 @@ impl CanvasSession {
+         let st = &mut *guard;
+         st.finish_stroke();
+         st.settle();
+-        if !st.doc.has_room(bundle.layer_count() as usize) {
++        if !st.has_layer_room(bundle.layer_count() as usize) {
+             return None;
+         }
+         let fit = Fit::new(&bundle, st.doc.width(), st.doc.height());
+diff --git a/crates/core/src/layers.rs b/crates/core/src/layers.rs
+index c0d9c44..9288dcb 100644
+--- a/crates/core/src/layers.rs
++++ b/crates/core/src/layers.rs
+@@ -497,7 +497,7 @@ impl CanvasSession {
+         let all = |of: &dyn Fn(&Document) -> usize| count(docs.iter().map(|d| of(d)).sum());
+         let kind = |k: LayerKind| all(&|d| d.layers().iter().filter(|l| l.kind == k).count());
+         LayerStats {
+-            maximum: count(st.doc.layer_cap()),
++            maximum: count(st.editable_layer_capacity()),
+             used: all(&|d| d.pixel_layer_ids().count()),
+             assisted: all(&|d| d.layers().iter().filter(|l| l.assisted).count()),
+             clipping: all(&|d| d.layers().iter().filter(|l| l.clipped).count()),
+@@ -596,10 +596,7 @@ impl CanvasSession {
+     /// "Frame N" ("Page N") by the frames there are with it. With a layer inside a group current,
+     /// it goes above that group's frame, at the top level, not into the group.
+     pub fn add_frame(&self) -> u64 {
+-        self.change(crate::message!("new layer"), |d| {
+-            if !d.has_room(1) {
+-                return None;
+-            }
++        self.change_with_room(crate::message!("new layer"), 1, |d| {
+             let pages = d.animation.as_ref().is_some_and(|a| a.pages);
+             // the frame the current layer is drawn in: its outermost group, or itself
+             let mut frame = d.current();
+@@ -681,7 +678,7 @@ impl CanvasSession {
+         let before = st.doc.clone();
+         let mut trial = st.doc.clone();
+         let Some(pairs) = trial.duplicate_chosen() else { return false };
+-        if !st.doc.has_room(pairs.len()) {
++        if !st.has_layer_room(pairs.len()) {
+             return false;
+         }
+         st.doc = trial;
+@@ -755,8 +752,7 @@ impl CanvasSession {
+ 
+     /// Gives paint layer `id` a mask (white: showing all of it), made current; returns its id.
+     pub fn add_mask(&self, id: u64) -> Option<u64> {
+-        let mask =
+-            self.change(crate::message!("mask"), |d| if d.has_room(1) { d.add_mask(LayerId(id)) } else { None })?;
++        let mask = self.change_with_room(crate::message!("mask"), 1, |d| d.add_mask(LayerId(id)))?;
+         let mut guard = self.shared.lock();
+         let st = &mut *guard;
+         let white = vec![255u8; st.doc.width() as usize * st.doc.height() as usize * 4];
+@@ -1408,7 +1404,7 @@ impl CanvasSession {
+                 })
+                 .count()
+         });
+-        if !st.doc.has_room(unit) {
++        if !st.has_layer_room(unit) {
+             return None;
+         }
+         let (copy, pairs) = st.doc.duplicate(LayerId(id))?;
+@@ -1546,10 +1542,17 @@ impl CanvasSession {
+     /// An undoable change to the document, called `name` by undo and redo; `f` returns `Some`
+     /// when it changed something (and must leave the document alone otherwise).
+     pub(crate) fn change<T>(&self, name: &str, f: impl FnOnce(&mut Document) -> Option<T>) -> Option<T> {
++        self.change_with_room(name, 0, f)
++    }
++
++    pub(crate) fn change_with_room<T>(&self, name: &str, added: usize, f: impl FnOnce(&mut Document) -> Option<T>) -> Option<T> {
+         let mut guard = self.shared.lock();
+         let st = &mut *guard;
+         st.finish_stroke();
+         st.settle();
++        if added != 0 && !st.has_layer_room(added) {
++            return None;
++        }
+         let before = st.doc.clone();
+         let out = f(&mut st.doc)?;
+         if let Some(canvas) = st.canvas.as_mut() {
+@@ -1602,6 +1605,21 @@ impl CanvasSession {
+ }
+ 
+ impl crate::State {
++    fn editable_layer_capacity(&self) -> usize {
++        let base = self.doc.layer_cap();
++        let Some(canvas) = &self.canvas else { return base };
++        let full = u64::from(self.doc.width()) * u64::from(self.doc.height()) * 4;
++        if full == 0 { return base }
++        let saved = canvas.parked_layer_savings(self.doc.pixel_layer_ids());
++        // Keep transfer buffers available when bringing cold pixels back to the GPU.
++        let extra = saved.saturating_sub(2 * full) / full;
++        base.saturating_add(extra as usize).min(procraft_engine::document::MOST_LAYERS)
++    }
++
++    pub(crate) fn has_layer_room(&self, added: usize) -> bool {
++        self.doc.has_room(added) || self.doc.pixel_layer_ids().count().saturating_add(added) <= self.editable_layer_capacity()
++    }
++
+     /// The layers an edit of what is chosen works on (a transform, Liquify): with several chosen
+     /// or a group current, every paint layer chosen or in a chosen group; else the current layer.
+     /// Only those that can change: unlocked, shown, and not drawn from data (`also` lets one of
+@@ -1758,7 +1776,7 @@ impl CanvasSession {
+     /// plugin: for the core's own work that makes one (a picture of a model, a selection copied to a
+     /// layer, a plugin's own).
+     pub(crate) fn add_layer_quietly(&self) -> u64 {
+-        self.change(crate::message!("new layer"), |d| d.has_room(1).then(|| d.add_layer().0)).unwrap_or(0)
++        self.change_with_room(crate::message!("new layer"), 1, |d| Some(d.add_layer().0)).unwrap_or(0)
+     }
+ }
+ 
+diff --git a/crates/core/src/plugin_layers.rs b/crates/core/src/plugin_layers.rs
+index 0fd0e13..371380b 100644
+--- a/crates/core/src/plugin_layers.rs
++++ b/crates/core/src/plugin_layers.rs
+@@ -2451,11 +2451,9 @@ impl CanvasSession {
+         let label = self.shared.lock().hooks.as_ref().and_then(|hooks| hooks.layer_kind_label(&kind));
+         let Some(label) = label else { return 0 };
+         let id = self
+-            .change(crate::message!("new layer"), |d| {
+-                d.has_room(1).then(|| {
+-                    let name = format!("{label} {}", d.layers().len() + 1);
+-                    d.add_plugin_layer(kind, &name).0
+-                })
++            .change_with_room(crate::message!("new layer"), 1, |d| {
++                let name = format!("{label} {}", d.layers().len() + 1);
++                Some(d.add_plugin_layer(kind, &name).0)
+             })
+             .unwrap_or(0);
+         if id != 0 {
 diff --git a/crates/core/src/project.rs b/crates/core/src/project.rs
 index 1e26bae..1bff5ab 100644
 --- a/crates/core/src/project.rs
@@ -11,8 +182,115 @@ index 1e26bae..1bff5ab 100644
          Ok(a) => a,
          Err(PsdError::TooManyLayers(most)) => {
              return PsdOutcome::TooManyLayers { most: u32::try_from(most).unwrap_or(u32::MAX) };
+diff --git a/crates/core/src/text.rs b/crates/core/src/text.rs
+index 42aff02..d21b7f2 100644
+--- a/crates/core/src/text.rs
++++ b/crates/core/src/text.rs
+@@ -315,7 +315,7 @@ impl CanvasSession {
+                 st.doc.set_current(id);
+                 id
+             }
+-            None if st.doc.has_room(1) => st.doc.add_text_layer(info.into()),
++            None if st.has_layer_room(1) => st.doc.add_text_layer(info.into()),
+             None => return None,
+         };
+         if let Some(canvas) = st.canvas.as_mut() {
+diff --git a/crates/core/src/tween.rs b/crates/core/src/tween.rs
+index fdde4cf..7ec1d3f 100644
+--- a/crates/core/src/tween.rs
++++ b/crates/core/src/tween.rs
+@@ -29,7 +29,7 @@ impl CanvasSession {
+             let frames = animation::frames(&st.doc);
+             let next = frames.iter().position(|f| *f == this).and_then(|i| frames.get(i + 1)).copied()?;
+             let one_layer = |l: LayerId| st.doc.layer(l).is_some_and(|l| l.kind == LayerKind::Paint);
+-            if !one_layer(this) || !one_layer(next) || !st.doc.has_room(1) {
++            if !one_layer(this) || !one_layer(next) || !st.has_layer_room(1) {
+                 return None;
+             }
+             let boxes: Vec<IRect> = [st.painted_box(this), st.painted_box(next)].into_iter().flatten().collect();
+@@ -48,7 +48,7 @@ impl CanvasSession {
+         // the frames as they were read (an undo or a change meanwhile: nothing made)
+         let frames = animation::frames(&st.doc);
+         let still = frames.iter().position(|f| *f == this).and_then(|i| frames.get(i + 1)) == Some(&next);
+-        if !still || !st.doc.has_room(1) {
++        if !still || !st.has_layer_room(1) {
+             return None;
+         }
+         let before = st.doc.clone();
+diff --git a/crates/core/tests/sparse_editing.rs b/crates/core/tests/sparse_editing.rs
+new file mode 100644
+index 0000000..220d397
+--- /dev/null
++++ b/crates/core/tests/sparse_editing.rs
+@@ -0,0 +1,49 @@
++//! The same PSD checked pixel-by-pixel in the engine suite, through the gallery and editor.
++#![allow(clippy::unwrap_used)]
++
++use procraft_core::{CanvasSession, PsdOutcome, import_psd, keep_device, set_layer_budget, set_resident_budget};
++use procraft_gpu::Gpu;
++
++#[test]
++#[ignore = "requires the engine suite fixture and a GPU or a software Vulkan adapter"]
++fn open_edit_and_reopen_sparse_layers() {
++    let source = std::env::var("PROCRAFT_SPARSE_TEST_FILE").unwrap();
++    let dir = std::env::temp_dir().join(format!("sparse-edit-{}", std::process::id()));
++    std::fs::create_dir(&dir).unwrap();
++    let path = dir.to_string_lossy().to_string();
++    let per = 512 * 512 * 4;
++    set_layer_budget(29 * per);
++    set_resident_budget(2 * per);
++    let gpu = Gpu::headless().unwrap();
++    keep_device(&gpu);
++    assert_eq!(import_psd(source, path.clone(), "Motifs".into()), PsdOutcome::Imported);
++    let s = CanvasSession::open(path.clone()).unwrap();
++    s.use_gpu(gpu.clone());
++    assert!(s.canvas_made());
++    assert_eq!(s.layers().len(), 32);
++    assert!(s.layer_stats().maximum >= 34);
++    let motif = s.layers().into_iter().find(|row| !row.current).unwrap().id;
++    assert!(s.select_layer(motif));
++    let original = s.copy_layer().unwrap().rgba;
++    assert!(original.chunks_exact(4).any(|p| p[3] == 255));
++    let copy = s.duplicate_layer(motif).unwrap();
++    assert!(s.rename_layer(copy, "Ribbon copy".into()));
++    let added = s.add_layer();
++    assert_ne!(added, 0);
++    assert!(s.rename_layer(added, "Colour sample".into()));
++    assert!(s.fill_layer(added));
++    s.save(path.clone()).unwrap();
++    drop(s);
++    let reopened = CanvasSession::open(path).unwrap();
++    reopened.use_gpu(gpu);
++    assert!(reopened.canvas_made());
++    assert_eq!(reopened.layers().len(), 34);
++    assert!(reopened.layers().iter().any(|layer| layer.id == added && layer.name == "Colour sample"));
++    assert!(reopened.layers().iter().any(|layer| layer.id == copy && layer.name == "Ribbon copy"));
++    assert!(reopened.select_layer(copy));
++    assert_eq!(reopened.copy_layer().unwrap().rgba, original);
++    assert!(reopened.select_layer(added));
++    assert!(reopened.copy_layer().unwrap().rgba.chunks_exact(4).all(|p| p[3] == 255));
++    drop(reopened);
++    std::fs::remove_dir_all(dir).unwrap();
++}
+diff --git a/crates/engine/src/document.rs b/crates/engine/src/document.rs
+index 41a2aa3..2c2772f 100644
+--- a/crates/engine/src/document.rs
++++ b/crates/engine/src/document.rs
+@@ -624,6 +624,12 @@ static BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
+ /// layers list and each save grow slow for little use.
+ pub const MOST_LAYERS: usize = 1000;
+ 
++/// Conservative RAM charge for the painted rectangle of a parked layer. The allowance covers
++/// incompressible input, two thumbnails of up to 192px square, their allocations and metadata.
++pub fn parked_layer_estimated_bytes(painted: u64) -> u64 {
++    painted.saturating_add(painted.div_ceil(128)).saturating_add(512 << 10)
++}
++
+ /// Layers' worth of the budget kept back for the canvas's own work (the composite, a stroke, a
+ /// layer being changed), as the original keeps four.
+ const LAYERS_KEPT_BACK: u64 = 4;
 diff --git a/crates/engine/src/psd.rs b/crates/engine/src/psd.rs
-index c7166a4..3d83894 100644
+index c7166a4..8e58e22 100644
 --- a/crates/engine/src/psd.rs
 +++ b/crates/engine/src/psd.rs
 @@ -279,6 +279,12 @@ impl<S: Source + ?Sized> PsdArtwork<'_, S> {
@@ -28,7 +306,7 @@ index c7166a4..3d83894 100644
      let psd = parse(src)?;
      let (w, h) = (psd.format.width, psd.format.height);
      // a canvas this device can't hold (its sides, or not one layer's worth of memory for it) is
-@@ -287,22 +293,55 @@ pub fn open<S: Source + ?Sized>(src: &S) -> Result<PsdArtwork<'_, S>, PsdError>
+@@ -287,22 +293,53 @@ pub fn open<S: Source + ?Sized>(src: &S) -> Result<PsdArtwork<'_, S>, PsdError>
      if w > most || h > most || layer_room_for(w, h) == 0 {
          return Err(PsdError::TooLarge);
      }
@@ -61,9 +339,7 @@ index c7166a4..3d83894 100644
 +            // Masks can be opaque outside their PSD record. The merged fallback is full size.
 +            Pixels::Mask(_) | Pixels::Flat => canvas,
 +        };
-+        // No compression savings assumed. Allow for expansion, two 192px RGBA previews,
-+        // their allocations and the layer record.
-+        let charge = bytes + bytes.div_ceil(128) + (512 << 10);
++        let charge = crate::document::parked_layer_estimated_bytes(bytes);
 +        let Some(rest) = remaining.checked_sub(charge) else { return false };
 +        remaining = rest;
 +    }
@@ -92,7 +368,7 @@ index c7166a4..3d83894 100644
      }
      // nothing to bring, or the records unread: the flattened picture
 diff --git a/crates/engine/src/psd/tests.rs b/crates/engine/src/psd/tests.rs
-index 1c22fd2..1d50e1d 100644
+index 1c22fd2..28cd6a2 100644
 --- a/crates/engine/src/psd/tests.rs
 +++ b/crates/engine/src/psd/tests.rs
 @@ -1019,7 +1019,7 @@ fn past_the_layer_cap_the_whole_file_is_turned_away() {
@@ -104,7 +380,7 @@ index 1c22fd2..1d50e1d 100644
          let doc = opened(count).unwrap();
          assert_eq!(doc.pixel_layer_ids().count(), count);
          assert_eq!(opened(count - 1).err(), Some(PsdError::TooManyLayers(count - 1)));
-@@ -1027,6 +1027,38 @@ fn past_the_layer_cap_the_whole_file_is_turned_away() {
+@@ -1027,6 +1027,41 @@ fn past_the_layer_cap_the_whole_file_is_turned_away() {
      }
  }
  
@@ -115,6 +391,9 @@ index 1c22fd2..1d50e1d 100644
 +        Raw { rect: [n, n, n + 1, n + 1], name: "Motif", ..Raw::default() }.filled([n as u8, 80, 160, 255])
 +    }).collect();
 +    let bytes = raw_psd(w, h, &records, [0; 4]);
++    if let Some(path) = std::env::var_os("PROCRAFT_SPARSE_TEST_FILE") {
++        std::fs::write(path, &bytes).unwrap();
++    }
 +    let open_file = |cache| open_within(parse(bytes.as_slice()).unwrap(), 25, cache);
 +    assert_eq!(open_file(0).err(), Some(PsdError::TooManyLayers(25)));
 +    assert_eq!(open_file(25 << 20).err(), Some(PsdError::TooManyLayers(25)));
@@ -143,3 +422,31 @@ index 1c22fd2..1d50e1d 100644
  #[test]
  fn a_canvas_no_device_holds_is_turned_away_before_anything_is_read() {
      // a few bytes saying a canvas of a gigabyte a layer: turned away, nothing made for it
+diff --git a/crates/gpu/src/canvas.rs b/crates/gpu/src/canvas.rs
+index 4efaa63..a1c2e1b 100644
+--- a/crates/gpu/src/canvas.rs
++++ b/crates/gpu/src/canvas.rs
+@@ -7213,6 +7213,23 @@ impl Canvas {
+         self.parked.keys().filter(|id| !self.layers.contains_key(*id)).count()
+     }
+ 
++    /// Full-layer memory actually saved by the document's non-resident painted rectangles.
++    /// Resident, missing and pending layers earn no credit towards adding another layer.
++    pub fn parked_layer_savings(&self, ids: impl Iterator<Item = LayerId>) -> u64 {
++        if self.resident_budget == 0 {
++            return 0;
++        }
++        let full = u64::from(self.width) * u64::from(self.height) * 4;
++        ids.filter(|id| !self.layers.contains_key(id))
++            .filter_map(|id| self.parked.get(&id))
++            .map(|parked| {
++                let painted = parked.rect.map_or(0, |r| u64::from(r.width()) * u64::from(r.height()) * 4);
++                let held = procraft_engine::document::parked_layer_estimated_bytes(painted.max(parked.lz4.len() as u64));
++                full.saturating_sub(held)
++            })
++            .sum()
++    }
++
+     /// Gives layer `id` its texture again from its compressed pixels, if it is parked; whether
+     /// it has one now. Its pixels go up before any work recorded in this render.
+     fn restore(&mut self, gpu: &Gpu, id: LayerId) -> bool {

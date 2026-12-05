@@ -63,10 +63,11 @@ jobs:
           from pathlib import Path
           import sys
           source = Path("nix/ios/toolchain.nix")
-          before = 'xcodeApp = "/Applications/Xcode.app";'
+          before = 'impureHostDeps = [\n    xcodeApp\n  ];'
           text = source.read_text()
           assert text.count(before) == 1
-          source.write_text(text.replace(before, f'xcodeApp = "{sys.argv[1]}";'))
+          if sys.argv[1] != "/Applications/Xcode.app":
+              source.write_text(text.replace(before, f'impureHostDeps = [ xcodeApp "{sys.argv[1]}" ];'))
           PY
       - name: Build and verify the unsigned IPA
         working-directory: librepaint
@@ -88,6 +89,38 @@ jobs:
           name: LibrePaint-qtfix-zh_CN
           path: dist/*.ipa
           if-no-files-found: error
+
+  sparse-editor-test:
+    if: inputs.app != 'LibrePaint'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      PROCRAFT_SPARSE_TEST_FILE: ${{ github.workspace }}/motifs.psd
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: lashmanRB/procraft
+          ref: 9e49109786df5f56dc42aac869bf48be984460ed
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: build-recipe
+          persist-credentials: false
+      - name: Configure the renderer and run the editor test
+        run: |
+          git apply build-recipe/procraft-sparse-psd.diff
+          sudo apt-get update -qq
+          sudo apt-get install -y mesa-vulkan-drivers libfontconfig1-dev libasound2-dev libudev-dev
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP"
+          VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp*.json' -print -quit)"
+          export VK_ICD_FILENAMES
+          test -f "$VK_ICD_FILENAMES"
+          rustup toolchain install 1.99.0 --profile minimal
+          rustup override set 1.99.0
+          cargo test --locked -p procraft-engine --lib parked_sparse_psd
+          test -s "$PROCRAFT_SPARSE_TEST_FILE"
+          cargo test --locked -p procraft-core --test sparse_editing -- --ignored --nocapture
 
   procraft:
     if: inputs.app != 'LibrePaint'
