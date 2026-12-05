@@ -52,7 +52,22 @@ jobs:
             experimental-features = nix-command flakes
             sandbox = true
             sandbox-fallback = false
-            allowed-impure-host-deps = /Applications/Xcode.app
+      - name: Add the selected Xcode to the runner's existing Nix host paths
+        working-directory: librepaint
+        run: |
+          defaults="$(nix config show allowed-impure-host-deps)"
+          xcode="$(cd -P /Applications/Xcode.app && pwd -P)"
+          printf '\nallowed-impure-host-deps = %s /Applications/Xcode.app %s\n' "$defaults" "$xcode" | sudo tee -a /etc/nix/nix.conf
+          sudo launchctl kickstart -k system/org.nixos.nix-daemon
+          python3 - "$xcode" <<'PY'
+          from pathlib import Path
+          import sys
+          source = Path("nix/ios/toolchain.nix")
+          before = 'xcodeApp = "/Applications/Xcode.app";'
+          text = source.read_text()
+          assert text.count(before) == 1
+          source.write_text(text.replace(before, f'xcodeApp = "{sys.argv[1]}";'))
+          PY
       - name: Build and verify the unsigned IPA
         working-directory: librepaint
         run: |
