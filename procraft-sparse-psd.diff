@@ -40,6 +40,20 @@ index 72087c9..27779f3 100644
   "miniz_oxide 0.8.9",
   "serde",
   "serde_json",
+diff --git a/crates/core/Cargo.toml b/crates/core/Cargo.toml
+index b09833b..f279c04 100644
+--- a/crates/core/Cargo.toml
++++ b/crates/core/Cargo.toml
+@@ -26,7 +26,8 @@ thiserror = { workspace = true }
+ # waits for the GPU to say whether the window's surface took its configuration
+ pollster = { workspace = true }
+ serde = { workspace = true }
+-serde_json = { workspace = true }
++# Preserve Photoshop's binary64 effect percentages through the gallery's JSON save/reopen.
++serde_json = { workspace = true, features = ["float_roundtrip"] }
+ png = { workspace = true }
+ # what plugins hand the app to unpack (see plugin_commands.rs)
+ miniz_oxide = { workspace = true }
 diff --git a/crates/core/src/bars.rs b/crates/core/src/bars.rs
 index 093fee3..b0db40f 100644
 --- a/crates/core/src/bars.rs
@@ -1138,16 +1152,25 @@ index 1e26bae..b44ec8d 100644
  }
 diff --git a/crates/core/src/project/preserved_psd.rs b/crates/core/src/project/preserved_psd.rs
 new file mode 100644
-index 0000000..fa27ed6
+index 0000000..5722ff7
 --- /dev/null
 +++ b/crates/core/src/project/preserved_psd.rs
-@@ -0,0 +1,200 @@
+@@ -0,0 +1,209 @@
 +use super::*;
 +use procraft_engine::psd::{FileSource, PsdArtwork, Source, preserve};
 +use std::collections::{BTreeMap, BTreeSet};
 +use std::io::{self, Read};
 +
 +const BASE: &str = "photoshop-baseline";
++
++#[cfg(test)]
++#[test]
++fn gallery_json_preserves_binary64_ink_percentages() {
++    let ink = [28.026244044303894_f64, 59.00358557701111, 11.665522307157516, 0.15259021893143654];
++    let bytes = serde_json::to_vec(&ink).unwrap();
++    let restored: [f64; 4] = serde_json::from_slice(&bytes).unwrap();
++    assert_eq!(restored.map(f64::to_bits), ink.map(f64::to_bits));
++}
 +
 +#[derive(serde::Serialize, serde::Deserialize)]
 +struct Baseline {

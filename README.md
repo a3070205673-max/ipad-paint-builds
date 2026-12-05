@@ -39,6 +39,8 @@ ProCraft 的源码提交记录在 `.github/workflows/ipad.yml` 的 `procraft` �
 
 808 版在画布、图库分享和拖出时都为导入的 Photoshop 原稿使用保留结构的导出方式。原稿为 PSB 时，导出的扩展名是 `.psb`。普通模式的半透明颜色叠加在主画布按墨版混合，再通过原稿 ICC 转为显示颜色。原像素的分色缓存有容量上限，修改过的像素会按原稿 ICC 重新分色。图层列表中的小缩略图只用于辨认图层。
 
+809 版使工程保存和重开时可精确还原颜色叠加的双精度四色百分比。
+
 ProCraft 在 iPad 上使用自己的图层渲染器。当前单个「正常」颜色叠加有专用的显示和编辑支持。其他 Photoshop 样式、调整图层和填充不透明度在 iPad 上的外观取决于导入器支持范围。LibrePaint v1.0.3 的 [PSD 写入器](https://github.com/serika12345/librepaint/blob/4292db0e6fb0a1311d5f3e0caf33b03f451dc4c5/libs/psd/psd_layer_section.cpp#L695-L704) 将剪贴标志写为零。评估 PSD 往返时，请用副本在桌面 Photoshop 检查分组、剪贴关系、蒙版和可编辑属性。
 
 公开仓库可使用 GitHub 的标准 macOS 运行器。LibrePaint 初次编译会构建 Qt、KDE 组件和绘图程序，受运行器可用空间和单次执行时长限制。构建会校验安装包和中文资源，画笔与中文界面仍需在 iPad 上实际打开验证。
