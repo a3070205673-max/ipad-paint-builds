@@ -40,6 +40,210 @@ index 72087c9..27779f3 100644
   "miniz_oxide 0.8.9",
   "serde",
   "serde_json",
+diff --git a/crates/core/src/bars.rs b/crates/core/src/bars.rs
+index 093fee3..2da6789 100644
+--- a/crates/core/src/bars.rs
++++ b/crates/core/src/bars.rs
+@@ -189,6 +189,10 @@ struct Bars {
+     snap: f32,
+     /// Each bar's length and thickness, laid down.
+     sizes: [(f32, f32); 4],
++    /// Common rail width for hosts that align all vertically docked controls.
++    upright_width: Option<f32>,
++    left_paint: bool,
++    belt_visible: bool,
+     /// Where the app always has each.
+     own: [Option<BarPlace>; 4],
+     /// Each moved bar's place, portrait and landscape.
+@@ -228,6 +232,10 @@ impl BarLayout {
+         for bar in kept.split(';') {
+             let words: Vec<&str> = bar.split_whitespace().collect();
+             let Some((name, places)) = words.split_first() else { continue };
++            if *name == "left-paint" {
++                b.left_paint = true;
++                continue;
++            }
+             if *name == COLLAPSED_WORD {
+                 let mut way = None;
+                 for word in places {
+@@ -265,6 +273,9 @@ impl BarLayout {
+     pub fn kept(&self) -> String {
+         let b = self.lock();
+         let mut bars = Vec::new();
++        if b.left_paint {
++            bars.push("left-paint".to_owned());
++        }
+         for bar in BARS {
+             let mut words = vec![bar.word().to_owned()];
+             for (way, letter) in [(0, "P"), (1, "L")] {
+@@ -322,6 +333,29 @@ impl BarLayout {
+         }
+     }
+ 
++    pub fn set_upright_width(&self, width: f32) {
++        self.lock().upright_width = Some(width).filter(|w| w.is_finite() && *w > 0.0);
++    }
++
++    /// Overlay a responsive left rail on the saved custom arrangement. Turning it off restores it.
++    pub fn set_left_paint(&self, on: bool) {
++        let mut b = self.lock();
++        b.left_paint = on;
++        b.held = None;
++    }
++
++    pub fn left_paint(&self) -> bool {
++        self.lock().left_paint
++    }
++
++    pub fn set_belt_visible(&self, visible: bool) {
++        self.lock().belt_visible = visible;
++    }
++
++    pub fn paint_rail_scale(&self) -> f32 {
++        self.lock().rail_scale()
++    }
++
+     /// Where `bar` shows: where it was moved to in this way of turning, inside the window; else where
+     /// the app always has it.
+     pub fn shown(&self, bar: LayoutBar) -> Option<BarPlace> {
+@@ -567,6 +601,9 @@ impl BarLayout {
+     /// pointer until let go.
+     pub fn hold(&self, bar: LayoutBar, x: f32, y: f32) -> bool {
+         let mut b = self.lock();
++        if b.left_paint {
++            return false;
++        }
+         let start = b.moved_place(bar).or_else(|| b.own.get(bar.at()).copied().flatten());
+         let Some(start) = start.filter(|_| b.editing && x.is_finite() && y.is_finite()) else { return false };
+         // (collapsed, it comes back out to be moved)
+@@ -609,6 +646,7 @@ impl BarLayout {
+     /// Every bar back where the app always has it, in both ways of turning.
+     pub fn reset(&self) {
+         let mut b = self.lock();
++        b.left_paint = false;
+         b.moved = [[None; 4]; 2];
+         b.collapsed = [[false; 4]; 2];
+         b.held = None;
+@@ -621,6 +659,7 @@ impl BarLayout {
+     pub(crate) fn replace_kept(&self, kept: &str) {
+         {
+             let mut b = self.lock();
++            b.left_paint = false;
+             b.moved = Default::default();
+             b.collapsed = Default::default();
+             b.held = None;
+@@ -634,6 +673,20 @@ impl BarLayout {
+ }
+ 
+ impl Bars {
++    fn rail_top(&self) -> f32 {
++        self.sizes[LayoutBar::TopLeft.at()].1 + 4.0
++    }
++
++    fn rail_scale(&self) -> f32 {
++        if !self.left_paint {
++            return 1.0;
++        }
++        let mut length = self.sizes[LayoutBar::TopRight.at()].0 + self.sizes[LayoutBar::SideBar.at()].0;
++        if self.belt_visible {
++            length += self.sizes[LayoutBar::Belt.at()].0;
++        }
++        ((self.window.1 - self.rail_top() - 12.0) / length.max(1.0)).clamp(0.01, 1.0)
++    }
+     fn landscape(&self) -> bool {
+         self.window.0 >= self.window.1
+     }
+@@ -649,8 +702,10 @@ impl Bars {
+     /// What `bar` covers at `place`.
+     fn rect(&self, bar: LayoutBar, place: BarPlace) -> LayoutRect {
+         let (length, thickness) = self.sizes.get(bar.at()).copied().unwrap_or((0.0, 0.0));
+-        let (width, height) = if place.vertical { (thickness, length) } else { (length, thickness) };
+-        LayoutRect { x: place.x, y: place.y, width, height }
++        let (width, height) =
++            if place.vertical { (self.upright_width.unwrap_or(thickness), length) } else { (length, thickness) };
++        let scale = if place.vertical && bar != LayoutBar::TopLeft { self.rail_scale() } else { 1.0 };
++        LayoutRect { x: place.x, y: place.y, width: width * scale, height: height * scale }
+     }
+ 
+     /// `bar` at `place`, inside the window (from its top-left where it doesn't fit).
+@@ -696,6 +751,19 @@ impl Bars {
+     }
+ 
+     fn moved_place(&self, bar: LayoutBar) -> Option<BarPlace> {
++        if self.left_paint {
++            self.own[bar.at()]?;
++            let scale = self.rail_scale();
++            let top = self.rail_top();
++            let tools_end = top + self.sizes[LayoutBar::TopRight.at()].0 * scale;
++            let y = match bar {
++                LayoutBar::TopRight => top,
++                LayoutBar::SideBar => tools_end + 2.0,
++                LayoutBar::Belt if self.belt_visible => tools_end + 4.0 + self.sizes[LayoutBar::SideBar.at()].0 * scale,
++                _ => return None,
++            };
++            return Some(BarPlace { x: 0.0, y, vertical: true });
++        }
+         let p = self.moved.get(self.way()).and_then(|m| m.get(bar.at())).copied().flatten()?;
+         Some(self.inside(bar, p))
+     }
+@@ -726,7 +794,7 @@ impl Bars {
+         if self.fixed.get(bar.at()).copied().unwrap_or(false) {
+             return placed(start.vertical, x, y);
+         }
+-        let thickness = self.sizes.get(bar.at()).map_or(0.0, |s| s.1);
++        let thickness = self.rect(bar, BarPlace { vertical: true, ..start }).width;
+         // the pointer, and where it holds the bar: along its length from its start, and across it
+         // (turning, the bar turns about the finger, the place held staying under it)
+         let pointer = (held.from.0 + dx, held.from.1 + dy);
+@@ -812,6 +880,48 @@ mod tests {
+         BarPlace { x, y, vertical }
+     }
+ 
++    #[test]
++    fn upright_bars_and_belt_share_the_side_rail_width() {
++        let bars = bars();
++        bars.set_upright_width(63.0);
++        bars.set_bar(LayoutBar::Belt, at(0.0, 800.0, true), 127.0, 35.0);
++        assert_eq!(bars.rect(LayoutBar::TopRight).unwrap().height, 48.0);
++        assert_eq!(bars.rect(LayoutBar::SideBar).unwrap().width, 63.0);
++        assert_eq!(bars.rect(LayoutBar::Belt).unwrap().width, 63.0);
++        bars.hold(LayoutBar::TopRight, 1310.0, 10.0);
++        let placed = bars.drag(1595.0, 450.0).unwrap();
++        assert!(placed.vertical);
++        let rect = bars.rect(LayoutBar::TopRight).unwrap();
++        assert_eq!((rect.width, rect.right()), (63.0, 1600.0));
++    }
++
++    #[test]
++    fn left_drawing_fits_an_ipad_and_restores_the_custom_arrangement() {
++        let bars = bars();
++        bars.set_bar(LayoutBar::Belt, at(12.0, 800.0, false), 240.0, 36.0);
++        bars.set_belt_visible(true);
++        bars.set_upright_width(51.0);
++        bars.read_kept("top_right L 450 160 0".to_string());
++        let before = bars.shown(LayoutBar::TopRight).unwrap();
++        bars.set_left_paint(true);
++        for (w, h) in [(1000.0, 650.0), (650.0, 1000.0), (530.0, 390.0)] {
++            bars.set_window(w, h, 16.0);
++            let tools = bars.rect(LayoutBar::TopRight).unwrap();
++            let side = bars.rect(LayoutBar::SideBar).unwrap();
++            let belt = bars.rect(LayoutBar::Belt).unwrap();
++            assert!(tools.x == 0.0 && side.x == 0.0 && belt.x == 0.0);
++            assert!(tools.width == side.width && side.width == belt.width);
++            assert!(tools.bottom() <= side.y && side.bottom() <= belt.y && belt.bottom() <= h);
++        }
++        let kept = bars.kept();
++        bars.reset();
++        bars.read_kept(kept);
++        assert!(bars.left_paint());
++        bars.set_window(1600.0, 1000.0, 16.0);
++        bars.set_left_paint(false);
++        assert_eq!(bars.shown(LayoutBar::TopRight).unwrap(), before);
++    }
++
+     #[test]
+     fn a_bar_is_where_the_app_has_it_until_moved_and_moves_only_while_editing() {
+         let bars = bars();
 diff --git a/crates/core/src/clipboard.rs b/crates/core/src/clipboard.rs
 index b4a1c9a..bf9d750 100644
 --- a/crates/core/src/clipboard.rs
@@ -91,47 +295,135 @@ index 2a583da..bc302ad 100644
          }
          let fit = Fit::new(&bundle, st.doc.width(), st.doc.height());
 diff --git a/crates/core/src/layers.rs b/crates/core/src/layers.rs
-index c0d9c44..3202bec 100644
+index c0d9c44..9e6a313 100644
 --- a/crates/core/src/layers.rs
 +++ b/crates/core/src/layers.rs
-@@ -7,6 +7,36 @@ use crate::CanvasSession;
+@@ -1,12 +1,110 @@
+ //! Layers: the list the layers panel shows and every change to it, each one undoable. A slider
+ //! drag (opacity, background colour) is one undo step from where it began to `done`.
+ 
+-use procraft_engine::document::{BlendMode, Document, LayerId, LayerKind, Place, Unseen};
++use procraft_engine::document::{BlendMode, ColorOverlay, Document, Layer, LayerId, LayerKind, Place, Unseen};
++use procraft_engine::profile::Profile;
+ 
+ use crate::CanvasSession;
  
  pub(crate) const BLEND_MODE_STEP: &str = crate::message!("blend mode");
  
-+#[derive(uniffi::Record)]
++#[derive(Clone, Debug, PartialEq, uniffi::Record)]
 +pub struct OverlaySettings {
 +    pub srgb: u32,
 +    pub percent: f64,
 +    pub enabled: bool,
 +}
 +
++fn can_edit_overlay(doc: &Document, layer: &Layer) -> bool {
++    layer.kind == LayerKind::Paint && !layer.overlay_read_only && !doc.is_locked(layer.id)
++}
++
++fn overlay_settings(doc: &Document, style: &ColorOverlay) -> OverlaySettings {
++    OverlaySettings { srgb: doc.profile.convert_rgb(style.rgb, Profile::Srgb), percent: style.percent, enabled: style.enabled }
++}
++
++fn overlay_from_picker(doc: &Document, id: LayerId, srgb: u32, percent: f64, enabled: bool) -> Option<ColorOverlay> {
++    let layer = doc.layer(id)?;
++    if !can_edit_overlay(doc, layer) || !(0.0..=100.0).contains(&percent) || srgb > 0xffffff { return None; }
++    // Changing opacity alone keeps the original wide-gamut colour at full precision.
++    let rgb = layer.color_overlay.as_ref()
++        .filter(|s| doc.profile.convert_rgb(s.rgb, Profile::Srgb) == srgb)
++        .map_or_else(|| Profile::Srgb.convert_rgb(srgb, doc.profile), |s| s.rgb);
++    Some(ColorOverlay { rgb, percent, enabled })
++}
++
++#[derive(uniffi::Object)]
++pub struct OverlayPress {
++    press: std::sync::Arc<procraft_engine::psd::PrintPress>,
++}
++
++#[uniffi::export]
++impl OverlayPress {
++    pub fn percentages(&self, srgb: u32) -> Vec<f64> { self.press.ink_percent(srgb) }
++    pub fn srgb(&self, percentages: Vec<f64>) -> Option<u32> {
++        let values: [f64; 4] = percentages.try_into().ok()?;
++        values.iter().all(|v| (0.0..=100.).contains(v)).then(|| self.press.srgb_from_percent(values))
++    }
++}
++
 +#[uniffi::export]
 +impl CanvasSession {
-+    pub fn color_overlay(&self,id:u64)->Option<OverlaySettings> {
-+        let st=self.shared.lock();
-+        let layer=st.doc.layer(LayerId(id))?;
-+        if layer.kind!=LayerKind::Paint || layer.locked || layer.overlay_read_only {return None;}
-+        Some(layer.color_overlay.as_ref().map_or(OverlaySettings{srgb:0,percent:100.,enabled:false},|s|
-+            OverlaySettings{srgb:st.doc.profile.convert_rgb(s.rgb,procraft_engine::profile::Profile::Srgb),
-+                percent:s.percent,enabled:s.enabled}))
++    pub fn overlay_press(&self, dir: String) -> Option<std::sync::Arc<OverlayPress>> {
++        use procraft_engine::psd::PrintPress;
++        use std::sync::Arc;
++        let native = self.shared.lock().doc.press();
++        let press = match native {
++            Some(icc) => Arc::new(PrintPress::new(&icc.bytes)?),
++            None => PrintPress::from_psd(&std::path::Path::new(&dir).join("photoshop-source.psd"))?,
++        };
++        Some(Arc::new(OverlayPress { press }))
 +    }
-+    pub fn set_color_overlay(&self,id:u64,srgb:u32,percent:f64,enabled:bool)->bool {
-+        if !percent.is_finite() || !(0.0..=100.).contains(&percent) || srgb>0xffffff {return false;}
-+        self.change("Color Overlay",|d| {
-+            let id=LayerId(id);
-+            let old=d.layer(id)?.color_overlay.as_ref();
-+            let space=procraft_engine::profile::Profile::Srgb;
-+            // Moving only the opacity must not re-quantize an out-of-sRGB source effect colour.
-+            let rgb=old.filter(|s|d.profile.convert_rgb(s.rgb,space)==srgb).map_or_else(||space.convert_rgb(srgb,d.profile),|s|s.rgb);
-+            d.set_color_overlay(id,procraft_engine::document::ColorOverlay{rgb,percent,enabled}).then_some(())
++    pub fn color_overlay(&self, id: u64) -> Option<OverlaySettings> {
++        let st = self.shared.lock();
++        let layer = st.doc.layer(LayerId(id))?;
++        can_edit_overlay(&st.doc, layer).then(|| layer.color_overlay.as_ref().map_or(
++            OverlaySettings { srgb: 0, percent: 100., enabled: false }, |s| overlay_settings(&st.doc, s)))
++    }
++    pub fn set_color_overlay(&self, id: u64, srgb: u32, percent: f64, enabled: bool) -> bool {
++        let id = LayerId(id);
++        self.change("Color Overlay", |doc| {
++            let style = overlay_from_picker(doc, id, srgb, percent, enabled)?;
++            doc.set_color_overlay(id, style).then_some(())
 +        }).is_some()
++    }
++
++    /// Preview on the display without marking artwork pixels dirty or creating an undo step.
++    pub fn preview_color_overlay(&self, id: u64, srgb: u32, percent: f64, enabled: bool) -> bool {
++        let mut st = self.shared.lock();
++        let id = LayerId(id);
++        let Some(style) = overlay_from_picker(&st.doc, id, srgb, percent, enabled) else { return false };
++        let Some(canvas) = st.canvas.as_mut() else { return false };
++        canvas.preview_overlay(id, style);
++        self.shared.frame(&mut st);
++        true
++    }
++
++    pub fn finish_color_overlay(&self, id: u64, commit: bool) -> bool {
++        let mut st = self.shared.lock();
++        let id = LayerId(id);
++        let Some(style) = st.canvas.as_mut().and_then(|canvas| canvas.finish_overlay_preview(id)) else { return false };
++        if commit && st.doc.layer(id).is_some_and(|layer| can_edit_overlay(&st.doc, layer)) {
++            st.finish_stroke();
++            st.settle();
++            let before = st.doc.clone();
++            if st.doc.set_color_overlay(id, style) {
++                if let Some(canvas) = st.canvas.as_mut() {
++                    canvas.name_next_step("Color Overlay");
++                    canvas.record_document(before);
++                }
++                st.revision += 1;
++            }
++        }
++        self.shared.frame(&mut st);
++        true
 +    }
 +}
 +
  #[derive(Clone, Debug, PartialEq, uniffi::Record)]
  pub struct LayerInfo {
      pub id: u64,
-@@ -497,7 +527,7 @@ impl CanvasSession {
+@@ -17,6 +115,12 @@ pub struct LayerInfo {
+     pub blend: u32,
+     pub alpha_lock: bool,
+     pub clipped: bool,
++    #[uniffi(default = false)]
++    pub can_edit_color_overlay: bool,
++    #[uniffi(default = false)]
++    pub has_color_overlay: bool,
++    #[uniffi(default = None)]
++    pub overlay_appearance: Option<OverlaySettings>,
+     pub locked: bool,
+     pub current: bool,
+     /// Picked to act on together with the current layer.
+@@ -497,7 +601,7 @@ impl CanvasSession {
          let all = |of: &dyn Fn(&Document) -> usize| count(docs.iter().map(|d| of(d)).sum());
          let kind = |k: LayerKind| all(&|d| d.layers().iter().filter(|l| l.kind == k).count());
          LayerStats {
@@ -140,7 +432,17 @@ index c0d9c44..3202bec 100644
              used: all(&|d| d.pixel_layer_ids().count()),
              assisted: all(&|d| d.layers().iter().filter(|l| l.assisted).count()),
              clipping: all(&|d| d.layers().iter().filter(|l| l.clipped).count()),
-@@ -596,10 +626,7 @@ impl CanvasSession {
+@@ -534,6 +638,9 @@ impl CanvasSession {
+                 blend: l.blend.id(),
+                 alpha_lock: l.alpha_lock,
+                 clipped: l.clipped,
++                can_edit_color_overlay: can_edit_overlay(&st.doc, l),
++                has_color_overlay: l.color_overlay.is_some(),
++                overlay_appearance: l.color_overlay.as_ref().map(|s| overlay_settings(&st.doc, s)),
+                 // a plugin's layer its plugin can't take strokes on (off, say) shows locked
+                 locked: st.doc.is_locked(l.id) || st.plugin_layer_off(l.id),
+                 current: l.id == current,
+@@ -596,10 +703,7 @@ impl CanvasSession {
      /// "Frame N" ("Page N") by the frames there are with it. With a layer inside a group current,
      /// it goes above that group's frame, at the top level, not into the group.
      pub fn add_frame(&self) -> u64 {
@@ -152,7 +454,7 @@ index c0d9c44..3202bec 100644
              let pages = d.animation.as_ref().is_some_and(|a| a.pages);
              // the frame the current layer is drawn in: its outermost group, or itself
              let mut frame = d.current();
-@@ -681,7 +708,7 @@ impl CanvasSession {
+@@ -681,7 +785,7 @@ impl CanvasSession {
          let before = st.doc.clone();
          let mut trial = st.doc.clone();
          let Some(pairs) = trial.duplicate_chosen() else { return false };
@@ -161,7 +463,7 @@ index c0d9c44..3202bec 100644
              return false;
          }
          st.doc = trial;
-@@ -755,8 +782,7 @@ impl CanvasSession {
+@@ -755,8 +859,7 @@ impl CanvasSession {
  
      /// Gives paint layer `id` a mask (white: showing all of it), made current; returns its id.
      pub fn add_mask(&self, id: u64) -> Option<u64> {
@@ -171,7 +473,7 @@ index c0d9c44..3202bec 100644
          let mut guard = self.shared.lock();
          let st = &mut *guard;
          let white = vec![255u8; st.doc.width() as usize * st.doc.height() as usize * 4];
-@@ -1408,7 +1434,7 @@ impl CanvasSession {
+@@ -1408,7 +1511,7 @@ impl CanvasSession {
                  })
                  .count()
          });
@@ -180,7 +482,7 @@ index c0d9c44..3202bec 100644
              return None;
          }
          let (copy, pairs) = st.doc.duplicate(LayerId(id))?;
-@@ -1546,10 +1572,17 @@ impl CanvasSession {
+@@ -1546,10 +1649,17 @@ impl CanvasSession {
      /// An undoable change to the document, called `name` by undo and redo; `f` returns `Some`
      /// when it changed something (and must leave the document alone otherwise).
      pub(crate) fn change<T>(&self, name: &str, f: impl FnOnce(&mut Document) -> Option<T>) -> Option<T> {
@@ -198,7 +500,7 @@ index c0d9c44..3202bec 100644
          let before = st.doc.clone();
          let out = f(&mut st.doc)?;
          if let Some(canvas) = st.canvas.as_mut() {
-@@ -1602,6 +1635,21 @@ impl CanvasSession {
+@@ -1602,6 +1712,21 @@ impl CanvasSession {
  }
  
  impl crate::State {
@@ -220,7 +522,7 @@ index c0d9c44..3202bec 100644
      /// The layers an edit of what is chosen works on (a transform, Liquify): with several chosen
      /// or a group current, every paint layer chosen or in a chosen group; else the current layer.
      /// Only those that can change: unlocked, shown, and not drawn from data (`also` lets one of
-@@ -1758,7 +1806,7 @@ impl CanvasSession {
+@@ -1758,7 +1883,7 @@ impl CanvasSession {
      /// plugin: for the core's own work that makes one (a picture of a model, a selection copied to a
      /// layer, a plugin's own).
      pub(crate) fn add_layer_quietly(&self) -> u64 {
@@ -229,6 +531,226 @@ index c0d9c44..3202bec 100644
      }
  }
  
+diff --git a/crates/core/src/layout.rs b/crates/core/src/layout.rs
+index 09f70d6..1aa1e1a 100644
+--- a/crates/core/src/layout.rs
++++ b/crates/core/src/layout.rs
+@@ -389,6 +389,7 @@ struct Held {
+ #[derive(Debug)]
+ struct Inner {
+     look: PanelLayoutLook,
++    resize_colours: bool,
+     /// Which panels the plugins let float (by their place among those kept: the colour panel always
+     /// may), as they said at their generation.
+     floats: [bool; PIECES],
+@@ -434,6 +435,7 @@ impl Default for Inner {
+     fn default() -> Inner {
+         Inner {
+             look: PanelLayoutLook::default(),
++            resize_colours: false,
+             floats: KEPT.map(|p| p == LayoutPiece::Colours),
+             told: None,
+             room: FloatingRoom { left: 0.0, top: 0.0, right: 1.0, bottom: 1.0 },
+@@ -543,6 +545,11 @@ impl PanelLayout {
+         self.set_size(LayoutPiece::Colours, width, height);
+     }
+ 
++    /// Hosts with a resizable colour picker use the same saved geometry with or without layout plugins.
++    pub fn enable_colour_resizing(&self) {
++        self.lock().resize_colours = true;
++    }
++
+     /// How big `piece` is in its own points, as the app lays it out now: for a piece that isn't
+     /// sized (see [`piece_sizes`]), what it shows at. A size that isn't one is passed over.
+     pub fn set_size(&self, piece: LayoutPiece, width: f32, height: f32) {
+@@ -1147,7 +1154,7 @@ impl Inner {
+     /// Whether the plugins let `piece` float now (see [`PanelLayout::may_float`]).
+     fn may(&self, piece: LayoutPiece) -> bool {
+         match piece {
+-            LayoutPiece::Colours => self.look.on,
++            LayoutPiece::Colours => self.look.on || self.resize_colours,
+             _ => piece.kept_at().and_then(|at| self.floats.get(at)).copied().unwrap_or(false),
+         }
+     }
+@@ -1176,6 +1183,16 @@ impl Inner {
+         }
+         let (width, height) =
+             piece.kept_at().and_then(|at| self.sizes.get(at)).copied().unwrap_or((sizes.width, sizes.height));
++        if piece == LayoutPiece::Colours && self.resize_colours {
++            return PieceSizes {
++                width,
++                height,
++                least_width: width * 0.75,
++                most_width: width * 2.0,
++                least_height: height * 0.75,
++                sizable: true,
++            };
++        }
+         PieceSizes { width, least_width: width, most_width: width, height, least_height: height, sizable: false }
+     }
+ 
+@@ -1304,7 +1321,18 @@ impl Inner {
+     fn shown_spot(&self, piece: LayoutPiece, spot: Spot) -> PieceShown {
+         let k = self.scale;
+         let sizes = self.sizes_of(piece);
+-        let spot = if sizes.sizable { spot } else { Spot { width: sizes.width, height: sizes.height, ..spot } };
++        let spot = if piece == LayoutPiece::Colours && self.resize_colours {
++            // Width is the saved zoom. Changing picker mode may change its intrinsic height.
++            let limit = ((self.room.right - self.room.left) / k)
++                .min((self.room.bottom - self.room.top) / k * sizes.width / sizes.height)
++                .max(1.0);
++            let width = spot.width.clamp(sizes.least_width, sizes.most_width).min(limit);
++            Spot { width, height: width * sizes.height / sizes.width, ..spot }
++        } else if sizes.sizable {
++            spot
++        } else {
++            Spot { width: sizes.width, height: sizes.height, ..spot }
++        };
+         if spot.folded {
+             let tab = tab_of(&spot, k);
+             let placed = docked_place(tab, spot.dock, self.room, self.bar);
+@@ -1320,7 +1348,12 @@ impl Inner {
+         }
+         let window = if sizes.sizable {
+             let window = FloatingWindow { open: true, x: spot.x, y: spot.y, width: spot.width, height: spot.height };
+-            let sized = fitted(sizes, window, self.room, k);
++            let limits = if piece == LayoutPiece::Colours && self.resize_colours {
++                PieceSizes { least_width: spot.width, least_height: spot.height, ..sizes }
++            } else {
++                sizes
++            };
++            let sized = fitted(limits, window, self.room, k);
+             let rect = docked_place(
+                 LayoutRect { x: sized.x, y: sized.y, width: sized.width * k, height: sized.height * k },
+                 spot.dock,
+@@ -1376,28 +1409,57 @@ impl Inner {
+             if !sizes.sizable {
+                 return start;
+             }
+-            let window =
+-                FloatingWindow { open: true, x: start.x, y: start.y, width: start.width, height: start.height };
++            // Mirror a docked window when its handle is on the inward-facing corner.
++            // The shared bottom-right resize and snapping routine can then keep the opposite edges fixed.
++            let left = start.dock.right && held.from.0 < rect.x + rect.width / 2.0;
++            let top = start.dock.bottom && held.from.1 < rect.y + rect.height / 2.0;
++            let mirror = |r: LayoutRect| LayoutRect {
++                x: if left { self.room.left + self.room.right - r.right() } else { r.x },
++                y: if top { self.room.top + self.room.bottom - r.bottom() } else { r.y },
++                ..r
++            };
++            let start_rect = mirror(rect);
++            let window = FloatingWindow {
++                open: true,
++                x: start_rect.x,
++                y: start_rect.y,
++                width: start.width,
++                height: start.height,
++            };
++            let (dx, dy) = (if left { -dx } else { dx }, if top { -dy } else { dy });
+             let sized = resized(sizes, window, dx, dy, self.room, k);
+             let raw = LayoutRect { x: sized.x, y: sized.y, width: sized.width * k, height: sized.height * k };
++            let others: Vec<_> = others.into_iter().map(mirror).collect();
+             let snapped = snap_sized(raw, &others, self.room, reach);
+-            let most_height = ((self.room.bottom - snapped.y) / k).max(sizes.least_height);
+-            let width = (snapped.width / k).clamp(sizes.least_width, sizes.most_width);
+-            let height = (snapped.height / k).clamp(sizes.least_height, most_height);
+-            LayoutRect { width: width * k, height: height * k, ..snapped }
++            let most_width = ((self.room.right - snapped.x) / k).min(sizes.most_width).max(1.0);
++            let most_height = ((self.room.bottom - snapped.y) / k).max(1.0);
++            let width = (snapped.width / k).clamp(sizes.least_width.min(most_width), most_width);
++            let height = (snapped.height / k).clamp(sizes.least_height.min(most_height), most_height);
++            let (width, height) = if held.piece == LayoutPiece::Colours && self.resize_colours {
++                let aspect = sizes.height / sizes.width;
++                let want = if dx.abs() >= (dy / aspect).abs() { width } else { height / aspect };
++                let width = want.min(most_width).min(most_height / aspect);
++                (width, width * aspect)
++            } else {
++                (width, height)
++            };
++            mirror(LayoutRect { width: width * k, height: height * k, ..snapped })
+         } else {
+             let moved = LayoutRect { x: rect.x + dx, y: rect.y + dy, ..rect };
+             // a tall window (over half the room) taken down past the room's bottom gets shorter, so it
+             // goes on under the finger (no shorter than it may be)
+             let sizes = self.sizes_of(held.piece);
+             let tall = rect.height > (self.room.bottom - self.room.top) / 2.0;
+-            let moved =
+-                if held.piece != LayoutPiece::Reference && sizes.sizable && tall && moved.bottom() > self.room.bottom {
+-                    let height = (self.room.bottom - moved.y).max(sizes.least_height * k).min(rect.height);
+-                    LayoutRect { height, ..moved }
+-                } else {
+-                    moved
+-                };
++            let moved = if !matches!(held.piece, LayoutPiece::Reference | LayoutPiece::Colours)
++                && sizes.sizable
++                && tall
++                && moved.bottom() > self.room.bottom
++            {
++                let height = (self.room.bottom - moved.y).max(sizes.least_height * k).min(rect.height);
++                LayoutRect { height, ..moved }
++            } else {
++                moved
++            };
+             let inside = inside_room(moved, self.room);
+             let snapped = snap_moved(inside, &others, self.room, self.bar, reach);
+             inside_room(snapped, self.room)
+@@ -1535,9 +1597,10 @@ fn fitted(sizes: PieceSizes, window: FloatingWindow, room: FloatingRoom, k: f32)
+     let or = |v: f32, otherwise: f32| if v.is_finite() { v } else { otherwise };
+     let (left, top) = (or(room.left, 0.0), or(room.top, 0.0));
+     let (right, bottom) = (or(room.right, left).max(left), or(room.bottom, top).max(top));
+-    let most_height = ((bottom - top) / k).max(sizes.least_height);
+-    let width = or(window.width, sizes.width).clamp(sizes.least_width, sizes.most_width);
+-    let height = or(window.height, sizes.height).clamp(sizes.least_height, most_height);
++    let most_width = ((right - left) / k).min(sizes.most_width).max(1.0);
++    let most_height = ((bottom - top) / k).max(1.0);
++    let width = or(window.width, sizes.width).clamp(sizes.least_width.min(most_width), most_width);
++    let height = or(window.height, sizes.height).clamp(sizes.least_height.min(most_height), most_height);
+     let x = or(window.x, left).min(right - width * k).max(left);
+     let y = or(window.y, top).min(bottom - height * k).max(top);
+     FloatingWindow { open: window.open, x, y, width, height }
+@@ -1971,6 +2034,42 @@ mod tests {
+ 
+     const COLLAPSING: PanelLayoutLook = PanelLayoutLook { collapse: true, ..SNAPPING };
+ 
++    #[test]
++    fn docked_ipad_panels_resize_inwards_and_keep_their_geometry() {
++        let layout = laid_out(SNAPPING);
++        layout.enable_colour_resizing();
++        let layers = opened(&layout, LayoutPiece::Layers);
++        assert!(layers.dock.right);
++        let point = (layers.x + 8.0, layers.rect().bottom() - 8.0);
++        assert!(layout.hold(LayoutPiece::Layers, true, point.0, point.1));
++        let larger = layout.drag(point.0 - 80.0, point.1 + 24.0).unwrap();
++        assert_eq!(larger.width, layers.width + 80.0);
++        assert_eq!(larger.rect().right(), ROOM.right);
++        layout.let_go();
++
++        layout.set_colours_size(260.0, 390.0);
++        layout.open_at(LayoutPiece::Colours, 1500.0, 998.0, 5.0).unwrap();
++        layout.let_go();
++        let c = layout.shown(LayoutPiece::Colours).unwrap();
++        assert!(c.dock.right && c.dock.bottom);
++        assert!(layout.hold(LayoutPiece::Colours, true, c.x + 8.0, c.y + 8.0));
++        let big = layout.drag(c.x - 57.0, c.y + 8.0).unwrap();
++        assert_eq!((big.width, big.height), (325.0, 487.5));
++        assert_eq!((big.rect().right(), big.rect().bottom()), (ROOM.right, ROOM.bottom));
++        layout.let_go();
++        let restore = laid_out(SNAPPING);
++        restore.enable_colour_resizing();
++        restore.read_kept(panel_layout_key(), layout.kept());
++        restore.set_colours_size(260.0, 340.0);
++        let changed_mode = restore.shown(LayoutPiece::Colours).unwrap();
++        assert_eq!((changed_mode.width, changed_mode.height), (325.0, 425.0));
++        let room = FloatingRoom { left: 0.0, top: 0.0, right: 240.0, bottom: 275.0 };
++        restore.set_room(room, 240.0, 275.0, 40.0, 1.4);
++        let small = restore.shown(LayoutPiece::Colours).unwrap();
++        assert!(small.rect().bottom() <= 275.01 && small.rect().right() <= 240.01);
++        assert!((small.height / small.width - 340.0 / 260.0).abs() < 0.001);
++    }
++
+     #[test]
+     fn a_window_against_a_side_collapses_into_it_and_gives_its_room_back() {
+         let layout = laid_out(COLLAPSING);
 diff --git a/crates/core/src/plugin_layers.rs b/crates/core/src/plugin_layers.rs
 index 0fd0e13..371380b 100644
 --- a/crates/core/src/plugin_layers.rs
@@ -315,10 +837,10 @@ index 1e26bae..dbd24f7 100644
  }
 diff --git a/crates/core/src/project/preserved_psd.rs b/crates/core/src/project/preserved_psd.rs
 new file mode 100644
-index 0000000..5e125b7
+index 0000000..13ede71
 --- /dev/null
 +++ b/crates/core/src/project/preserved_psd.rs
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,170 @@
 +use super::*;
 +use procraft_engine::psd::{FileSource, PsdArtwork, Source, preserve};
 +use std::collections::{BTreeMap, BTreeSet};
@@ -407,6 +929,7 @@ index 0000000..5e125b7
 +        && original.layers().iter().zip(current.layers()).all(|(old, new)| {
 +            let mut old = old.clone();
 +            old.collapsed = new.collapsed; // opening a group in the panel only changes its disclosure
++            old.name.clone_from(&new.name);
 +            old.color_overlay = new.color_overlay.clone();
 +            &old == new
 +        })
@@ -455,6 +978,7 @@ index 0000000..5e125b7
 +                }
 +            }
 +            let source = FileSource::open(&dir.join("photoshop-source.psd")).map_err(problem)?;
++            let names = preserve::name_edits(&source, &original.document, &image.doc).map_err(problem)?;
 +            if original.print_version==0 && (!styles.is_empty() || !changed.is_empty()) {
 +                let mut mode=[0;2];
 +                if !source.read_at(24,&mut mode) || mode==[0,4] {
@@ -469,6 +993,7 @@ index 0000000..5e125b7
 +                    out,
 +                    &indices,
 +                    &styles,
++                    &names,
 +                    |i| {
 +                        run.check().map_err(io::Error::other)?;
 +                        let file = changed.get(&i).ok_or_else(|| io::Error::other("missing layer"))?;
@@ -833,10 +1358,10 @@ index 0000000..90f90f7
 +    f.write(bytes(4)+pack(">I",len(resources))+resources+pack(">I",len(groupdata))+groupdata+pack(">H",1)+counts+merged)
 diff --git a/crates/core/tests/preserved_psd.rs b/crates/core/tests/preserved_psd.rs
 new file mode 100644
-index 0000000..7b0dcd6
+index 0000000..9758633
 --- /dev/null
 +++ b/crates/core/tests/preserved_psd.rs
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,82 @@
 +//! Use the actual editor, save, and protected export on the full-size synthetic PSD.
 +#![allow(clippy::unwrap_used)]
 +
@@ -857,7 +1382,21 @@ index 0000000..7b0dcd6
 +    let session=CanvasSession::open(path.clone()).unwrap();
 +    session.use_gpu(gpu.clone());assert!(session.canvas_made());
 +    let layer=session.layers().into_iter().find(|l|l.name=="Ink swatches").unwrap();
-+    assert!(session.set_color_overlay(layer.id,0xb36a92,57.,true));
++    let before = session.color_overlay(layer.id).unwrap();
++    let press = session.overlay_press(path.clone()).unwrap();
++    let inks = press.percentages(0xb36a92);
++    assert_eq!(inks.len(),4);
++    assert!(press.srgb(inks).is_some());
++    assert!(session.preview_color_overlay(layer.id,0x00ff00,91.,true));
++    assert!(session.finish_color_overlay(layer.id,false));
++    assert_eq!(session.color_overlay(layer.id).unwrap(),before);
++    assert!(session.preview_color_overlay(layer.id,0x0000ff,31.,true));
++    assert!(session.preview_color_overlay(layer.id,0xb36a92,57.,true));
++    assert!(session.finish_color_overlay(layer.id,true));
++    assert!(session.undo().is_some());
++    assert_eq!(session.color_overlay(layer.id).unwrap(), before);
++    assert!(session.redo().is_some());
++    assert_eq!(session.color_overlay(layer.id).unwrap().percent, 57.);
 +    session.save(path.clone()).unwrap();
 +    drop(session);
 +    let session=CanvasSession::open(path.clone()).unwrap();
@@ -899,7 +1438,7 @@ index 0000000..7b0dcd6
 +    reopened.use_gpu(gpu);
 +    assert!(reopened.canvas_made());
 +    reopened.export_original_psd(path.clone(), output.to_str().unwrap().into()).unwrap();
-+    assert!(reopened.rename_layer(layer.id, "Changed layout".into()));
++    assert!(reopened.set_layer_clipped(layer.id, false));
 +    assert!(reopened.export_original_psd(path, unedited.to_str().unwrap().into()).is_err());
 +    assert!(fs::read(&fixture).unwrap() == fs::read(&unedited).unwrap());
 +    drop(reopened);
@@ -1040,9 +1579,55 @@ index 41a2aa3..4aa9e18 100644
          self.layers.iter_mut().find(|l| l.id == id)
      }
 diff --git a/crates/engine/src/formats.rs b/crates/engine/src/formats.rs
-index 8ee9775..c388f7d 100644
+index 8ee9775..2c6af53 100644
 --- a/crates/engine/src/formats.rs
 +++ b/crates/engine/src/formats.rs
+@@ -317,22 +317,8 @@ fn record(records: &mut Vec<u8>, width: u32, height: u32, layer: &PsdLayer<'_>,
+     // no blending ranges
+     put32(&mut extra, 0);
+     let name = if matches!(layer.kind, PsdKind::GroupEnd) { "</Layer group>" } else { layer.name };
+-    let latin: Vec<u8> = name.chars().map(|c| if c.is_ascii() { c as u8 } else { b'?' }).take(255).collect();
+-    extra.push(latin.len() as u8);
+-    extra.extend_from_slice(&latin);
+-    while extra.len() % 4 != 0 {
+-        extra.push(0);
+-    }
+-    // the name in full
+-    let units: Vec<u16> = name.encode_utf16().collect();
+-    let mut luni = Vec::new();
+-    put32(&mut luni, units.len() as u32);
+-    for u in &units {
+-        put16(&mut luni, *u);
+-    }
+-    if luni.len() % 2 == 1 {
+-        luni.push(0);
+-    }
++    let (legacy, luni) = psd_layer_names(name);
++    extra.extend_from_slice(&legacy);
+     tagged(&mut extra, b"luni", &luni);
+     // a group's start and end
+     match layer.kind {
+@@ -352,6 +338,20 @@ fn record(records: &mut Vec<u8>, width: u32, height: u32, layer: &PsdLayer<'_>,
+     records.extend_from_slice(&extra);
+ }
+ 
++/// The four-byte-padded legacy name and the full Unicode payload of a PSD layer record.
++pub(crate) fn psd_layer_names(name: &str) -> (Vec<u8>, Vec<u8>) {
++    let mut legacy = vec![0];
++    legacy.extend(name.chars().take(255).map(|ch| if ch.is_ascii() { ch as u8 } else { b'?' }));
++    legacy[0] = (legacy.len() - 1) as u8;
++    legacy.resize(legacy.len().next_multiple_of(4), 0);
++    let mut unicode = Vec::new();
++    put32(&mut unicode, name.encode_utf16().count() as u32);
++    for unit in name.encode_utf16() {
++        put16(&mut unicode, unit);
++    }
++    (legacy, unicode)
++}
++
+ fn tagged(out: &mut Vec<u8>, key: &[u8; 4], data: &[u8]) {
+     out.extend_from_slice(b"8BIM");
+     out.extend_from_slice(key);
 @@ -439,7 +439,7 @@ fn bounds(rgba: &[u8], width: u32, height: u32) -> Option<[u32; 4]> {
  }
  
@@ -1084,20 +1669,21 @@ index e49fb26..cbdb9eb 100644
                  });
                  if let Some(m) = mask.string("UUID") {
 diff --git a/crates/engine/src/psd.rs b/crates/engine/src/psd.rs
-index c7166a4..3e156a4 100644
+index c7166a4..ff752a4 100644
 --- a/crates/engine/src/psd.rs
 +++ b/crates/engine/src/psd.rs
-@@ -15,6 +15,9 @@
+@@ -15,6 +15,10 @@
  //! short, or that doesn't unpack, comes in as far as it reads.
  
  mod text;
 +mod press;
++pub use press::Press as PrintPress;
 +mod overlay;
 +pub mod preserve;
  
  #[cfg(test)]
  mod tests;
-@@ -137,7 +140,7 @@ impl Source for FileSource {
+@@ -137,7 +141,7 @@ impl Source for FileSource {
  }
  
  /// What a file is, as far as reading its pixels goes.
@@ -1106,7 +1692,7 @@ index c7166a4..3e156a4 100644
  struct Format {
      width: u32,
      height: u32,
-@@ -146,6 +149,7 @@ struct Format {
+@@ -146,6 +150,7 @@ struct Format {
      colour: Colour,
      /// An indexed file's colours (its colour mode data).
      palette: [[u8; 3]; 256],
@@ -1114,7 +1700,7 @@ index c7166a4..3e156a4 100644
      /// PSB: some lengths take eight bytes.
      big: bool,
  }
-@@ -279,6 +283,12 @@ impl<S: Source + ?Sized> PsdArtwork<'_, S> {
+@@ -279,6 +284,12 @@ impl<S: Source + ?Sized> PsdArtwork<'_, S> {
  
  /// Opens a PSD or PSB from `src`: its document, its layers' pixels read as they are asked for.
  pub fn open<S: Source + ?Sized>(src: &S) -> Result<PsdArtwork<'_, S>, PsdError> {
@@ -1127,17 +1713,14 @@ index c7166a4..3e156a4 100644
      let psd = parse(src)?;
      let (w, h) = (psd.format.width, psd.format.height);
      // a canvas this device can't hold (its sides, or not one layer's worth of memory for it) is
-@@ -287,22 +297,53 @@ pub fn open<S: Source + ?Sized>(src: &S) -> Result<PsdArtwork<'_, S>, PsdError>
+@@ -287,22 +298,53 @@ pub fn open<S: Source + ?Sized>(src: &S) -> Result<PsdArtwork<'_, S>, PsdError>
      if w > most || h > most || layer_room_for(w, h) == 0 {
          return Err(PsdError::TooLarge);
      }
 -    open_within(psd, layer_cap_for(w, h))
 +    open_within(psd, layer_cap_for(w, h), cache_bytes)
- }
- 
--/// [`open`] past the device's checks: `cap` layers with pixels at most, or none of it comes in.
--fn open_within<S: Source + ?Sized>(psd: Parsed<'_, S>, cap: usize) -> Result<PsdArtwork<'_, S>, PsdError> {
--    let f = psd.format;
++}
++
 +fn fits_parked_layers<S: Source + ?Sized>(
 +    psd: &Parsed<'_, S>, pixels: &[(LayerId, Pixels)], cap: usize, cache_bytes: u64, omit_possible_background: bool,
 +) -> bool {
@@ -1168,8 +1751,11 @@ index c7166a4..3e156a4 100644
 +        remaining = rest;
 +    }
 +    true
-+}
-+
+ }
+ 
+-/// [`open`] past the device's checks: `cap` layers with pixels at most, or none of it comes in.
+-fn open_within<S: Source + ?Sized>(psd: Parsed<'_, S>, cap: usize) -> Result<PsdArtwork<'_, S>, PsdError> {
+-    let f = psd.format;
 +fn open_within<S: Source + ?Sized>(psd: Parsed<'_, S>, cap: usize, cache_bytes: u64) -> Result<PsdArtwork<'_, S>, PsdError> {
 +    let f = psd.format.clone();
      let (w, h) = (f.width, f.height);
@@ -1189,7 +1775,7 @@ index c7166a4..3e156a4 100644
          return Err(PsdError::TooManyLayers(cap));
      }
      // nothing to bring, or the records unread: the flattened picture
-@@ -325,7 +366,9 @@ fn open_within<S: Source + ?Sized>(psd: Parsed<'_, S>, cap: usize) -> Result<Psd
+@@ -325,7 +367,9 @@ fn open_within<S: Source + ?Sized>(psd: Parsed<'_, S>, cap: usize) -> Result<Psd
      if let Some(dpi) = psd.resources.dpi {
          document.dpi = dpi;
      }
@@ -1200,7 +1786,7 @@ index c7166a4..3e156a4 100644
          match Profile::from_name(&icc.name) {
              Some(builtin) => document.profile = builtin,
              None if icc.space == Space::Rgb => {
-@@ -470,6 +513,12 @@ impl Window {
+@@ -470,6 +514,12 @@ impl Window {
  
  /// A layer as the file has it.
  struct Record {
@@ -1213,7 +1799,7 @@ index c7166a4..3e156a4 100644
      rect: Rect,
      /// Each channel (0.. colours, -1 alpha, -2 mask) and where its data is.
      channels: Vec<Channel>,
-@@ -586,9 +635,14 @@ fn head<S: Source + ?Sized>(src: &S) -> Result<Head, PsdError> {
+@@ -586,9 +636,14 @@ fn head<S: Source + ?Sized>(src: &S) -> Result<Head, PsdError> {
      let mut data = c.sub(n).ok_or(damaged("colour data"))?;
      let table = if mode == 2 { data.bytes(n.min(768)).unwrap_or_default() } else { Vec::new() };
      let (colour, sample, palette) = format_of(mode, depth, &table)?;
@@ -1229,7 +1815,7 @@ index c7166a4..3e156a4 100644
      // the layers' section; cut short, what of it there is (and no flattened picture after it)
      let n = c.len(big).ok_or(damaged("layers"))?;
      let from = c.at;
-@@ -636,6 +690,7 @@ fn layer_info<S: Source + ?Sized>(mut c: Cursor<'_, S>, f: &Format) -> Result<Ve
+@@ -636,6 +691,7 @@ fn layer_info<S: Source + ?Sized>(mut c: Cursor<'_, S>, f: &Format) -> Result<Ve
      let count = usize::from(c.i16().ok_or(damaged("layers"))?.unsigned_abs());
      let mut records = Vec::with_capacity(count.min(1024));
      for _ in 0..count {
@@ -1237,7 +1823,7 @@ index c7166a4..3e156a4 100644
          let (top, left, bottom, right) = (c.i32(), c.i32(), c.i32(), c.i32());
          let (Some(top), Some(left), Some(bottom), Some(right)) = (top, left, bottom, right) else {
              return Err(damaged("layer"));
-@@ -660,6 +715,9 @@ fn layer_info<S: Source + ?Sized>(mut c: Cursor<'_, S>, f: &Format) -> Result<Ve
+@@ -660,6 +716,9 @@ fn layer_info<S: Source + ?Sized>(mut c: Cursor<'_, S>, f: &Format) -> Result<Ve
          let extra = c.sub(extra).ok_or(damaged("layer"))?;
          let rect = Rect { top, left, bottom, right };
          let mut record = Record {
@@ -1247,7 +1833,7 @@ index c7166a4..3e156a4 100644
              rect,
              channels,
              blend,
-@@ -715,7 +773,21 @@ fn read_extra<S: Source + ?Sized>(mut x: Cursor<'_, S>, f: &Format, record: &mut
+@@ -715,7 +774,21 @@ fn read_extra<S: Source + ?Sized>(mut x: Cursor<'_, S>, f: &Format, record: &mut
      record.name = String::from_utf8_lossy(&pascal).replace('\u{FFFD}', "");
      let _ = x.skip(u64::from((4 - (u32::from(len) + 1) % 4) % 4));
      while let Some(mut b) = next_block(&mut x, f.big) {
@@ -1269,7 +1855,7 @@ index c7166a4..3e156a4 100644
              b"luni" if b.data.remaining() <= MOST_NAME => {
                  let data = b.data.bytes(b.data.remaining()).unwrap_or_default();
                  let mut d = Reader::new(&data);
-@@ -790,15 +862,23 @@ impl<S: Source + ?Sized> Parsed<'_, S> {
+@@ -790,15 +863,23 @@ impl<S: Source + ?Sized> Parsed<'_, S> {
          let (w, h) = f.canvas();
          let mut out = vec![0u8; w * h * 4];
          let ww = win.width();
@@ -1294,7 +1880,7 @@ index c7166a4..3e156a4 100644
                  *px = premultiply([r, g, b, a]);
              }
          }
-@@ -1112,6 +1192,13 @@ fn merged_rows<S: Source + ?Sized>(
+@@ -1112,6 +1193,13 @@ fn merged_rows<S: Source + ?Sized>(
      f: &Format,
      channels: u16,
      mut row: impl FnMut(usize, &[u8]),
@@ -1308,7 +1894,7 @@ index c7166a4..3e156a4 100644
  ) -> bool {
      let (w, h) = f.canvas();
      let colours = f.colour.channels();
-@@ -1187,23 +1274,32 @@ fn merged_rows<S: Source + ?Sized>(
+@@ -1187,23 +1275,32 @@ fn merged_rows<S: Source + ?Sized>(
      let mut lines: Vec<Vec<u8>> = (0..wanted).map(|_| Vec::with_capacity(bytes)).collect();
      let mut samples: Vec<Vec<u8>> = (0..wanted).map(|_| vec![0u8; w]).collect();
      let mut rgba = vec![0u8; w * 4];
@@ -1344,7 +1930,7 @@ index c7166a4..3e156a4 100644
      }
      any
  }
-@@ -1257,6 +1353,11 @@ fn rgb(f: &Format, s: impl Fn(usize) -> u8) -> [u8; 3] {
+@@ -1257,6 +1354,11 @@ fn rgb(f: &Format, s: impl Fn(usize) -> u8) -> [u8; 3] {
          Colour::Lab => lab_to_srgb(s(0), s(1), s(2)),
          Colour::Rgb => [s(0), s(1), s(2)],
          Colour::Cmyk => {
@@ -1356,7 +1942,7 @@ index c7166a4..3e156a4 100644
              let k = u16::from(s(3));
              [0, 1, 2].map(|c| ((u16::from(s(c)) * k + 127) / 255) as u8)
          }
-@@ -1311,6 +1412,8 @@ fn paint_layer(id: LayerId, name: String, parent: Option<LayerId>) -> Layer {
+@@ -1311,6 +1413,8 @@ fn paint_layer(id: LayerId, name: String, parent: Option<LayerId>) -> Layer {
          assisted: false,
          plugin: None,
          filter: None,
@@ -1365,7 +1951,34 @@ index c7166a4..3e156a4 100644
          marks: Default::default(),
      }
  }
-@@ -1375,6 +1478,8 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
+@@ -1324,6 +1428,10 @@ struct Plan {
+ 
+ /// The document's layers from the records; the bottom one left out if it is the `background`.
+ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
++    plan_with_record_ids(records, f, background, |_, _| {})
++}
++
++fn plan_with_record_ids(records: &[Record], f: &Format, background: bool, mut identified: impl FnMut(LayerId, usize)) -> Plan {
+     let mut layers = Vec::new();
+     let mut pixels = Vec::new();
+     let mut next = 1u64;
+@@ -1346,6 +1454,7 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
+             // opacity or clipping
+             Some(1 | 2) => {
+                 let id = open.pop().unwrap_or_else(&mut new_id);
++                identified(id, i);
+                 layers.push(Layer {
+                     kind: LayerKind::Group,
+                     visible: !r.hidden,
+@@ -1367,6 +1476,7 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
+             continue;
+         }
+         let id = new_id();
++        identified(id, i);
+         layers.push(Layer {
+             visible: !r.hidden,
+             opacity: f32::from(r.opacity) / 255.0,
+@@ -1375,6 +1485,8 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
              locked: r.locked(),
              alpha_lock: r.alpha_locked(),
              text: r.text.clone(),
@@ -1650,10 +2263,10 @@ index 0000000..cecc23e
 +}
 diff --git a/crates/engine/src/psd/preserve.rs b/crates/engine/src/psd/preserve.rs
 new file mode 100644
-index 0000000..a69e64e
+index 0000000..0b134bd
 --- /dev/null
 +++ b/crates/engine/src/psd/preserve.rs
-@@ -0,0 +1,542 @@
+@@ -0,0 +1,619 @@
 +//! Save pixel edits into a copy of the original Photoshop layer records.
 +use super::*;
 +use std::collections::{BTreeMap, BTreeSet};
@@ -1699,6 +2312,30 @@ index 0000000..a69e64e
 +    }
 +}
 +
++/// Resolve names from the original import, including app projects saved before name edits were
++/// supported. A group's name belongs to its opening record, and a mask has no separate name.
++pub fn name_edits(src: &(impl Source + ?Sized), original: &Document, current: &Document) -> io::Result<BTreeMap<usize, String>> {
++    let renamed: Vec<_> = original.layers().iter().zip(current.layers()).filter(|(old, new)| old.name != new.name).collect();
++    if renamed.is_empty() { return Ok(BTreeMap::new()); }
++    let psd = parse(src).map_err(|_| invalid("无法读取原 PSD 的图层名称。"))?;
++    // The importer can absorb a uniform bottom layer into the canvas background. Verify the
++    // resulting ids, parents and names against the saved import before writing any record.
++    for background in [false, true] {
++        let mut ids = BTreeMap::new();
++        let plan = plan_with_record_ids(&psd.records, &psd.format, background, |id, record| { ids.insert(id, record); });
++        if plan.layers.is_empty() { continue; }
++        let doc = Document::from_layers(original.width(), original.height(), plan.layers, plan.top.unwrap_or(LayerId(1)));
++        if doc.layers().len() != original.layers().len() || !doc.layers().iter().zip(original.layers()).all(|(a,b)|
++            (a.id,a.kind,a.parent,&a.name) == (b.id,b.kind,b.parent,&b.name)) { continue; }
++        return renamed.iter().map(|(old,new)| {
++            let index = ids.get(&old.id).copied().ok_or_else(|| invalid("这个蒙版或图层没有独立的 PSD 名称。"))?;
++            if new.name.contains('\0') { return Err(invalid("PSD 图层名称中不能包含空字符。")); }
++            Ok((index,new.name.clone()))
++        }).collect();
++    }
++    Err(invalid("无法把改名的图层对应到原 PSD 记录。"))
++}
++
 +/// Unchanged layer data, including private PSD blocks, never visits ProCraft's document encoder.
 +/// The callback supplies saved, premultiplied canvas pixels for a changed record only.
 +pub fn write<S: Source + ?Sized, W: Write + Seek>(
@@ -1706,10 +2343,12 @@ index 0000000..a69e64e
 +    out: &mut W,
 +    changes: &BTreeSet<usize>,
 +    styles: &BTreeMap<usize,ColorOverlay>,
++    names: &BTreeMap<usize, String>,
 +    mut pixels: impl FnMut(usize) -> io::Result<Vec<u8>>,
 +    composite: &[u8],
 +) -> io::Result<()> {
-+    if changes.is_empty() && styles.is_empty() {
++    let picture_changed = !changes.is_empty() || !styles.is_empty();
++    if !picture_changed && names.is_empty() {
 +        return copy_source(src, out);
 +    }
 +    let head = head(src).map_err(|_| invalid("PSD header"))?;
@@ -1731,11 +2370,13 @@ index 0000000..a69e64e
 +    if records.is_empty()
 +        || changes.last().is_some_and(|&i| i >= records.len())
 +        || styles.keys().last().is_some_and(|&i| i >= records.len())
-+        || !(usize::from(head.channels) == f.colour.channels() || (usize::from(head.channels) == f.colour.channels()+1 && count < 0))
++        || names.keys().last().is_some_and(|&i| i >= records.len())
++        || (picture_changed && !(usize::from(head.channels) == f.colour.channels()
++            || (usize::from(head.channels) == f.colour.channels()+1 && count < 0)))
 +    {
 +        return Err(invalid("当前 PSD 的图层布局或附加通道尚不支持保真回写。"));
 +    }
-+    if composite.len() != f.width as usize * f.height as usize * 4 {
++    if picture_changed && composite.len() != f.width as usize * f.height as usize * 4 {
 +        return Err(invalid("composite dimensions"));
 +    }
 +    // A second layer-info block could supersede these records in Photoshop.
@@ -1750,7 +2391,7 @@ index 0000000..a69e64e
 +        }
 +    }
 +    let data_at = records.iter().flat_map(|r| &r.channels).next().ok_or_else(|| invalid("PSD channels"))?.at;
-+    write_resources(src, out, start - 4)?;
++    if picture_changed { write_resources(src, out, start - 4)?; } else { copy_range(src, out, 0, start - 4)?; }
 +    let new_section_size_at = out.stream_position()?;
 +    copy_range(src, out, start - 4, records[0].start)?;
 +    let new_start = new_section_size_at + 4;
@@ -1758,15 +2399,17 @@ index 0000000..a69e64e
 +    for (i,record) in records.iter().enumerate() {
 +        record_positions.push(out.stream_position()?);
 +        let end = records.get(i+1).map_or(data_at,|r|r.start);
-+        if let Some(style) = styles.get(&i) {
-+            if record.style_blocked || (record.legacy_fx && !record.modern_fx) {
++        let style = styles.get(&i);
++        let name = names.get(&i);
++        if style.is_some() || name.is_some() {
++            if style.is_some() && (record.style_blocked || (record.legacy_fx && !record.modern_fx)) {
 +                return Err(invalid("这个图层的样式组合暂时只能原样保留。"));
 +            }
-+            write_style_record(src,out,record,end,style,f)?;
++            write_metadata_record(src,out,record,end,style,name.map(String::as_str),f)?;
 +        } else {copy_range(src,out,record.start,end)?;}
 +    }
 +    let mut old_end = data_at;
-+    let mut dirty = vec![false; if f.press.is_some() { f.width as usize * f.height as usize } else { 0 }];
++    let mut dirty = vec![false; if picture_changed && f.press.is_some() { f.width as usize * f.height as usize } else { 0 }];
 +    for (index, record) in records.iter().enumerate() {
 +        if styles.contains_key(&index) && !dirty.is_empty() {
 +            if let Some(win)=record.rect.on_canvas(f) {
@@ -1808,49 +2451,96 @@ index 0000000..a69e64e
 +    set_u32(out, new_section_size_at, merged_at - new_start)?;
 +    set_u32(out, new_start, new_info)?;
 +    out.seek(SeekFrom::Start(merged_at))?;
-+    if let Some(press) = &f.press {
++    if !picture_changed {
++        copy_range(src, out, head.flat, src.size())
++    } else if let Some(press) = &f.press {
 +        write_print_preview(src, &head, out, press, composite, &dirty)
 +    } else { write_preview(out, f, head.channels, composite) }
 +}
 +
-+fn write_style_record(src:&(impl Source+?Sized),out:&mut impl Write,record:&Record,end:u64,style:&ColorOverlay,f:&Format)->io::Result<()> {
-+    let bad=|| invalid("图层效果记录不完整，无法安全写回。");
-+    let mut c=Cursor::new(src,record.start,end);
-+    let skip=18+6*record.channels.len() as u64+12;
-+    c.skip(skip).ok_or_else(bad)?;
-+    let len=c.u32().ok_or_else(bad)?;
-+    let mut extra=c.sub(len.into()).ok_or_else(bad)?;
-+    if c.at!=end {return Err(bad());}
-+    let begin=extra.at;
-+    for _ in 0..2 {let len=extra.u32().ok_or_else(bad)?;extra.skip(len.into()).ok_or_else(bad)?;}
-+    let name=extra.u8().ok_or_else(bad)? as u64;
-+    extra.skip((name+1).next_multiple_of(4)-1).ok_or_else(bad)?;
-+    let mut span=end..end;
-+    let mut tag=*b"lfx2";
-+    let mut fixed=None;
-+    while let Some(mut block)=next_block(&mut extra,false) {
-+        if matches!(&block.key,b"lfx2"|b"lmfx"|b"lfxs") {
-+            if fixed.is_some() || block.data.remaining()>MOST_TEXT {return Err(bad());}
-+            tag=block.key;
-+            span=block.data.at-12..block.data.end;
-+            let n=block.data.remaining();
-+            let raw=block.data.bytes(n).ok_or_else(bad)?;
-+            fixed=Some(overlay::update(Some(&raw),style,f).ok_or_else(bad)?);
-+            if n%2==1 && span.end<end {
-+                let mut pad=[0];if src.read_at(span.end,&mut pad) && pad==[0]{span.end+=1;}
++fn write_metadata_record(
++    src: &(impl Source + ?Sized),
++    out: &mut (impl Write + Seek),
++    record: &Record,
++    end: u64,
++    style: Option<&ColorOverlay>,
++    name: Option<&str>,
++    f: &Format,
++) -> io::Result<()> {
++    let bad = || invalid("PSD 图层的附加记录不完整，无法写回。");
++    let mut c = Cursor::new(src, record.start, end);
++    let prefix = 18 + 6 * record.channels.len() as u64 + 12;
++    c.skip(prefix).ok_or_else(bad)?;
++    let size = c.u32().ok_or_else(bad)?;
++    let mut extra = c.sub(size.into()).ok_or_else(bad)?;
++    if c.at != end { return Err(bad()); }
++    copy_range(src, out, record.start, record.start + prefix)?;
++    let size_at = out.stream_position()?;
++    out.write_all(&[0; 4])?;
++    let start = extra.at;
++    for _ in 0..2 {
++        let size = extra.u32().ok_or_else(bad)?;
++        extra.skip(size.into()).ok_or_else(bad)?;
++    }
++    copy_range(src, out, start, extra.at)?;
++    let pascal_start = extra.at;
++    let length = u64::from(extra.u8().ok_or_else(bad)?);
++    extra.skip((length + 1).next_multiple_of(4) - 1).ok_or_else(bad)?;
++    let encoded = name.map(crate::formats::psd_layer_names);
++    if let Some((legacy, _)) = &encoded { out.write_all(legacy)?; }
++    else { copy_range(src, out, pascal_start, extra.at)?; }
++
++    let mut copied = extra.at;
++    let mut named = false;
++    let mut styled = false;
++    while let Some(mut block) = next_block(&mut extra, false) {
++        let data_at = block.data.at;
++        let n = block.data.remaining();
++        let replace = match (&block.key, &encoded, style) {
++            (b"luni", Some((_, unicode)), _) => {
++                named = true;
++                Some(unicode.clone())
++            }
++            (b"lfx2" | b"lmfx" | b"lfxs", _, Some(style)) => {
++                if styled || n > MOST_TEXT { return Err(bad()); }
++                styled = true;
++                let raw = block.data.bytes(n).ok_or_else(bad)?;
++                Some(overlay::update(Some(&raw), style, f).ok_or_else(bad)?)
++            }
++            _ => None,
++        };
++        if let Some(bytes) = replace {
++            // Keep the original signature and key. Everything between modified blocks, including
++            // masks and Photoshop's private metadata, passes through verbatim.
++            copy_range(src, out, copied, data_at - 4)?;
++            write_tag_data(out, &bytes)?;
++            copied = block.data.end;
++            if n % 2 == 1 && copied < end {
++                let mut pad = [0];
++                if src.read_at(copied, &mut pad) && pad == [0] { copied += 1; }
 +            }
 +        }
 +    }
-+    let payload=match fixed {Some(v)=>v,None=>overlay::update(None,style,f).ok_or_else(bad)?};
-+    let wrote=12+payload.len().next_multiple_of(2) as u64;
-+    let size=u32::try_from(u64::from(len)+wrote-(span.end-span.start)).map_err(|_|bad())?;
-+    copy_range(src,out,record.start,record.start+skip)?;
-+    out.write_all(&size.to_be_bytes())?;
-+    copy_range(src,out,begin,span.start)?;
-+    out.write_all(b"8BIM")?;out.write_all(&tag)?;
-+    out.write_all(&(payload.len() as u32).to_be_bytes())?;out.write_all(&payload)?;
-+    if payload.len()%2!=0 {out.write_all(&[0])?;}
-+    copy_range(src,out,span.end,end)
++    copy_range(src, out, copied, end)?;
++    if let Some((_, unicode)) = encoded.filter(|_| !named) {
++        out.write_all(b"8BIMluni")?;
++        write_tag_data(out, &unicode)?;
++    }
++    if let Some(style) = style.filter(|_| !styled) {
++        out.write_all(b"8BIMlfx2")?;
++        write_tag_data(out, &overlay::update(None, style, f).ok_or_else(bad)?)?;
++    }
++    let after = out.stream_position()?;
++    set_u32(out, size_at, after - size_at - 4)?;
++    out.seek(SeekFrom::Start(after))?;
++    Ok(())
++}
++
++fn write_tag_data(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
++    out.write_all(&u32::try_from(bytes.len()).map_err(|_| invalid("PSD tag size"))?.to_be_bytes())?;
++    out.write_all(bytes)?;
++    if bytes.len() % 2 != 0 { out.write_all(&[0])?; }
++    Ok(())
 +}
 +
 +// Preserve image resources other than obsolete thumbnails; mark the app-rendered preview
@@ -2198,15 +2888,15 @@ index 0000000..a69e64e
 +}
 diff --git a/crates/engine/src/psd/press.rs b/crates/engine/src/psd/press.rs
 new file mode 100644
-index 0000000..0799878
+index 0000000..facad04
 --- /dev/null
 +++ b/crates/engine/src/psd/press.rs
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,60 @@
 +use lcms2::{DisallowCache, Flags, Intent, PixelFormat, Profile, ThreadContext, Transform};
 +use std::sync::Mutex;
 +
 +/// PSD stores ink channels inverted. The editing canvas uses encoded Display P3.
-+pub(super) struct Press {
++pub struct Press {
 +    display: Transform<[u8; 4], [u8; 3], ThreadContext, DisallowCache>,
 +    separate: Transform<[u8; 3], [u8; 4], ThreadContext, DisallowCache>,
 +    // The LCMS allocator that owns both transforms must outlive them.
@@ -2214,7 +2904,7 @@ index 0000000..0799878
 +}
 +
 +impl Press {
-+    pub(super) fn new(bytes: &[u8]) -> Option<Self> {
++    pub fn new(bytes: &[u8]) -> Option<Self> {
 +        if bytes.get(16..20)? != b"CMYK" {
 +            return None;
 +        }
@@ -2239,12 +2929,34 @@ index 0000000..0799878
 +    pub(super) fn separate(&self, input: &[[u8; 3]], out: &mut [[u8; 4]]) {
 +        self.separate.transform_pixels(input, out);
 +    }
++
++    pub fn from_psd(path: &std::path::Path) -> Option<std::sync::Arc<Self>> {
++        let src = super::FileSource::open(path).ok()?;
++        super::head(&src).ok()?.format.press
++    }
++
++    pub fn ink_percent(&self, srgb: u32) -> Vec<f64> {
++        use crate::profile::Profile;
++        let [_, r, g, b] = Profile::Srgb.convert_rgb(srgb, Profile::DisplayP3).to_be_bytes();
++        let mut row = [[0; 4]];
++        self.separate(&[[r, g, b]], &mut row);
++        row[0].iter().map(|&v| f64::from(255 - v) * 100. / 255.).collect()
++    }
++
++    pub fn srgb_from_percent(&self, values: [f64; 4]) -> u32 {
++        use crate::profile::Profile;
++        let inks = values.map(|v| 255 - (v.clamp(0., 100.) * 255. / 100.).round() as u8);
++        let mut row = [[0; 3]];
++        self.display(&[inks], &mut row);
++        let [r, g, b] = row[0];
++        Profile::DisplayP3.convert_rgb(u32::from_be_bytes([0, r, g, b]), Profile::Srgb)
++    }
 +}
 diff --git a/crates/engine/src/psd/tests.rs b/crates/engine/src/psd/tests.rs
-index 1c22fd2..77a3e08 100644
+index 1c22fd2..35c8f50 100644
 --- a/crates/engine/src/psd/tests.rs
 +++ b/crates/engine/src/psd/tests.rs
-@@ -1,6 +1,64 @@
+@@ -1,6 +1,70 @@
  use super::*;
  use crate::formats::{PsdKind, PsdLayer, psd};
  
@@ -2275,7 +2987,7 @@ index 1c22fd2..77a3e08 100644
 +    let mut composite=art.flattened().unwrap();
 +    composite[off..off+4].copy_from_slice(&pixels[off..off+4]);
 +    let mut out=Output::new(Vec::new());
-+    preserve::write(file.as_slice(),&mut out,&BTreeSet::from([record]),&BTreeMap::new(),|_|Ok(pixels.clone()),&composite).unwrap();
++    preserve::write(file.as_slice(),&mut out,&BTreeSet::from([record]),&BTreeMap::new(),&BTreeMap::new(),|_|Ok(pixels.clone()),&composite).unwrap();
 +    let name=std::env::var("PRINT_TEST_OUTPUT").unwrap();
 +    std::fs::write(name,out.into_inner()).unwrap();
 +}
@@ -2299,8 +3011,14 @@ index 1c22fd2..77a3e08 100644
 +    let point=((260+9*600+50)*7087+200+15*407+55)*4;
 +    px[point..point+4].copy_from_slice(&[130,160,160,255]);
 +    let composite=art.flattened().unwrap();
++    let mut renamed=art.document.clone();
++    if std::env::var_os("PRINT_320_RENAME").is_some() {
++        let group=art.document.layers().iter().find(|l|l.name=="Set-19").unwrap();
++        assert!(renamed.rename(target.id, "蕾丝 🌸 159") && renamed.rename(group.id, "裙摆 · 组"));
++    }
++    let names=preserve::name_edits(&file,&art.document,&renamed).unwrap();
 +    let mut out=Output::new(Vec::new());
-+    preserve::write(&file,&mut out,&BTreeSet::from([clip]),&BTreeMap::from([(clip,edit),(base,new)]),
++    preserve::write(&file,&mut out,&BTreeSet::from([clip]),&BTreeMap::from([(clip,edit),(base,new)]),&names,
 +        |_|Ok(std::mem::take(&mut px)),&composite).unwrap();
 +    let name=std::env::var("PRINT_320_OUTPUT").unwrap();
 +    std::fs::write(name,out.into_inner()).unwrap();
@@ -2309,7 +3027,44 @@ index 1c22fd2..77a3e08 100644
  /// A `w` x `h` picture of one straight RGBA colour.
  fn solid(w: u32, h: u32, px: [u8; 4]) -> Vec<u8> {
      std::iter::repeat_n(px, (w * h) as usize).flatten().collect()
-@@ -1019,7 +1077,7 @@ fn past_the_layer_cap_the_whole_file_is_turned_away() {
+@@ -105,6 +169,36 @@ fn a_file_without_layers_is_one_layer_and_bad_files_are_turned_away() {
+     assert!(read(&bytes).is_err());
+ }
+ 
++#[test]
++fn name_only_export_keeps_preview_private_blocks_and_duplicate_layer_identity() {
++    use std::collections::{BTreeMap, BTreeSet};
++    let dot = || Raw { name: "Petal", rect: [0,0,1,1], ..Raw::default() }.filled([80,40,30,255]);
++    let file = raw_psd(4,4,&[
++        dot(),
++        Raw { clipping: 1, blocks: vec![(b"abcd", vec![11,22,33])], pad: 4, ..dot() },
++    ],[57,62,67,255]);
++    let art = open(file.as_slice()).unwrap();
++    let mut edited = art.document.clone();
++    assert!(edited.rename(edited.layers()[1].id, "蕾丝 🌸"));
++    let changes = preserve::name_edits(file.as_slice(), &art.document, &edited).unwrap();
++    let mut dest = std::io::Cursor::new(Vec::new());
++    let composite = art.flattened().unwrap();
++    preserve::write(file.as_slice(), &mut dest, &BTreeSet::new(), &BTreeMap::new(), &changes,
++        |_| panic!("No painted layer"), &composite).unwrap();
++    let result = dest.into_inner();
++    let old = head(file.as_slice()).unwrap();
++    let new = head(result.as_slice()).unwrap();
++    assert_eq!(&file[..old.section.0 as usize - 4], &result[..new.section.0 as usize - 4]);
++    assert_eq!(&file[old.flat as usize..], &result[new.flat as usize..]);
++    let private = b"8BIMabcd\0\0\0\x03\x0b\x16\x21\0";
++    assert!(result.windows(private.len()).any(|bytes| bytes == private));
++    let returned = open(result.as_slice()).unwrap();
++    assert_eq!(returned.document.layers()[0].name, "Petal");
++    assert_eq!(returned.document.layers()[1].name, "蕾丝 🌸");
++    assert!(returned.document.layers()[1].clipped);
++    for l in art.document.layers() { assert_eq!(art.pixels(l.id), returned.pixels(l.id)); }
++}
++
+ /// A layer record for a PSD made by hand: its rectangle (top, left, bottom, right), channels
+ /// (id and 8-bit samples, packed as the file is), mask data and additional information.
+ struct Raw<'a> {
+@@ -1019,7 +1113,7 @@ fn past_the_layer_cap_the_whole_file_is_turned_away() {
      // five with pixels: the base, three layers and a mask; four when the base is the background
      for (bottom, count) in [(two, 5), (plain, 4)] {
          let bytes = raw_psd(w, h, &records(bottom), [0; 4]);
@@ -2318,7 +3073,7 @@ index 1c22fd2..77a3e08 100644
          let doc = opened(count).unwrap();
          assert_eq!(doc.pixel_layer_ids().count(), count);
          assert_eq!(opened(count - 1).err(), Some(PsdError::TooManyLayers(count - 1)));
-@@ -1027,6 +1085,41 @@ fn past_the_layer_cap_the_whole_file_is_turned_away() {
+@@ -1027,6 +1121,41 @@ fn past_the_layer_cap_the_whole_file_is_turned_away() {
      }
  }
  
@@ -2385,9 +3140,18 @@ index 8a2ee9b..46e0fca 100644
      r.take(if n == 0 { 4 } else { n })
  }
 diff --git a/crates/gpu/src/canvas.rs b/crates/gpu/src/canvas.rs
-index 4efaa63..6da19b5 100644
+index 4efaa63..ea9584b 100644
 --- a/crates/gpu/src/canvas.rs
 +++ b/crates/gpu/src/canvas.rs
+@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
+ 
+ use procraft_engine::animation::{self, FrameLook};
+ use procraft_engine::brush::{BRUSH_BEHIND, Brush, GRAIN_LINEAR_HEIGHT, GrainMode, Rendering, Source, run_out};
+-use procraft_engine::document::{BlendMode, Document, Layer, LayerId, LayerKind};
++use procraft_engine::document::{BlendMode, ColorOverlay, Document, Layer, LayerId, LayerKind};
+ use procraft_engine::geom::{Affine, IRect};
+ use procraft_engine::stroke::{MOST_ROUNDNESS, PickUp, Stamp};
+ use procraft_engine::textures::{self, GrayImage, TEXTURE_SIZE};
 @@ -57,7 +57,7 @@ const STROKE_LUMINANCE: u32 = 0x100;
  const STROKE_MIXES: u32 = 0x200;
  
@@ -2413,7 +3177,26 @@ index 4efaa63..6da19b5 100644
          }
      }
  }
-@@ -7213,6 +7215,23 @@ impl Canvas {
+@@ -4050,6 +4052,9 @@ pub struct Canvas {
+     cache_composites: bool,
+     /// A layer whose settings are being dragged (see [`Canvas::settings_dragged`]).
+     dragged: Option<LayerId>,
++    // A colour picker gesture is displayed without changing the project or its undo history.
++    overlay_preview: Option<(LayerId, ColorOverlay)>,
++    showing_overlay_preview: bool,
+     caches: Option<Caches>,
+     /// Caches being remade a little each render (more layers than fit), and the composite left
+     /// as it was until they are ready.
+@@ -4507,6 +4512,8 @@ impl Canvas {
+             ops: Vec::new(),
+             cache_composites: false,
+             dragged: None,
++            overlay_preview: None,
++            showing_overlay_preview: false,
+             caches: None,
+             remake: None,
+             spare_caches: None,
+@@ -7213,6 +7220,23 @@ impl Canvas {
          self.parked.keys().filter(|id| !self.layers.contains_key(*id)).count()
      }
  
@@ -2437,7 +3220,47 @@ index 4efaa63..6da19b5 100644
      /// Gives layer `id` its texture again from its compressed pixels, if it is parked; whether
      /// it has one now. Its pixels go up before any work recorded in this render.
      fn restore(&mut self, gpu: &Gpu, id: LayerId) -> bool {
-@@ -11915,14 +11934,36 @@ impl Canvas {
+@@ -7389,6 +7413,27 @@ impl Canvas {
+         self.dirty = self.full();
+     }
+ 
++    pub fn preview_overlay(&mut self, id: LayerId, style: ColorOverlay) {
++        if self.overlay_preview.as_ref().is_some_and(|(old, value)| *old == id && *value == style) {
++            return;
++        }
++        self.overlay_preview = Some((id, style));
++        self.settings_dragged(Some(id));
++    }
++
++    pub fn finish_overlay_preview(&mut self, id: LayerId) -> Option<ColorOverlay> {
++        if !self.overlay_preview.as_ref().is_some_and(|(old, _)| *old == id) { return None; }
++        let (_, style) = self.overlay_preview.take()?;
++        self.showing_overlay_preview = false;
++        self.settings_dragged(None);
++        Some(style)
++    }
++
++    pub fn picker_overlay<'a>(&'a self, layer: &'a Layer) -> Option<&'a ColorOverlay> {
++        self.overlay_preview.as_ref().filter(|(id, _)| *id == layer.id)
++            .map(|(_, style)| style).or(layer.color_overlay.as_ref())
++    }
++
+     /// The paper every stroke takes from now on, and the background shows (see [`CanvasPaper`]);
+     /// none: none, every stroke laid as it would be without one. A tile not `TEXTURE_SIZE` square
+     /// is none.
+@@ -8156,6 +8201,11 @@ impl Canvas {
+     /// Undoing a structural step puts the earlier document into `doc`.
+     pub fn render(&mut self, gpu: &Gpu, doc: &mut Document, target: Option<Target<'_>>) {
+         let shown = target.is_some();
++        let with_picker = shown && self.overlay_preview.is_some();
++        if self.showing_overlay_preview != with_picker {
++            self.showing_overlay_preview = with_picker;
++            self.dirty = self.full();
++        }
+         (self.render_laid, self.render_sent) = ((0, 0), 0);
+         let pieces = self.pieces_sent;
+         // the work held back from a render goes on in renders of its own after it, one after
+@@ -11915,14 +11965,36 @@ impl Canvas {
          if doc.animation.is_some() {
              return None;
          }
@@ -2475,11 +3298,12 @@ index 4efaa63..6da19b5 100644
              match doc.group_of(top) {
                  Some(g) => top = g,
                  None => break,
-@@ -13089,6 +13130,10 @@ impl Canvas {
+@@ -13089,6 +13161,11 @@ impl Canvas {
              .filter(|f| stroke.is_none() && self.selection.is_some() && (f.layer == layer.id || Some(f.layer) == mask));
          let uniform = LayerUniform {
              opacity: opacity * look.opacity,
-+            color_overlay: layer.color_overlay.as_ref().filter(|s| s.enabled).map_or([0.;4], |s| {
++            color_overlay: (if self.showing_overlay_preview { self.picker_overlay(layer) } else { layer.color_overlay.as_ref() })
++                .filter(|s| s.enabled).map_or([0.;4], |s| {
 +                let [_,r,g,b]=s.rgb.to_be_bytes();
 +                [r as f32/255.,g as f32/255.,b as f32/255.,(s.percent/100.) as f32]
 +            }),
@@ -2508,6 +3332,49 @@ index a10eb34..704ef69 100644
      if (lu.tint.a > 0.0) {
          // screen, premultiplied: black leaves the layer as it is
          c = vec4<f32>(mix(c.rgb, c.rgb + lu.tint.rgb * (vec3<f32>(c.a) - c.rgb), lu.tint.a), c.a);
+diff --git a/crates/gpu/tests/canvas.rs b/crates/gpu/tests/canvas.rs
+index 8ebde6b..129cbec 100644
+--- a/crates/gpu/tests/canvas.rs
++++ b/crates/gpu/tests/canvas.rs
+@@ -7068,6 +7068,38 @@ fn within(a: [u8; 4], b: [u8; 4], by: u8) -> bool {
+     a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= by)
+ }
+ 
++#[test]
++fn overlay_picker_changes_the_screen_before_commit_and_keeps_exports_clean() {
++    use procraft_engine::document::ColorOverlay;
++    let Some(gpu) = gpu() else { return };
++    let _check = NoErrors(&gpu);
++    let side = 32;
++    let format = wgpu::TextureFormat::Rgba8Unorm;
++    let (target, view) = window_target(&gpu, (side, side), format);
++    let to_screen = View::fit((side, side), (side, side)).to_screen();
++    let mut doc = Document::new(side, side);
++    let layer = doc.current();
++    let mut canvas = Canvas::new(&gpu, &doc).unwrap();
++    canvas.set_cache_composites(true);
++    canvas.begin_stroke(layer, StrokeStyle::new(StrokeTool::Paint, [1., 0., 0.], 1.));
++    canvas.add_stamps(&[dot(Vec2::new(16., 16.), 6.)]);
++    canvas.end_stroke();
++    let shown = |canvas: &mut Canvas, doc: &mut Document| {
++        canvas.render(&gpu, doc, Some(shown_on(&view, format, (side, side), to_screen, None)));
++        pixel(&read(&gpu, &target, side, side), side, 16, 16)
++    };
++    assert_eq!(shown(&mut canvas, &mut doc), [255, 0, 0, 255]);
++    for (color, expected) in [(0x00ff00, [0, 255, 0, 255]), (0x0000ff, [0, 0, 255, 255])] {
++        canvas.preview_overlay(layer, ColorOverlay { rgb: color, percent: 100., enabled: true });
++        assert_eq!(shown(&mut canvas, &mut doc), expected);
++        canvas.render_finished(&gpu, &mut doc);
++        assert_eq!(pixel(&canvas.read_composite(&gpu).unwrap(), side, 16, 16), [255, 0, 0, 255]);
++        assert_eq!(shown(&mut canvas, &mut doc), expected);
++    }
++    assert!(canvas.finish_overlay_preview(layer).is_some());
++    assert_eq!(shown(&mut canvas, &mut doc), [255, 0, 0, 255]);
++}
++
+ /// Traced, the screen shows the layers but the current one faded toward the background by the
+ /// dim, and the current one as it is: what is read from the canvas stays as it is, and with no dim
+ /// the screen is again, byte for byte, as it was. Only while traced does the canvas hold a texture
 diff --git a/crates/gpu/tests/layers.rs b/crates/gpu/tests/layers.rs
 index c46c7e7..41721d8 100644
 --- a/crates/gpu/tests/layers.rs
@@ -2583,10 +3450,20 @@ index c46c7e7..41721d8 100644
  fn layers_uploaded_with_their_copies_are_let_go_without_reading_them_back() {
      let Some((gpu, _, _)) = setup() else { return };
 diff --git a/ios/ProCraft/ActionsPanel.swift b/ios/ProCraft/ActionsPanel.swift
-index 9e5aa87..4987619 100644
+index 9e5aa87..9dc2d3e 100644
 --- a/ios/ProCraft/ActionsPanel.swift
 +++ b/ios/ProCraft/ActionsPanel.swift
-@@ -378,6 +378,7 @@ struct ActionsPanel: View {
+@@ -270,7 +270,8 @@ struct ActionsPanel: View {
+                         // and Edit Layout, while a plugin lets the bars move
+                         PluginPlaceRows(
+                             model: model, place: .canvas,
+-                            more: model.layoutLook.edit ? (tr("Edit Layout"), { model.startEditLayout() }) : nil
++                            more: model.layoutLook.edit ? (tr("Edit Layout"), { model.startEditLayout() })
++                                : (model.leftPaintRail ? "恢复自定义布局" : "左侧绘画", { model.togglePaintRail() })
+                         )
+                     }
+                 }
+@@ -378,6 +379,7 @@ struct ActionsPanel: View {
                      // ours first, then the same package named for the other app
                      .act(tr("ProCraft"), action: { model.sharePackage(suffix: ".procraft") }),
                      .act(tr("Procreate"), action: { model.sharePackage(suffix: ".procreate") }),
@@ -2637,10 +3514,47 @@ index 63f39eb..676b8db 100644
              }
          }
 diff --git a/ios/ProCraft/CanvasModel.swift b/ios/ProCraft/CanvasModel.swift
-index 68a4edb..468f828 100644
+index 68a4edb..b120361 100644
 --- a/ios/ProCraft/CanvasModel.swift
 +++ b/ios/ProCraft/CanvasModel.swift
-@@ -312,6 +312,8 @@ final class CanvasModel {
+@@ -59,6 +59,36 @@ final class CanvasModel {
+     let session: CanvasSession
+     /// The artwork's folder in the gallery.
+     let dir: String
++    private var previewOverlay: (id: UInt64, appearance: OverlaySettings)?
++    @ObservationIgnored private lazy var printPickerPress = session.overlayPress(dir: dir)
++
++    func overlayInkValues(srgb: UInt32) -> [Double]? {
++        printPickerPress?.percentages(srgb: srgb)
++    }
++
++    func overlayRGB(inkPercent: [Double]) -> UInt32? {
++        printPickerPress?.srgb(percentages: inkPercent)
++    }
++
++    func previewColorOverlay(id: UInt64, srgb: UInt32, percent: Double, enabled: Bool) {
++        guard session.previewColorOverlay(id: id, srgb: srgb, percent: percent, enabled: enabled) else { return }
++        previewOverlay = (id, OverlaySettings(srgb: srgb, percent: percent, enabled: enabled))
++    }
++
++    func finishColorOverlay(id: UInt64, commit: Bool) {
++        let ended = session.finishColorOverlay(id: id, commit: commit)
++        if previewOverlay?.id == id { previewOverlay = nil }
++        if ended && commit { refresh() }
++    }
++
++    func thumbnailOverlay(_ layer: LayerInfo) -> (color: Color, opacity: Double)? {
++        let style = previewOverlay?.id == layer.id ? previewOverlay?.appearance : layer.overlayAppearance
++        guard let style, style.enabled, style.percent > 0 else { return nil }
++        let v = style.srgb
++        return (Color(.sRGB, red: Double(v >> 16 & 255) / 255,
++                      green: Double(v >> 8 & 255) / 255, blue: Double(v & 255) / 255),
++                style.percent / 100)
++    }
+     /// Back to the gallery, the artwork kept.
+     @ObservationIgnored var onClose: () -> Void = {}
+     /// What follows leaving the artwork (a file brought in), once it is left: dropped if it stays.
+@@ -312,6 +342,8 @@ final class CanvasModel {
      private(set) var thumbnails: [UInt64: UIImage] = [:]
      /// The pixels' version each thumbnail was read at: read again only once its layer's is new.
      @ObservationIgnored private var thumbnailVersions: [UInt64: UInt64] = [:]
@@ -2649,7 +3563,26 @@ index 68a4edb..468f828 100644
      /// The blend modes, for the letters on the layers' rows.
      @ObservationIgnored let blendModeList = blendModes()
  
-@@ -2191,20 +2193,46 @@ final class CanvasModel {
+@@ -1213,13 +1245,17 @@ final class CanvasModel {
+ 
+     /// A picture the core made (premultiplied RGBA rows).
+     static func image(_ t: ThumbnailImage) -> UIImage? {
++        image(t, colorSpace: CGColorSpace.sRGB)
++    }
++
++    private static func image(_ t: ThumbnailImage, colorSpace: CFString) -> UIImage? {
+         let width = Int(t.width)
+         let height = Int(t.height)
+         guard width > 0, height > 0, t.rgba.count >= width * height * 4,
+               let provider = CGDataProvider(data: Data(t.rgba) as CFData),
+               let image = CGImage(
+                   width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+-                  space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
++                  space: CGColorSpace(name: colorSpace) ?? CGColorSpaceCreateDeviceRGB(),
+                   bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                   provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+               ) else { return nil }
+@@ -2191,20 +2227,48 @@ final class CanvasModel {
      /// Reads again the thumbnails of the layers whose pixels changed since theirs was read (or have
      /// none), off the main thread.
      func refreshThumbnails() {
@@ -2661,9 +3594,12 @@ index 68a4edb..468f828 100644
          let session = session
          let known = thumbnailVersions
 +        let generation = reopenedSeen
++        let useP3 = session.profile() == "Display P3" || session.isCmyk()
          DispatchQueue.global(qos: .userInitiated).async { [weak self] in
++            let thumbSpace = useP3 ? CGColorSpace.displayP3 : CGColorSpace.sRGB
              var read: [(UInt64, UInt64, UIImage)] = []
 -            for v in session.layerVersions() where known[v.id] != v.version {
+-                if let t = session.layerThumbnail(id: v.id, maxSide: Self.thumbSide), let image = Self.image(t) {
 +            func publish(_ batch: [(UInt64, UInt64, UIImage)]) {
 +                DispatchQueue.main.async { [weak self] in
 +                    guard let self, self.reopenedSeen == generation else { return }
@@ -2678,7 +3614,7 @@ index 68a4edb..468f828 100644
 +            var first = true
 +            for v in session.layerVersions().reversed() where known[v.id] != v.version {
 +                guard self != nil else { return }
-                 if let t = session.layerThumbnail(id: v.id, maxSide: Self.thumbSide), let image = Self.image(t) {
++                if let t = session.layerThumbnail(id: v.id, maxSide: Self.thumbSide), let image = Self.image(t, colorSpace: thumbSpace) {
                      read.append((v.id, v.version, image))
 +                    if first || read.count == 8 {
 +                        publish(read)
@@ -2702,91 +3638,1464 @@ index 68a4edb..468f828 100644
                  }
              }
          }
+diff --git a/ios/ProCraft/CanvasScreen.swift b/ios/ProCraft/CanvasScreen.swift
+index d81d75c..a1426d2 100644
+--- a/ios/ProCraft/CanvasScreen.swift
++++ b/ios/ProCraft/CanvasScreen.swift
+@@ -91,6 +91,7 @@ struct CanvasScreen: View {
+                     // (standing against a side: mirrored to that side)
+                     let standsRight = moved.vertical ? (model.barTouching(.sideBar)?.right ?? right) : right
+                     SideBar(model: model, right: standsRight, windowHeight: screen.size.height, edges: edges)
++                        .scaleEffect(moved.vertical ? model.paintRailScale : 1, anchor: .topLeading)
+                         .rotationEffect(.degrees(moved.vertical ? 0 : -90), anchor: .topLeading)
+                         .offset(x: CGFloat(moved.x), y: CGFloat(moved.y) + (moved.vertical ? 0 : Pc.sideBarShown))
+                         // collapsed: slid into its side
+@@ -612,14 +613,14 @@ private struct PanelHost: View {
+     /// where it always is. None from a half where it always is.
+     private func moved(_ left: Bool, _ index: Int, _ width: CGFloat, nudge: CGFloat = 0) -> BarHang? {
+         let half: LayoutBar = left ? .topLeft : .topRight
+-        guard model.barMoved(half) != nil else { return nil }
++        guard let place = model.barMoved(half) else { return nil }
+         let gaps = Pc.barGaps(screen.width / bar)
+         let along = left
+             ? topBarHalfEnd + Pc.galleryWidth + gaps.action + Pc.barButtonWidth / 2 + (Pc.barButtonWidth + gaps.action) * CGFloat(index)
+             : topBarHalfLength(left: false, gaps: gaps) - topBarHalfEnd - Pc.barButtonWidth / 2
+                 - (Pc.barButtonWidth + gaps.tool) * CGFloat(index)
+         return model.barLayout.hang(
+-            bar: half, along: Float(along * bar + nudge), width: Float(width * k), shift: Float(Pc.arrowShift),
++            bar: half, along: Float((along * bar + nudge) * (place.vertical ? model.paintRailScale : 1)), width: Float(width * k), shift: Float(Pc.arrowShift),
+             gap: Float(Pc.popoverGap), arrowHeight: Float(Pc.arrowHeight * k)
+         )
+     }
+diff --git a/ios/ProCraft/Chrome.swift b/ios/ProCraft/Chrome.swift
+index 9edec89..c2bd943 100644
+--- a/ios/ProCraft/Chrome.swift
++++ b/ios/ProCraft/Chrome.swift
+@@ -117,10 +117,11 @@ struct TopBarHalf: View {
+ 
+     var body: some View {
+         let k = Look.shared.scale(.topBar)
++        let shownScale = upright ? k * model.paintRailScale : k
+         let gaps = Pc.barGaps(screenWidth / k)
+         let length = topBarHalfLength(left: left, gaps: gaps)
+         let gap = left ? gaps.action : gaps.tool
+-        let w = upright ? Pc.barHeight : length
++        let w = upright ? Pc.sideBarShown / k : length
+         let h = upright ? length : Pc.barHeight
+         Group {
+             if upright {
+@@ -143,8 +144,8 @@ struct TopBarHalf: View {
+             .clipShape(UnevenRoundedRectangle(cornerRadii: barCorners(edges, radius: Pc.barHeight / 2), style: .circular))
+             .animation(barCornerEase, value: edges)
+         }
+-        .scaleEffect(k, anchor: .topLeading)
+-        .frame(width: w * k, height: h * k, alignment: .topLeading)
++        .scaleEffect(shownScale, anchor: .topLeading)
++        .frame(width: w * shownScale, height: h * shownScale, alignment: .topLeading)
+     }
+ }
+ 
+diff --git a/ios/ProCraft/ColorPanel.swift b/ios/ProCraft/ColorPanel.swift
+index 22c6b53..00bc6d5 100644
+--- a/ios/ProCraft/ColorPanel.swift
++++ b/ios/ProCraft/ColorPanel.swift
+@@ -2493,8 +2493,6 @@ struct FloatingColors: View {
+     let screen: CGSize
+ 
+     @State private var ui = ColorUi()
+-    /// Where the window was as the drag on its grabber began.
+-    @State private var dragFrom: CGPoint?
+ 
+     private var title: some View {
+         Text(verbatim: model.colorMode == .palettes ? tr("Palettes") : tr("Colors"))
+@@ -2517,13 +2515,10 @@ struct FloatingColors: View {
+                 .gesture(
+                     DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                         .onChanged { drag in
+-                            let from = dragFrom ?? model.floatingColorsAt ?? .zero
+-                            dragFrom = from
+                             let k = Interface.shared.scale
+-                            model.moveColours(by: CGSize(width: drag.translation.width / k, height: drag.translation.height / k), from: from)
++                            model.moveColours(by: CGSize(width: drag.translation.width / k, height: drag.translation.height / k))
+                         }
+                         .onEnded { _ in
+-                            dragFrom = nil
+                             model.letGoColours()
+                         }
+                 )
+@@ -2565,12 +2560,49 @@ struct FloatingColors: View {
+         }
+     }
+ 
++    @ViewBuilder private func paletteBody(height: CGFloat, window: PieceShown?) -> some View {
++        let top = window.map { $0.dock.bottom && !$0.dock.top } ?? false
++        let left = window.map { $0.dock.right && !$0.dock.left } ?? false
++        let topLeadingGrip = top && left
++        let topTrailingGrip = top && !left
++        ZStack(alignment: .topLeading) {
++            VStack(spacing: 0) {
++                Color.clear.frame(height: 44)
++                picker(BrushColor(model: model))
++            }
++            title.padding(.leading, topLeadingGrip ? 36 : 0)
++            grabber
++            FloatingClose { model.closeColours() }
++                .padding(.top, 4)
++                .padding(.trailing, topTrailingGrip ? 40 : 4)
++                .frame(maxWidth: .infinity, alignment: .trailing)
++            if model.layoutLook.on, model.layoutLook.fold {
++                FloatingFold { model.foldColours(true) }
++                    .padding(.top, 4)
++                    .padding(.trailing, topTrailingGrip ? 80 : 44)
++                    .frame(maxWidth: .infinity, alignment: .trailing)
++            }
++            if model.layoutLook.on {
++                FloatingMenuButton(menu: windowMenu(model, .colours))
++                    .padding(.top, 4)
++                    .padding(.trailing, topTrailingGrip ? 120 : 84)
++                    .frame(maxWidth: .infinity, alignment: .trailing)
++            }
++        }
++        .frame(height: height - 52, alignment: .top)
++        CompactTabs(mode: model.colorMode) { model.colorMode = $0 }
++    }
++
+     var body: some View {
+-        let height: CGFloat = model.colorMode == .disc ? 351 : 390
+-        // while a plugin lays the panels out, where the layout has it (folded, its tab)
+-        let laid = model.layoutLook.on ? model.shownColours(width: compactWidth, height: height) : nil
++        let compact = ColourLooks.shared.floatingPickerOnly
++        let ringed = modelColor(BrushColor(model: model)).model == .hsb && ColourLooks.shared.pickerOn
++            && PluginsModel.shared.store.pickerHuePoint(h: model.hue) != nil
++        let pickerHeight = floatingPickerTop + 248 + (ringed ? 0 : 40) + 6
++        let bodyHeight: CGFloat = compact ? pickerHeight : (model.colorMode == .disc ? 351 : 390)
++        let height = bodyHeight + 18
++        let laid = model.shownColours(width: compactWidth, height: height)
+         // hidden from its menu: unseen until its button or Show Hidden brings it back
+-        let away = model.layoutLook.on && model.hiddenPieces().contains(.colours)
++        let away = model.hiddenPieces().contains(.colours)
+         if away {
+             EmptyView()
+         } else if model.floatingColorsAt != nil, let tab = laid, tab.folded {
+@@ -2578,7 +2610,7 @@ struct FloatingColors: View {
+                 shown: tab,
+                 title: model.colorMode == .palettes ? tr("Palettes") : tr("Colors"),
+                 onUnfold: { model.foldColours(false) },
+-                onDrag: { _, by in model.moveColours(by: by, from: .zero) },
++                onDrag: { _, by in model.moveColours(by: by) },
+                 onLetGo: { model.letGoColours() }
+             )
+             .frame(width: screen.width, height: screen.height, alignment: .topLeading)
+@@ -2586,36 +2618,17 @@ struct FloatingColors: View {
+             let at = laid.map { CGPoint(x: CGFloat($0.x), y: CGFloat($0.y)) } ?? kept
+             // kept on the screen
+             // at the floating windows' size, as the other floating windows are
+-            let k = Look.shared.scale(.floating)
++            let k = laid.map { CGFloat($0.scale * $0.width) / compactWidth } ?? Look.shared.scale(.floating)
+             let x = min(max(at.x, 0), max(screen.width - compactWidth * k, 0))
+             let y = min(max(at.y, 0), max(screen.height - height * k, 0))
+             Popover(width: compactWidth, arrowX: 0, side: .none) {
+-                ZStack(alignment: .topLeading) {
+-                    VStack(spacing: 0) {
+-                        Color.clear.frame(height: 44)
+-                        picker(BrushColor(model: model))
+-                    }
+-                    title
+-                    grabber
+-                    FloatingClose { model.closeColours() }
+-                        .padding(.top, 4)
+-                        .padding(.trailing, 4)
+-                        .frame(maxWidth: .infinity, alignment: .trailing)
+-                    if model.layoutLook.on, model.layoutLook.fold {
+-                        FloatingFold { model.foldColours(true) }
+-                            .padding(.top, 4)
+-                            .padding(.trailing, 44)
+-                            .frame(maxWidth: .infinity, alignment: .trailing)
+-                    }
+-                    if model.layoutLook.on {
+-                        FloatingMenuButton(menu: windowMenu(model, .colours))
+-                            .padding(.top, 4)
+-                            .padding(.trailing, 84)
+-                            .frame(maxWidth: .infinity, alignment: .trailing)
+-                    }
++                if compact {
++                    FloatingPicker(model: model, reserveClose: laid.map { $0.dock.bottom && !$0.dock.top && (!$0.dock.right || $0.dock.left) } ?? false)
++                        .frame(height: bodyHeight, alignment: .top)
++                } else {
++                    paletteBody(height: bodyHeight, window: laid)
+                 }
+-                .frame(height: height - 52, alignment: .top)
+-                CompactTabs(mode: model.colorMode) { model.colorMode = $0 }
++                Color.clear.frame(height: 18)
+             }
+             .frame(height: height, alignment: .top)
+             .coordinateSpace(.named(colorsSpace))
+@@ -2626,20 +2639,28 @@ struct FloatingColors: View {
+                 GeometryReader { place in
+                     Color.clear.onChange(of: place.frame(in: .global), initial: true) { _, frame in
+                         let on = Interface.shared.rect(frame)
+-                        ui.hexRoom = CGRect(x: -on.minX, y: -on.minY, width: screen.width, height: screen.height)
++                        ui.hexRoom = CGRect(x: -on.minX / k, y: -on.minY / k, width: screen.width / k, height: screen.height / k)
+                     }
+                 }
+             }
+             .overlay(alignment: .topLeading) { ColorMenus(model: model, ui: ui) }
+             .scaleEffect(k, anchor: .topLeading)
++            .frame(width: compactWidth * k, height: height * k, alignment: .topLeading)
++            .overlay(alignment: laid.map(FloatingCorner.alignment) ?? .bottomTrailing) {
++                if let window = laid {
++                    let leading = window.dock.right && !window.dock.left
++                    let top = window.dock.bottom && !window.dock.top
++                    FloatingCorner(
++                        frame: FloatingFrame(width: CGFloat(window.width), height: CGFloat(window.height),
++                                             onHold: { model.holdPiece(.colours, sizing: $0, at: $1) },
++                                             onDrag: { model.dragPiece(by: $0) }, onLetGo: { model.letGoPiece() },
++                                             onClose: { model.closeColours() }),
++                        leading: leading, top: top
++                    )
++                }
++            }
+             .offset(x: x, y: y)
+             .onAppear { ui.harmonyAt = CGPoint(x: 0, y: 72) }
+-            // a plugin showing Classic's picker alone: this window gives way to that one
+-            .opacity(ColourLooks.shared.floatingPickerOnly ? 0 : 1)
+-            .allowsHitTesting(!ColourLooks.shared.floatingPickerOnly)
+-        }
+-        if model.floatingColorsAt != nil, ColourLooks.shared.floatingPickerOnly, !away {
+-            FloatingPicker(model: model, screen: screen)
+         }
+     }
+ }
+@@ -2651,55 +2672,34 @@ private let floatingPickerTop: CGFloat = 30
+ /// moves it, with its Close; no title, mode icons or other pickers.
+ private struct FloatingPicker: View {
+     let model: CanvasModel
+-    let screen: CGSize
++    let reserveClose: Bool
+ 
+-    /// Where the window was as the drag on its grabber began.
+-    @State private var dragFrom: CGPoint?
+ 
+     var body: some View {
+         let c = BrushColor(model: model)
+         let m = ModelColor(c: c, model: AppSettings.shared.colourModel, place: model.colourPlace)
+-        // a picker plugin's with the hue on a ring of its own has no hue slider under it
+-        let ringed = m.model == .hsb && ColourLooks.shared.pickerOn && PluginsModel.shared.store.pickerHuePoint(h: c.hue) != nil
+-        let height = floatingPickerTop + 248 + (ringed ? 0 : 40) + 6
+-        let at = model.floatingColorsAt ?? .zero
+-        // kept on the screen
+-        // at the floating windows' size, as the other floating windows are
+-        let k = Look.shared.scale(.floating)
+-        let x = min(max(at.x, 0), max(screen.width - compactWidth * k, 0))
+-        let y = min(max(at.y, 0), max(screen.height - height * k, 0))
+-        Popover(width: compactWidth, arrowX: 0, side: .none) {
+-            ZStack(alignment: .top) {
+-                Capsule()
+-                    .fill(Pc.grabber)
+-                    .frame(width: 40, height: 4)
+-                    .padding(.top, 5.5)
+-                Color.clear
+-                    .frame(width: 150, height: floatingPickerTop)
+-                    .contentShape(Rectangle())
+-                    .gesture(
+-                        DragGesture(minimumDistance: 1, coordinateSpace: .global)
+-                            .onChanged { drag in
+-                                let from = dragFrom ?? model.floatingColorsAt ?? .zero
+-                                dragFrom = from
+-                                let k = Interface.shared.scale
+-                                model.floatingColorsAt = CGPoint(x: from.x + drag.translation.width / k, y: from.y + drag.translation.height / k)
+-                            }
+-                            .onEnded { _ in dragFrom = nil }
+-                    )
+-                ClassicPicker(c: c, square: 248, compact: true, m: m, session: model.session)
+-                    .padding(.top, floatingPickerTop)
+-                FloatingClose { model.floatingColorsAt = nil }
+-                    .frame(maxWidth: .infinity, alignment: .trailing)
+-            }
+-            .frame(height: height, alignment: .top)
++        ZStack(alignment: .top) {
++            Capsule()
++                .fill(Pc.grabber)
++                .frame(width: 40, height: 4)
++                .padding(.top, 5.5)
++            Color.clear
++                .frame(width: 150, height: floatingPickerTop)
++                .contentShape(Rectangle())
++                .gesture(
++                    DragGesture(minimumDistance: 1, coordinateSpace: .global)
++                        .onChanged { drag in
++                            let k = Interface.shared.scale
++                            model.moveColours(by: CGSize(width: drag.translation.width / k, height: drag.translation.height / k))
++                        }
++                        .onEnded { _ in model.letGoColours() }
++                )
++            ClassicPicker(c: c, square: 248, compact: true, m: m, session: model.session)
++                .padding(.top, floatingPickerTop)
++            FloatingClose { model.closeColours() }
++                .padding(.trailing, reserveClose ? 40 : 0)
++                .frame(maxWidth: .infinity, alignment: .trailing)
+         }
+-        .frame(height: height, alignment: .top)
+-        // the canvas under it takes no touch
+-        .contentShape(Rectangle())
+-        .onTapGesture {}
+-        .scaleEffect(k, anchor: .topLeading)
+-        .offset(x: x, y: y)
+     }
+ }
+ 
+diff --git a/ios/ProCraft/FloatingPanels.swift b/ios/ProCraft/FloatingPanels.swift
+index 5b6c0d2..8d59fb9 100644
+--- a/ios/ProCraft/FloatingPanels.swift
++++ b/ios/ProCraft/FloatingPanels.swift
+@@ -66,6 +66,7 @@ struct FloatingFrame {
+     /// Collapse to edge: the side its collapse button sends it into, and what that does.
+     var collapseEdge: WindowEdge?
+     var onCollapse: () -> Void = {}
++    var resizeDock: LayoutDock?
+ }
+ 
+ /// A tab on a window holding several panels: its name, whether it shows, and what tapping it and
+@@ -270,6 +271,9 @@ struct FloatingTopStrip: View {
+                     .frame(maxWidth: .infinity, alignment: .leading)
+             }
+         }
++        // A bottom-docked window resizes from its upper corner. Keep the menu, tabs and Close clear.
++        .padding(.leading, frame.resizeDock.map { $0.bottom && !$0.top && $0.right && !$0.left ? CGFloat(40) : 0 } ?? 0)
++        .padding(.trailing, frame.resizeDock.map { $0.bottom && !$0.top && (!$0.right || $0.left) ? CGFloat(40) : 0 } ?? 0)
+         .frame(height: floatingTopHeight)
+         .accessibilityElement(children: .contain)
+     }
+@@ -311,20 +315,27 @@ private struct FloatingPanelClose: View {
+ /// A floating panel's lower right corner, two short lines across it: dragged, it sizes the window.
+ struct FloatingCorner: View {
+     let frame: FloatingFrame
++    var leading = false
++    var top = false
++
++    static func alignment(_ window: PieceShown) -> Alignment {
++        Alignment(horizontal: window.dock.right && !window.dock.left ? .leading : .trailing,
++                  vertical: window.dock.bottom && !window.dock.top ? .top : .bottom)
++    }
+ 
+     var body: some View {
+         Canvas { context, size in
+             // two lines across the corner, the nearer shorter
+-            let end = CGPoint(x: size.width - 12, y: size.height - 6)
+-            for reach: CGFloat in [10, 5] {
++            let end = CGPoint(x: size.width - 9, y: size.height - 9)
++            for reach: CGFloat in [14, 9, 4] {
+                 var line = Path()
+                 line.move(to: CGPoint(x: end.x - reach, y: end.y))
+                 line.addLine(to: CGPoint(x: end.x, y: end.y - reach))
+-                context.stroke(line, with: .color(Pc.grabber), style: StrokeStyle(lineWidth: 2, lineCap: .round))
++                context.stroke(line, with: .color(Pc.panelTitle.opacity(0.7)), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+             }
+         }
+-        .frame(width: 36, height: floatingBottomHeight)
+-        .padding(.trailing, 6)
++        .scaleEffect(x: leading ? -1 : 1, y: top ? -1 : 1)
++        .frame(width: 36, height: 32)
+         .contentShape(Rectangle())
+         .modifier(HeldDrag(frame: frame, sizing: true))
+         .accessibilityLabel(tr("Resize"))
+@@ -454,9 +465,9 @@ private struct FloatingPopoverWindow: View {
+             menu: windowMenu(model, piece),
+             tabs: windowTabs(model, piece),
+             collapseEdge: model.pieceCollapseEdge(piece),
+-            onCollapse: { model.collapsePiece(piece, true) }
++            onCollapse: { model.collapsePiece(piece, true) }, resizeDock: sizable ? window.dock : nil
+         )
+-        ZStack(alignment: .bottomTrailing) {
++        ZStack(alignment: FloatingCorner.alignment(window)) {
+             Group {
+                 switch piece {
+                 case .actions: ActionsPanel(model: model, arrowX: 0, maxHeight: frame.height)
+@@ -465,7 +476,7 @@ private struct FloatingPopoverWindow: View {
+             }
+             .environment(\.floatWindow, FloatWindow(frame: frame, sizable: sizable))
+             if sizable {
+-                FloatingCorner(frame: frame)
++                FloatingCorner(frame: frame, leading: window.dock.right && !window.dock.left, top: window.dock.bottom && !window.dock.top)
+             }
+         }
+         .frame(width: frame.width, height: frame.height, alignment: .top)
+@@ -624,9 +635,13 @@ private struct FloatingPanelWindow: View {
+     var body: some View {
+         let piece = model.piece(panel)
+         let folds = model.layoutLook.on && model.layoutLook.fold
++        // Grow the layer controls more slowly than the window so a wider list also gains name space.
++        let width = CGFloat(window.width)
++        let height = CGFloat(window.height)
++        let zoom: CGFloat = panel == .layers ? min(1.3, max(0.8, (width / 384).squareRoot())) : 1
+         let frame = FloatingFrame(
+-            width: CGFloat(window.width),
+-            height: CGFloat(window.height),
++            width: width / zoom,
++            height: height / zoom,
+             onHold: { model.holdPiece(piece, sizing: $0, at: $1) },
+             onDrag: { model.dragPiece(by: $0) },
+             onLetGo: { model.letGoPiece() },
+@@ -635,20 +650,22 @@ private struct FloatingPanelWindow: View {
+             menu: windowMenu(model, piece),
+             tabs: windowTabs(model, piece),
+             collapseEdge: model.pieceCollapseEdge(piece),
+-            onCollapse: { model.collapsePiece(piece, true) }
++            onCollapse: { model.collapsePiece(piece, true) }, resizeDock: window.dock
+         )
+-        ZStack(alignment: .bottomTrailing) {
++        ZStack(alignment: FloatingCorner.alignment(window)) {
+             switch panel {
+             case .layers:
+                 LayersPanel(model: model, arrowX: 0, maxHeight: frame.height, floating: frame)
++                    .scaleEffect(zoom, anchor: .topLeading)
++                    .frame(width: width, height: height, alignment: .topLeading)
+                     // what shows when it opens: the layers' thumbnails
+                     .onAppear { model.refreshThumbnails() }
+             case .brushes:
+                 BrushLibrary(model: model, arrowX: 0, origin: .zero, screen: CGSize(width: frame.width, height: frame.height), floating: frame)
+             }
+-            FloatingCorner(frame: frame)
++            FloatingCorner(frame: frame, leading: window.dock.right && !window.dock.left, top: window.dock.bottom && !window.dock.top)
+         }
+-        .frame(width: frame.width, height: frame.height, alignment: .top)
++        .frame(width: width, height: height, alignment: .top)
+         // the canvas under it takes no touch
+         .contentShape(Rectangle())
+         .onTapGesture {}
+@@ -670,7 +687,7 @@ private struct ToolBelt: View {
+         let place = model.beltPlace(belt)
+         let upright = place.vertical
+         let layout = upright ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
+-        let w = CGFloat(upright ? belt.height : belt.width)
++        let w = upright ? Pc.sideBarShown / CGFloat(belt.scale) : CGFloat(belt.width)
+         let h = CGFloat(upright ? belt.width : belt.height)
+         layout {
+             if belt.pieces.isEmpty {
+@@ -688,7 +705,7 @@ private struct ToolBelt: View {
+                     .lineLimit(1)
+                     .frame(width: 116)
+                     .rotationEffect(.degrees(upright ? -90 : 0))
+-                    .frame(width: upright ? CGFloat(belt.height) : 120, height: upright ? 120 : CGFloat(belt.height))
++                    .frame(width: upright ? w : 120, height: upright ? 120 : CGFloat(belt.height))
+                     .contentShape(Rectangle())
+                     .onTapGesture { model.unparkPiece(piece) }
+                     .gesture(
+@@ -718,7 +735,7 @@ private struct ToolBelt: View {
+                 .fill(Pc.popoverFill)
+                 .animation(barCornerEase, value: model.barTouching(.belt))
+         )
+-        .scaleEffect(CGFloat(belt.scale), anchor: .topLeading)
++        .scaleEffect(CGFloat(belt.scale) * (upright ? model.paintRailScale : 1), anchor: .topLeading)
+         .offset(x: CGFloat(place.x), y: CGFloat(place.y))
+         // collapsed into its side (Collapse to edge): slid there
+         .offset(collapseOffset(model.barCollapsePlace(.belt), model.barCollapsed(.belt) != nil))
+diff --git a/ios/ProCraft/Icons.swift b/ios/ProCraft/Icons.swift
+index ce7f94c..1a1d6d3 100644
+--- a/ios/ProCraft/Icons.swift
++++ b/ios/ProCraft/Icons.swift
+@@ -929,8 +929,8 @@ enum PcIcons {
+     ])
+ 
+     static let clip = PcIcon(name: "clip", width: 24.0, height: 24.0, parts: [
+-        PcIconPart(d: "M8 4v9a4 4 0 0 0 4 4h6", stroke: 1.7, fill: false, evenOdd: false),
+-        PcIconPart(d: "M15 14l3 3-3 3", stroke: 1.7, fill: false, evenOdd: false),
++        PcIconPart(d: "M20 5h-7a3 3 0 0 0-3 3v11", stroke: 2, fill: false, evenOdd: false),
++        PcIconPart(d: "M6 15l4 4 4-4", stroke: 2, fill: false, evenOdd: false),
+     ])
+ 
+     static let freeform = PcIcon(name: "freeform", width: 44.0, height: 44.0, parts: [
 diff --git a/ios/ProCraft/LayersPanel.swift b/ios/ProCraft/LayersPanel.swift
-index 4467be3..df8a438 100644
+index 4467be3..5b86f0b 100644
 --- a/ios/ProCraft/LayersPanel.swift
 +++ b/ios/ProCraft/LayersPanel.swift
-@@ -1017,6 +1017,7 @@ private struct LayersMenus: View {
- /// The current layer's options, left of the panel and centred on its row, kept below the top bar.
- /// What doesn't apply to it is left out; lock, duplicate and delete are on the row's swipe.
- private struct LayerOptionsMenu: View {
-+    @State private var editOverlay = false
-     let model: CanvasModel
-     let ui: LayersUi
-     let layer: LayerInfo
-@@ -1078,11 +1079,23 @@ private struct LayerOptionsMenu: View {
+@@ -127,6 +127,9 @@ private final class LayersUi {
+     var blendAt = -1
+     var belowShown = 1.0
+     var renaming: UInt64?
++    var stylesFor: UInt64?
++    var editingOverlay = false
++    var overlaySettings: OverlaySettings?
+     var swiped: UInt64?
+     var titleMenu = false
+     /// The plus's menu, with the kinds of layer the plugins on add.
+@@ -145,6 +148,8 @@ private final class LayersUi {
+     var squeeze: Squeeze?
+     /// Where each row is on the screen.
+     @ObservationIgnored var rows: [UInt64: CGRect] = [:]
++    // The row gestures are measured in global points, including both the interface and panel zoom.
++    var screenScale: CGFloat = 1
+     /// The list on the screen, and the scroll view under it.
+     @ObservationIgnored var listBox: CGRect = .zero
+     @ObservationIgnored weak var scroller: UIScrollView?
+@@ -212,7 +217,7 @@ private final class LayersUi {
+     /// row (with what goes with it) is lifted out, held by the finger from then on wherever it goes.
+     func dragged(_ way: CGFloat, at: CGPoint, _ model: CanvasModel, _ l: LayerInfo) {
+         guard !lifted else { return }
+-        let reach = layersLiftReach * Interface.shared.scale
++        let reach = layersLiftReach * screenScale
+         if at.x < listBox.minX - reach || at.x > listBox.maxX + reach, let frame = rows[l.id] {
+             let corner = CGPoint(x: frame.minX, y: frame.minY + dragOffset)
+             if HeldLayers.shared.lift(model, l, at: at, corner: corner, thumbnail: model.thumbnails[l.id]) {
+@@ -233,7 +238,7 @@ private final class LayersUi {
+         guard dragId == l.id else { return false }
+         guard let frame = rows[l.id] else { return true }
+         let y = frame.midY + dragOffset
+-        let gap = Float(rowGap * Interface.shared.scale)
++        let gap = Float(rowGap * screenScale)
+         if let step = following?.moved(rows: model.shownRows(rows), gap: gap, y: Float(y), now: CACurrentMediaTime()) {
+             var way: [UInt64: CGFloat] = [:]
+             for a in step.aside {
+@@ -251,7 +256,7 @@ private final class LayersUi {
+             }
+         }
+         // the list's own points are the interface's
+-        let scale = Interface.shared.scale
++        let scale = screenScale
+         let edge = dragEdge * scale
+         let towards: CGFloat = if y < listBox.minY + edge {
+             (y - listBox.minY - edge) / edge
+@@ -288,7 +293,7 @@ private final class LayersUi {
+             lifted = false
+             return
+         }
+-        let gap = Float(rowGap * Interface.shared.scale)
++        let gap = Float(rowGap * screenScale)
+         let place = rows[l.id].flatMap { frame in
+             following?.moved(rows: model.shownRows(rows), gap: gap, y: Float(frame.midY + dragOffset), now: CACurrentMediaTime()).place
+         }
+@@ -450,6 +455,9 @@ struct LayersPanel: View {
+             .background {
+                 GeometryReader { list in
+                     Color.clear
++                        .onChange(of: list.frame(in: .global).width / max(1, list.size.width), initial: true) { _, scale in
++                            if scale > 0 { ui.screenScale = scale }
++                        }
+                         .onAppear {
+                             ui.listBox = list.frame(in: .global)
+                             HeldLayers.shared.panelBox = ui.listBox
+@@ -553,6 +561,15 @@ private struct LayerItem: View {
+         }
+     }
+ 
++    private func rename() {
++        guard !layer.locked else { tapped(); return }
++        if !layer.current || model.anyPicked { model.selectLayer(layer.id) }
++        ui.options = nil
++        ui.swiped = nil
++        ui.changeBlend(nil, shown: shown)
++        ui.renaming = layer.id
++    }
++
+     var body: some View {
+         let l = layer
+         // dragged, or going with the row dragged (its mask, a group's layers)
+@@ -580,19 +597,20 @@ private struct LayerItem: View {
+             ) {
+                 if l.kind == .group {
+                     GroupRow(
+-                        model: model, layer: l, shape: shape, renaming: renaming, onRenamed: onRenamed, onTap: tapped, held: held,
++                        model: model, layer: l, shape: shape, renaming: renaming, onRenamed: onRenamed,
++                        onRename: rename, onTap: tapped, held: held,
+                         closed: l.collapsed ? 1 : 0
+                     )
+                     .animation(.linear(duration: groupTurn), value: l.collapsed)
+                 } else {
+                     let scene = model.scene
+                     LayerRow(
+-                        model: model, layer: l, shape: shape,
++                        model: model, ui: ui, layer: l, shape: shape,
+                         // the current mask's layer, or the current layer's mask
+                         owner: model.layers.contains {
+                             $0.current && (($0.kind == .mask && $0.parent == l.id) || (l.kind == .mask && l.parent == $0.id))
+                         },
+-                        renaming: renaming, onRenamed: onRenamed, onTap: tapped,
++                        renaming: renaming, onRenamed: onRenamed, onRename: rename, onTap: tapped,
+                         onBlend: {
+                             ui.changeBlend(ui.blendFor == l.id ? nil : l.id, shown: shown)
+                             ui.options = nil
+@@ -622,7 +640,7 @@ private struct LayerItem: View {
+             }
+         }
+         // (the drag, the rows aside and the squeeze go by the window; the rows by the interface)
+-        .offset(y: (dragging ? ui.dragOffset : (ui.squeeze?.offset(l.id) ?? 0) + (ui.aside[l.id] ?? 0)) / Interface.shared.scale)
++        .offset(y: (dragging ? ui.dragOffset : (ui.squeeze?.offset(l.id) ?? 0) + (ui.aside[l.id] ?? 0)) / ui.screenScale)
+         .opacity(ui.blendAt >= 0 && ui.blendAt < index ? ui.belowShown : 1)
+         .background(GeometryReader { g in
+             Color.clear.preference(key: LayerFrames.self, value: [l.id: g.frame(in: .global)])
+@@ -1078,11 +1096,23 @@ private struct LayerOptionsMenu: View {
          // a plugin's actions for the layer, after the app's own
          let actions = model.panelPluginActions(.layer)
          let shape = RoundedRectangle(cornerRadius: 24, style: .circular)
 -        let tall = max(CGFloat(rows.count + actions.count) * 38 + 14, 64)
-+        let overlay = model.session.colorOverlay(id: layer.id)
-+        let tall = max(CGFloat(rows.count + actions.count + (overlay == nil ? 0 : 1)) * 38 + 14, 64)
++        let tall = max(CGFloat(rows.count + actions.count + (layer.canEditColorOverlay ? 1 : 0)) * 38 + 14, 64)
          // the panel hangs from the bar: its own top is the bar's height down the screen
          let top = optionsTop - Pc.barHeight
          let y = min(max(rowY - Pc.barHeight - tall / 2, top), max(maxHeight - tall, top))
          VStack(spacing: 0) {
-+            if let overlay {
-+                Button("图层样式 · 颜色叠加") { editOverlay = true }
++            if layer.canEditColorOverlay {
++                Text("图层样式 · 颜色叠加")
 +                    .font(.system(size: 15))
-+                    .frame(maxWidth: .infinity, minHeight: 38)
-+                    .sheet(isPresented: $editOverlay) {
-+                        PrintOverlayEditor(settings: overlay) { rgb, percent, enabled in
-+                            _ = model.session.setColorOverlay(id: layer.id, srgb: rgb, percent: percent, enabled: enabled)
-+                            model.refresh()
-+                        }
++                    .foregroundStyle(Pc.menuInk)
++                    .padding(.leading, 19)
++                    .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
++                    .contentShape(Rectangle())
++                    .onTapGesture {
++                        onDone()
++                        ui.openStyle(model: model, layer: layer, editor: true)
 +                    }
 +            }
              ForEach(rows, id: \.option) { r in
                  let ink = r.enabled ? Pc.menuInk : Pc.menuDisabled
                  HStack(spacing: 0) {
-diff --git a/ios/ProCraft/PrintOverlayEditor.swift b/ios/ProCraft/PrintOverlayEditor.swift
-new file mode 100644
-index 0000000..676f5c5
---- /dev/null
-+++ b/ios/ProCraft/PrintOverlayEditor.swift
-@@ -0,0 +1,45 @@
-+import SwiftUI
-+import UIKit
-+
-+struct PrintOverlayEditor: View {
-+    @Environment(\.dismiss) private var dismiss
-+    @State private var color: Color
-+    @State private var percent: Double
-+    @State private var enabled: Bool
-+    let apply: (UInt32, Double, Bool) -> Void
-+
-+    init(settings: OverlaySettings, apply: @escaping (UInt32, Double, Bool) -> Void) {
-+        let value = settings.srgb
-+        _color = State(initialValue: Color(.sRGB, red: Double(value >> 16) / 255,
-+            green: Double((value >> 8) & 255) / 255, blue: Double(value & 255) / 255))
-+        _percent = State(initialValue: settings.percent)
-+        _enabled = State(initialValue: settings.enabled)
-+        self.apply = apply
+@@ -1490,12 +1520,14 @@ private struct BlendEditor: View {
+ /// A layer's row.
+ private struct LayerRow: View {
+     let model: CanvasModel
++    let ui: LayersUi
+     let layer: LayerInfo
+     let shape: UnevenRoundedRectangle
+     /// The layer whose mask is the current one: a darker blue.
+     let owner: Bool
+     let renaming: Bool
+     let onRenamed: (String) -> Void
++    let onRename: () -> Void
+     let onTap: () -> Void
+     let onBlend: () -> Void
+     /// On a model: how far in it sits under its mesh, what it says under its name, the button that
+@@ -1524,7 +1556,8 @@ private struct LayerRow: View {
+                 .padding(.leading, 4)
+                 .offset(y: mask ? 2 : masked ? -2 : 0)
+             ZStack(alignment: .leading) {
+-                LockedName(layer: l, ink: ink, renaming: renaming, onRenamed: onRenamed)
++                LockedName(layer: l, ink: ink, renaming: renaming, onRenamed: onRenamed,
++                           onRename: onRename, onTap: onTap)
+                 if let tag = tag(l) {
+                     Text(verbatim: tag)
+                         .font(.system(size: 13))
+@@ -1549,6 +1582,9 @@ private struct LayerRow: View {
+             if mask {
+                 Spacer().frame(width: 36)
+             } else {
++                if l.canEditColorOverlay || l.hasColorOverlay {
++                    LayerStyleBadge(model: model, ui: ui, layer: l, ink: ink)
++                }
+                 Text(verbatim: blendLetters(model, l.blend))
+                     .font(.system(size: 14, weight: .semibold))
+                     // a locked layer's mode is greyed
+@@ -1605,8 +1641,80 @@ private func blendLetters(_ model: CanvasModel, _ blend: UInt32) -> String {
+     return String(words[0].prefix(1)) + words[1].prefix(1).lowercased()
+ }
+ 
+-/// A layer's visibility box: tapped, shown or hidden (or, with a layer shown alone, every layer
+-/// again); held, shown alone (or every layer again). A layer another's solo hides shows unticked.
++private extension LayersUi {
++    func openStyle(model: CanvasModel, layer: LayerInfo, editor: Bool) {
++        guard let settings = model.session.colorOverlay(id: layer.id) else { return }
++        if !layer.current || model.anyPicked { model.selectLayer(layer.id) }
++        options = nil
++        swiped = nil
++        if blendFor != nil {
++            changeBlend(nil, shown: model.layers.filter { !model.hidden($0) })
++        }
++        overlaySettings = settings
++        editingOverlay = editor
++        stylesFor = layer.id
 +    }
++}
++
++private struct LayerStyleBadge: View {
++    let model: CanvasModel
++    let ui: LayersUi
++    let layer: LayerInfo
++    let ink: Color
 +
 +    var body: some View {
-+        NavigationStack {
-+            Form {
-+                Toggle("启用颜色叠加", isOn: $enabled)
-+                ColorPicker("颜色", selection: $color, supportsOpacity: false)
-+                LabeledContent("不透明度", value: "\(Int(percent.rounded()))%")
-+                Slider(value: $percent, in: 0...100, step: 1)
-+            }
-+            .navigationTitle("颜色叠加")
-+            .toolbar {
-+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
-+                ToolbarItem(placement: .confirmationAction) {
-+                    Button("应用") {
-+                        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
-+                              let rgb = UIColor(color).cgColor.converted(to: space, intent: .relativeColorimetric, options: nil)?.components,
-+                              rgb.count >= 3 else { return }
-+                        let byte: (CGFloat) -> UInt32 = { UInt32((min(1, max(0, $0)) * 255).rounded()) }
-+                        apply(byte(rgb[0]) << 16 | byte(rgb[1]) << 8 | byte(rgb[2]), percent, enabled)
-+                        dismiss()
++        let open = { ui.openStyle(model: model, layer: layer, editor: false) }
++        StyleMark(ink: ink, active: layer.hasColorOverlay)
++            .contentShape(Rectangle())
++            .highPriorityGesture(TapGesture(count: 2).onEnded { open() }
++                .exclusively(before: TapGesture().onEnded {
++                    if !layer.current { model.selectLayer(layer.id) }
++                }))
++            .accessibilityLabel(Text("图层样式"))
++            .accessibilityAddTraits(.isButton)
++            .accessibilityAction { open() }
++            .disabled(!layer.canEditColorOverlay)
++            .popover(isPresented: Binding(
++                get: { ui.stylesFor == layer.id },
++                set: { if !$0, ui.stylesFor == layer.id { ui.stylesFor = nil } }
++            ), arrowEdge: .trailing) {
++                Group {
++                    if ui.editingOverlay, let settings = ui.overlaySettings {
++                        PrintOverlayEditor(model: model, layer: layer.id, settings: settings)
++                    } else {
++                        VStack(alignment: .leading, spacing: 4) {
++                            Text("图层样式")
++                                .font(.system(size: 17, weight: .semibold))
++                                .foregroundStyle(Pc.panelTitle)
++                                .padding(.horizontal, 16)
++                            GlyphMenuRow(label: "颜色叠加", action: { ui.editingOverlay = true }) {
++                                Image(systemName: "square.on.square")
++                                    .font(.system(size: 16))
++                                    .foregroundStyle(Pc.menuInk)
++                            }
++                        }
++                        .padding(.vertical, 12)
++                        .frame(width: 208)
 +                    }
++                }
++                .presentationBackground(Pc.panel)
++                .presentationCompactAdaptation(.popover)
++            }
++    }
++}
++
++private struct StyleMark: View {
++    let ink: Color
++    let active: Bool
++    var body: some View {
++        Text(verbatim: "fx")
++            .font(.system(size: 17, weight: .semibold, design: .serif).italic())
++            .foregroundStyle(ink.opacity(active ? 1 : 0.62))
++            .frame(width: 34, height: 47)
++    }
++}
++
++/// Tapped to show or hide the layer; held to isolate it.
+ private struct VisibilityBox: View {
+     let model: CanvasModel
+     let layer: LayerInfo
+@@ -1631,6 +1739,7 @@ private struct GroupRow: View, Animatable {
+     let shape: UnevenRoundedRectangle
+     let renaming: Bool
+     let onRenamed: (String) -> Void
++    let onRename: () -> Void
+     let onTap: () -> Void
+     let held: Bool
+     /// 0 open, 1 closed, between as it opens or closes.
+@@ -1664,7 +1773,8 @@ private struct GroupRow: View, Animatable {
+                     }
+                 }
+                 .padding(.leading, 4)
+-            LockedName(layer: l, ink: ink, renaming: renaming, onRenamed: onRenamed)
++            LockedName(layer: l, ink: ink, renaming: renaming, onRenamed: onRenamed,
++                       onRename: onRename, onTap: onTap)
+                 .frame(maxWidth: .infinity, alignment: .leading)
+             PcIconView(l.collapsed ? PcIcons.chevronRight : PcIcons.chevronDown, size: 16, color: ink)
+                 .frame(width: 44, height: groupHeight)
+@@ -1719,6 +1829,9 @@ private struct MiniRow: View {
+         let chosen = l.current || l.picked
+         let ink = chosen ? Color.white : Pc.panelTitle
+         HStack(spacing: 0) {
++            if l.clipped {
++                PcIconView(PcIcons.clip, size: 16, color: ink)
++            }
+             if group {
+                 RoundedRectangle(cornerRadius: 2, style: .circular)
+                     .fill(groupLine)
+@@ -1743,6 +1856,9 @@ private struct MiniRow: View {
+             } else if mask {
+                 Spacer().frame(width: 36)
+             } else {
++                if l.canEditColorOverlay || l.hasColorOverlay {
++                    StyleMark(ink: ink, active: l.hasColorOverlay)
++                }
+                 Text(verbatim: blendLetters(model, l.blend))
+                     .font(.system(size: 14, weight: .semibold))
+                     .foregroundStyle(l.locked && !chosen ? lockedLetter : ink)
+@@ -1753,7 +1869,7 @@ private struct MiniRow: View {
+                 .frame(width: 44, height: 47)
+             Spacer().frame(width: 8)
+         }
+-        .padding(.leading, groupIndent * CGFloat(depth))
++        .padding(.leading, (l.clipped ? 18 : 0) + groupIndent * CGFloat(depth))
+         .frame(maxWidth: .infinity)
+         .frame(height: group ? groupHeight : mask || masked ? maskedRowHeight : rowHeight)
+         .background(RowFill(shape: Rectangle(), fill: l.current ? Pc.rowSelected : l.picked ? pickedRow : Pc.layerRow, layer: l))
+@@ -1767,6 +1883,8 @@ private struct LockedName: View {
+     let ink: Color
+     let renaming: Bool
+     let onRenamed: (String) -> Void
++    let onRename: () -> Void
++    let onTap: () -> Void
+ 
+     var body: some View {
+         ZStack(alignment: .leading) {
+@@ -1782,6 +1900,13 @@ private struct LockedName: View {
+                         .font(.system(size: 17))
+                         .foregroundStyle(ink)
+                         .lineLimit(1)
++                        .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
++                        .contentShape(Rectangle())
++                        .highPriorityGesture(
++                            TapGesture(count: 2).onEnded { onRename() }
++                                .exclusively(before: TapGesture().onEnded { onTap() })
++                        )
++                        .accessibilityAction(named: Text(verbatim: tr("Rename")), onRename)
+                 }
+             }
+             .padding(.leading, 29)
+@@ -1817,10 +1942,16 @@ private struct Thumb: View {
+             if layer.text {
+                 PcIconView(PcIcons.textLayer, size: 61, color: Pc.textLayerGlyph)
+             } else if let picture = model.thumbnails[layer.id] {
+-                Image(uiImage: picture)
++                let image = Image(uiImage: picture)
+                     .resizable()
+                     .interpolation(.none)
+                     .scaledToFit()
++                if let style = model.thumbnailOverlay(layer) {
++                    image.overlay { style.color.opacity(style.opacity).blendMode(.sourceAtop) }
++                        .compositingGroup()
++                } else {
++                    image
++                }
+             }
+         }
+         .frame(width: 93, height: 61)
+diff --git a/ios/ProCraft/OverlayColorControls.swift b/ios/ProCraft/OverlayColorControls.swift
+new file mode 100644
+index 0000000..84f51d9
+--- /dev/null
++++ b/ios/ProCraft/OverlayColorControls.swift
+@@ -0,0 +1,126 @@
++import SwiftUI
++
++struct OverlayHSB {
++    var hue: Double
++    var saturation: Double
++    var brightness: Double
++
++    init(rgb: UInt32, keepingHue: Double = 0) {
++        let values = OverlayRGB.components(rgb)
++        let (h, s, b) = CanvasModel.hsv(Float(values[0]), Float(values[1]), Float(values[2]))
++        hue = s == 0 ? keepingHue : Double(h)
++        saturation = Double(s)
++        brightness = Double(b)
++    }
++
++    var rgb: UInt32 {
++        CanvasModel.rgb(hue: Float(hue), saturation: Float(saturation), brightness: Float(brightness))
++    }
++}
++
++enum OverlayRGB {
++    static func components(_ rgb: UInt32) -> [CGFloat] {
++        [16, 8, 0].map { CGFloat((rgb >> $0) & 0xFF) / 255 }
++    }
++
++    private static let srgb = CGColorSpace(name: CGColorSpace.sRGB)
++    private static let d50Lab = CGColorSpace(labWhitePoint: [0.9642, 1.0, 0.8249], blackPoint: nil, range: [-128, 127, -128, 127])
++
++    static func lab(_ rgb: UInt32) -> [Double]? {
++        guard let srgb, let d50Lab, let color = CGColor(colorSpace: srgb, components: components(rgb) + [1]),
++              let values = color.converted(to: d50Lab, intent: .relativeColorimetric, options: nil)?.components,
++              values.count >= 3 else { return nil }
++        return values.prefix(3).map { Double($0) }
++    }
++
++    static func fromLab(_ values: [Double]) -> UInt32? {
++        guard values.count == 3, let srgb, let d50Lab,
++              let color = CGColor(colorSpace: d50Lab, components: values.map { CGFloat($0) } + [1]),
++              let channels = color.converted(to: srgb, intent: .relativeColorimetric, options: nil)?.components,
++              channels.count >= 3, channels.prefix(3).allSatisfy({ $0.isFinite }) else { return nil }
++        return channels.prefix(3).reduce(UInt32(0)) { ($0 << 8) | UInt32((min(1, max(0, $1)) * 255).rounded()) }
++    }
++}
++
++/// In the effect's sRGB space, horizontal position sets saturation and vertical position sets
++/// brightness. Allocate a square even if a compact popover proposes a wider rectangle.
++struct OverlaySquare: View {
++    let hsb: OverlayHSB
++    let update: (OverlayHSB) -> Void
++
++    var body: some View {
++        GeometryReader { geo in
++            let side = max(1, min(geo.size.width, geo.size.height))
++            let pure = CanvasModel.rgb(hue: Float(hsb.hue), saturation: 1, brightness: 1)
++            let pointer: CGFloat = 15
++            let sample: (DragGesture.Value) -> Void = { drag in
++                var next = hsb
++                next.saturation = Double(min(1, max(0, drag.location.x / side)))
++                next.brightness = 1 - Double(min(1, max(0, drag.location.y / side)))
++                update(next)
++            }
++            ZStack(alignment: .topLeading) {
++                ZStack {
++                    LinearGradient(colors: [.white, Color(argb: 0xFF00_0000 | pure)], startPoint: .leading, endPoint: .trailing)
++                    LinearGradient(colors: [Color.black.opacity(0), .black], startPoint: .top, endPoint: .bottom)
++                }
++                .frame(width: side, height: side)
++                .clipShape(RoundedRectangle(cornerRadius: 9))
++                Circle()
++                    .fill(Color(argb: 0xFF00_0000 | hsb.rgb))
++                    .overlay { Circle().strokeBorder(.white, lineWidth: 2) }
++                    .shadow(color: .black.opacity(0.7), radius: 1)
++                    .frame(width: pointer, height: pointer)
++                    .position(x: min(side - pointer / 2, max(pointer / 2, CGFloat(hsb.saturation) * side)),
++                              y: min(side - pointer / 2, max(pointer / 2, CGFloat(1 - hsb.brightness) * side)))
++                    .allowsHitTesting(false)
++            }
++            .frame(width: side, height: side)
++            .contentShape(Rectangle())
++            .highPriorityGesture(DragGesture(minimumDistance: 0).onChanged(sample).onEnded(sample))
++            .accessibilityLabel("饱和度与亮度")
++        }
++    }
++}
++
++struct OverlayHueStrip: View {
++    let hue: Double
++    let update: (Double) -> Void
++
++    var body: some View {
++        GeometryReader { geo in
++            let height = max(1, geo.size.height)
++            let middle = geo.size.width / 2
++            let sample: (DragGesture.Value) -> Void = { drag in
++                update(1 - Double(min(1, max(0, drag.location.y / height))))
++            }
++            ZStack(alignment: .top) {
++                LinearGradient(colors: Self.stops,
++                               startPoint: .top, endPoint: .bottom)
++                    .clipShape(RoundedRectangle(cornerRadius: 6))
++                    .frame(width: 20)
++                RoundedRectangle(cornerRadius: 2)
++                    .strokeBorder(.white, lineWidth: 2)
++                    .frame(width: 26, height: 7)
++                    .shadow(color: .black.opacity(0.7), radius: 1)
++                    .position(x: middle, y: max(4, min(height - 4, CGFloat(1 - hue) * height)))
++                    .allowsHitTesting(false)
++            }
++            .frame(maxWidth: .infinity, maxHeight: .infinity)
++            .contentShape(Rectangle())
++            .highPriorityGesture(DragGesture(minimumDistance: 0).onChanged(sample).onEnded(sample))
++            .accessibilityLabel("色相").accessibilityValue("\(Int((hue * 360).rounded()))°")
++            .accessibilityAdjustableAction { direction in
++                switch direction {
++                case .increment: update(min(1, hue + 1 / 360))
++                case .decrement: update(max(0, hue - 1 / 360))
++                @unknown default: break
 +                }
 +            }
 +        }
-+        .presentationDetents([.medium])
++    }
++
++    private static let stops: [Color] = [
++        0xFFFF0000, 0xFFFF00FF, 0xFF0000FF, 0xFF00FFFF, 0xFF00FF00, 0xFFFFFF00, 0xFFFF0000
++    ].map { Color(argb: $0) }
++}
+diff --git a/ios/ProCraft/PanelLayoutModel.swift b/ios/ProCraft/PanelLayoutModel.swift
+index 2a414a2..39fe7eb 100644
+--- a/ios/ProCraft/PanelLayoutModel.swift
++++ b/ios/ProCraft/PanelLayoutModel.swift
+@@ -33,6 +33,7 @@ extension CanvasModel {
+     /// Reads the layout kept (the windows kept before there were layouts, for the first place of
+     /// each), and how the plugins lay the panels out.
+     func readLayout() {
++        panelLayout.enableColourResizing()
+         for key in [panelLayoutKey()] + FloatingPanels.panels.map({ floatingKey(panel: $0) }) {
+             if let kept = UserDefaults.standard.string(forKey: key) {
+                 panelLayout.readKept(key: key, value: kept)
+@@ -56,6 +57,7 @@ extension CanvasModel {
+     func followLayout() {
+         panelLayout.follow(plugins: PluginsModel.shared.store)
+         layoutLook = panelLayout.look()
++        barLayout.setBeltVisible(visible: layoutLook.belt)
+         // (Collapse to edge turned on or off: the bars know at once, not only once they are told again)
+         barLayout.setCollapsing(on: layoutLook.collapse)
+         // the bars back where they always are as no plugin lets them move: no handles
+@@ -65,7 +67,7 @@ extension CanvasModel {
+         barChanges += 1
+         applyFitInsets()
+         // the colour panel kept floating comes back where it was
+-        if layoutLook.on, floatingColorsAt == nil, panelLayout.isOpen(piece: .colours) {
++        if floatingColorsAt == nil, panelLayout.isOpen(piece: .colours) {
+             floatingColorsAt = .zero
+         }
+         layoutChanged()
+@@ -78,7 +80,7 @@ extension CanvasModel {
+         let insets = panelLayout.canvasInsets()
+         let px = Float(pixels)
+         session.setRoomInsets(left: insets.left * px, top: insets.top * px, right: insets.right * px, bottom: insets.bottom * px)
+-        if layoutLook.on, let shown = panelLayout.shown(piece: .colours) {
++        if let shown = panelLayout.shown(piece: .colours) {
+             floatingColorsAt = CGPoint(x: CGFloat(shown.x), y: CGFloat(shown.y))
+         }
+     }
+@@ -98,10 +100,28 @@ extension CanvasModel {
+     /// bars be moved; else none: where it always is.
+     func barMoved(_ bar: LayoutBar) -> BarPlace? {
+         _ = barChanges
+-        guard layoutLook.edit, barLayout.isMoved(bar: bar) else { return nil }
++        guard layoutLook.edit || barLayout.leftPaint(), barLayout.isMoved(bar: bar) else { return nil }
+         return barLayout.shown(bar: bar)
+     }
+ 
++    var leftPaintRail: Bool {
++        _ = barChanges
++        return barLayout.leftPaint()
++    }
++
++    var paintRailScale: CGFloat {
++        _ = barChanges
++        _ = layoutChanges
++        return CGFloat(barLayout.paintRailScale())
++    }
++
++    func togglePaintRail() {
++        barLayout.setLeftPaint(on: !leftPaintRail)
++        UserDefaults.standard.set(barLayout.kept(), forKey: barLayoutKey())
++        barChanges += 1
++        applyFitInsets()
++    }
++
+     /// Which sides of `bar` lie against the window's edges where it shows now, as it is dragged too:
+     /// square there, round elsewhere.
+     func barTouching(_ bar: LayoutBar) -> BarSides? {
+@@ -204,6 +224,7 @@ extension CanvasModel {
+         let (w, h) = (Float(size.width), Float(size.height))
+         let landscape = size.width >= size.height
+         barLayout.setWindow(width: w, height: h, snap: max(layoutLook.snap, 16))
++        barLayout.setUprightWidth(width: Float(key.sideBarShown))
+         barLayout.setCollapsing(on: layoutLook.collapse)
+         // the top bar's halves as big as it shows: laid out at its own points across the window
+         let kb = key.topBar
+@@ -505,8 +526,7 @@ extension CanvasModel {
+         barLayout.setBar(bar: .belt, own: own, length: length, thickness: thickness)
+         _ = barChanges
+         let place = barLayout.shown(bar: .belt) ?? own
+-        let (w, h) = place.vertical ? (thickness, length) : (length, thickness)
+-        panelLayout.setBeltPlace(rect: LayoutRect(x: place.x, y: place.y, width: w, height: h))
++        panelLayout.setBeltPlace(rect: barLayout.rect(bar: .belt))
+         return place
+     }
+ 
+@@ -566,10 +586,6 @@ extension CanvasModel {
+     /// The colour panel's grabber dragged out to `at` (interface points), the window's grabber
+     /// `grab` under it.
+     func undockColours(at: CGPoint, grab: CGPoint) {
+-        guard layoutLook.on else {
+-            floatingColorsAt = CGPoint(x: at.x - grab.x, y: at.y - grab.y)
+-            return
+-        }
+         if panelLayout.holding() != .colours {
+             _ = panelLayout.openAt(piece: .colours, x: Float(at.x), y: Float(at.y), grab: Float(grab.y))
+         } else {
+@@ -579,12 +595,8 @@ extension CanvasModel {
+     }
+ 
+     /// The floating colour panel dragged by its grabber, `by` all told since it was pressed
+-    /// (interface points); `from` where it was then, for the window as the app has it.
+-    func moveColours(by: CGSize, from: CGPoint) {
+-        guard layoutLook.on else {
+-            floatingColorsAt = CGPoint(x: from.x + by.width, y: from.y + by.height)
+-            return
+-        }
++    /// (interface points).
++    func moveColours(by: CGSize) {
+         if panelLayout.holding() != .colours {
+             _ = panelLayout.hold(piece: .colours, sizing: false, x: 0, y: 0)
+         }
+@@ -594,7 +606,7 @@ extension CanvasModel {
+ 
+     /// The colour panel's grabber let go: kept where it is.
+     func letGoColours() {
+-        if layoutLook.on, panelLayout.letGo() {
++        if panelLayout.letGo() {
+             keepLayout()
+         }
+         layoutChanged()
+@@ -610,11 +622,9 @@ extension CanvasModel {
+     /// The floating colour panel closed: kept closed where it was, while the layout keeps it.
+     func closeColours() {
+         floatingColorsAt = nil
+-        if layoutLook.on {
+-            panelLayout.close(piece: .colours)
+-            keepLayout()
+-            layoutChanged()
+-        }
++        panelLayout.close(piece: .colours)
++        keepLayout()
++        layoutChanged()
+     }
+ }
+ 
+@@ -713,6 +723,7 @@ struct EditLayoutHandles: View {
+     /// The named layouts: each chosen, renamed or deleted from its own menu, and Save Layout.
+     private var layouts: some View {
+         Menu {
++            Button(model.leftPaintRail ? "恢复自定义布局" : "左侧绘画") { model.togglePaintRail() }
+             let chosen = model.chosenLayout()
+             ForEach(model.layoutNames(), id: \.self) { layout in
+                 Menu(layout == chosen ? "\u{2713} \(layout)" : layout) {
+diff --git a/ios/ProCraft/PrintOverlayEditor.swift b/ios/ProCraft/PrintOverlayEditor.swift
+new file mode 100644
+index 0000000..879b340
+--- /dev/null
++++ b/ios/ProCraft/PrintOverlayEditor.swift
+@@ -0,0 +1,363 @@
++import SwiftUI
++
++/// An effect colour is stored in sRGB. Print percentages are an alternate input through the
++/// document's own press profile; the swatches and the hex field always describe the effect.
++struct PrintOverlayEditor: View {
++    let model: CanvasModel
++    let layer: UInt64
++    @Environment(\.dismiss) private var dismiss
++    @FocusState private var focused: String?
++    @State private var original: UInt32
++    @State private var draft: OverlayDraft
++    @State private var hsb: OverlayHSB
++    @State private var enableOnFirstEdit: Bool
++    @State private var closed = false
++    @State private var channels = OverlayChannels.hsb
++    @State private var hasPress = false
++    @State private var inks: [Double]?
++    @State private var inputStart: OverlayInputStart?
++    @State private var invalidField: String?
++    @State private var hasPreview = false
++
++    init(model: CanvasModel, layer: UInt64, settings: OverlaySettings) {
++        self.model = model
++        self.layer = layer
++        _original = State(initialValue: settings.srgb)
++        _draft = State(initialValue: OverlayDraft(rgb: settings.srgb, percent: settings.percent, enabled: settings.enabled))
++        _hsb = State(initialValue: OverlayHSB(rgb: settings.srgb))
++        let isNew = model.layers.first(where: { $0.id == layer })?.hasColorOverlay == false
++        _enableOnFirstEdit = State(initialValue: isNew)
++    }
++
++    var body: some View {
++        VStack(alignment: .leading, spacing: 0) {
++            HStack {
++                Text("颜色叠加").font(.system(size: 19, weight: .semibold))
++                Spacer()
++                Button {
++                    finishInput()
++                    focused = nil
++                    enableOnFirstEdit = false
++                    var next = draft
++                    next.enabled.toggle()
++                    preview(next)
++                } label: { PcSwitch(on: draft.enabled) }
++                .accessibilityLabel("启用颜色叠加")
++                .accessibilityValue(draft.enabled ? "已启用" : "已停用")
++            }
++            .padding(.horizontal, 16).padding(.vertical, 10)
++            Divider()
++            ScrollView {
++                VStack(alignment: .leading, spacing: 11) {
++                    HStack(alignment: .top, spacing: 10) {
++                        OverlaySquare(hsb: hsb) { value in
++                            finishInput()
++                            focused = nil
++                            var next = hsb
++                            next.saturation = value.saturation
++                            next.brightness = value.brightness
++                            setHSB(next)
++                        }
++                        .aspectRatio(1, contentMode: .fit)
++                        OverlayHueStrip(hue: hsb.hue) { hue in
++                            finishInput()
++                            focused = nil
++                            var next = hsb
++                            next.hue = hue
++                            setHSB(next)
++                        }
++                        .frame(width: 34)
++                        Spacer(minLength: 0)
++                        VStack(spacing: 10) {
++                            swatch("当前", draft.rgb)
++                            swatch("原色", original)
++                        }
++                        .frame(width: 56)
++                    }
++                    .frame(maxWidth: .infinity).frame(height: 186)
++                    Picker("颜色数值", selection: $channels) {
++                        ForEach(OverlayChannels.allCases.filter { $0 != .cmyk || hasPress }, id: \.self) { channel in
++                            Text(verbatim: channel.rawValue).tag(channel)
++                        }
++                    }
++                    .pickerStyle(.segmented)
++                    .onChange(of: channels) { _, mode in
++                        finishInput()
++                        focused = nil
++                        if mode == .cmyk { inks = model.overlayInkValues(srgb: draft.rgb) }
++                    }
++                    channelInputs
++                    HStack(spacing: 12) {
++                        Text("十六进制").font(.subheadline)
++                        input("sRGB", String(format: "#%06X", draft.rgb), hex: true) { text in
++                            var value = text.trimmingCharacters(in: .whitespacesAndNewlines)
++                            if value.hasPrefix("#") { value.removeFirst() }
++                            guard value.utf8.count == 6, value.allSatisfy(\.isHexDigit),
++                                  let rgb = UInt32(value, radix: 16) else { return false }
++                            setRGB(rgb)
++                            return true
++                        }
++                    }
++                    HStack(spacing: 10) {
++                        Text("不透明度").font(.subheadline)
++                        Slider(value: Binding(get: { draft.percent }, set: { value in
++                            finishInput()
++                            focused = nil
++                            setPercent(value)
++                        }), in: 0...100, step: 1)
++                        input("%", shown(draft.percent)) { text in
++                            guard let value = number(text, in: 0...100) else { return false }
++                            setPercent(value)
++                            return true
++                        }
++                        .frame(width: 74)
++                    }
++                }
++                .padding(.horizontal, 14).padding(.vertical, 10)
++            }
++            .scrollDismissesKeyboard(.interactively)
++            Divider()
++            HStack {
++                Button("取消") { finish(commit: false) }
++                Spacer()
++                Button("完成") { finish(commit: true) }
++                    .foregroundStyle(invalidField == nil ? Pc.accent : Pc.menuDisabled).fontWeight(.semibold)
++                    .disabled(invalidField != nil)
++            }
++            .padding(.horizontal, 16).frame(height: 42)
++        }
++        .frame(idealWidth: 348, idealHeight: 459)
++        .foregroundStyle(Pc.panelTitle)
++        .tint(Pc.accent)
++        .background(Pc.popoverSolid)
++        .environment(\.colorScheme, Look.shared.light ? .light : .dark)
++        .presentationCompactAdaptation(.popover)
++        .onChange(of: focused) { old, _ in
++            if let old, inputStart?.field == old { finishInput() }
++        }
++        .onAppear {
++            inks = model.overlayInkValues(srgb: draft.rgb)
++            hasPress = inks?.count == 4
++        }
++        .onDisappear {
++            if !closed {
++                finishInput()
++                model.finishColorOverlay(id: layer, commit: true)
++            }
++        }
++    }
++
++    private func swatch(_ name: String, _ value: UInt32) -> some View {
++        VStack(spacing: 3) {
++            Text(verbatim: name).font(.caption)
++            RoundedRectangle(cornerRadius: 8).fill(Color(argb: 0xFF00_0000 | value))
++                .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(Pc.swatchEdge, lineWidth: 1) }
++                .frame(height: 45)
++        }
++        .accessibilityElement(children: .ignore)
++        .accessibilityLabel(name)
++        .accessibilityValue(String(format: "#%06X", value))
++    }
++
++    @ViewBuilder private var channelInputs: some View {
++        switch channels {
++        case .hsb:
++            fields(["H°", "S%", "B%"], [hsb.hue * 360, hsb.saturation * 100, hsb.brightness * 100]) { index, text in
++                guard let value = number(text, in: 0...(index == 0 ? 360 : 100)) else { return false }
++                var next = hsb
++                switch index {
++                case 0: next.hue = value / 360
++                case 1: next.saturation = value / 100
++                default: next.brightness = value / 100
++                }
++                setHSB(next)
++                return true
++            }
++        case .rgb:
++            let components = OverlayRGB.components(draft.rgb)
++            fields(["R", "G", "B"], components.map { Double($0) * 255 }) { index, text in
++                guard let byte = Int(text), (0...255).contains(byte) else { return false }
++                let shift = (2 - index) * 8
++                setRGB((draft.rgb & ~(UInt32(0xFF) << shift)) | (UInt32(byte) << shift))
++                return true
++            }
++        case .lab:
++            if let lab = OverlayRGB.lab(draft.rgb) {
++                fields(["L*", "a*", "b*"], lab) { index, text in
++                    guard let value = number(text, in: index == 0 ? 0...100 : -128...127) else { return false }
++                    var next = lab
++                    next[index] = value
++                    guard let rgb = OverlayRGB.fromLab(next) else { return false }
++                    setRGB(rgb)
++                    return true
++                }
++            }
++        case .cmyk:
++            if let inks, inks.count == 4 {
++                fields(["C%", "M%", "Y%", "K%"], inks) { index, text in
++                    guard let value = number(text, in: 0...100) else { return false }
++                    var next = inks
++                    next[index] = value
++                    guard let rgb = model.overlayRGB(inkPercent: next) else { return false }
++                    setRGB(rgb, keepingInks: next)
++                    return true
++                }
++            }
++        }
++    }
++
++    private func fields(_ labels: [String], _ values: [Double], edit: @escaping (Int, String) -> Bool) -> some View {
++        HStack(spacing: 5) {
++            ForEach(labels.indices, id: \.self) { i in
++                input(labels[i], shown(values[i])) { edit(i, $0) }
++            }
++        }
++    }
++
++    private func input(_ label: String, _ value: String, hex: Bool = false, change: @escaping (String) -> Bool) -> some View {
++        OverlayInput(label: label, value: value, hex: hex, invalid: invalidField == label, focus: $focused) { text in
++            if inputStart?.field != label {
++                finishInput()
++                inputStart = OverlayInputStart(field: label, draft: draft, hsb: hsb, inks: inks,
++                                               enableOnEdit: enableOnFirstEdit, hadPreview: hasPreview)
++            }
++            invalidField = change(text) ? nil : label
++        }
++    }
++
++    /// Partial entries are useful while typing. If a field is left with invalid text, discard
++    /// just that field's typing (e.g. the intermediate 25 from entering RGB 256).
++    private func finishInput() {
++        guard let start = inputStart else { return }
++        if invalidField == start.field {
++            hsb = start.hsb
++            inks = start.inks
++            enableOnFirstEdit = start.enableOnEdit
++            if start.hadPreview {
++                preview(start.draft)
++            } else {
++                draft = start.draft
++                if hasPreview { model.finishColorOverlay(id: layer, commit: false) }
++                hasPreview = false
++            }
++        }
++        invalidField = nil
++        inputStart = nil
++    }
++
++    private func number(_ text: String, in range: ClosedRange<Double>) -> Double? {
++        guard let value = Double(text.replacingOccurrences(of: ",", with: ".")), range.contains(value) else { return nil }
++        return value
++    }
++
++    private func shown(_ value: Double) -> String {
++        let rounded = (value * 10).rounded() / 10
++        return rounded == rounded.rounded() ? String(Int(rounded)) : String(format: "%.1f", rounded)
++    }
++
++    private func setPercent(_ value: Double) {
++        var next = draft
++        next.percent = value
++        previewEdit(next)
++    }
++
++    private func setHSB(_ value: OverlayHSB) {
++        // Keep the user's hue and saturation even at black, where all three RGB values are zero.
++        hsb = value
++        setEffectColor(value.rgb, keepingInks: nil)
++    }
++
++    private func setRGB(_ value: UInt32, keepingInks: [Double]? = nil) {
++        if value != draft.rgb {
++            hsb = OverlayHSB(rgb: value, keepingHue: hsb.hue)
++        }
++        setEffectColor(value, keepingInks: keepingInks)
++    }
++
++    private func setEffectColor(_ value: UInt32, keepingInks: [Double]?) {
++        if channels == .cmyk { inks = keepingInks ?? model.overlayInkValues(srgb: value) }
++        var next = draft
++        next.rgb = value
++        previewEdit(next)
++    }
++
++    private func previewEdit(_ value: OverlayDraft) {
++        var next = value
++        if enableOnFirstEdit {
++            enableOnFirstEdit = false
++            next.enabled = true
++        }
++        preview(next)
++    }
++
++    private func preview(_ next: OverlayDraft) {
++        guard !closed, draft != next else { return }
++        draft = next
++        hasPreview = true
++        model.previewColorOverlay(id: layer, srgb: next.rgb, percent: next.percent, enabled: next.enabled)
++    }
++
++    private func finish(commit: Bool) {
++        guard !closed else { return }
++        if commit { finishInput() }
++        else { inputStart = nil }
++        closed = true
++        focused = nil
++        model.finishColorOverlay(id: layer, commit: commit)
++        dismiss()
++    }
++}
++
++private struct OverlayDraft: Equatable {
++    var rgb: UInt32
++    var percent: Double
++    var enabled: Bool
++}
++
++private struct OverlayInputStart {
++    let field: String
++    let draft: OverlayDraft
++    let hsb: OverlayHSB
++    let inks: [Double]?
++    let enableOnEdit: Bool
++    let hadPreview: Bool
++}
++
++private enum OverlayChannels: String, CaseIterable { case hsb = "HSB", rgb = "RGB", lab = "Lab", cmyk = "CMYK" }
++
++/// Keep an unfinished number (including the minus sign of a Lab value) editable. On leaving the
++/// field, display the validated value from the picker again.
++private struct OverlayInput: View {
++    let label: String
++    let value: String
++    let hex: Bool
++    let invalid: Bool
++    let focus: FocusState<String?>.Binding
++    let change: (String) -> Void
++    @State private var buffer = ""
++
++    var body: some View {
++        HStack(spacing: 3) {
++            Text(verbatim: label).font(.caption2)
++            TextField("", text: Binding(get: { focus.wrappedValue == label ? buffer : value }, set: { text in
++                buffer = text
++                change(text)
++            }))
++            .textFieldStyle(.plain)
++            .font(.system(size: 13, design: .monospaced))
++            .multilineTextAlignment(.trailing)
++            .keyboardType(hex ? .asciiCapable : .numbersAndPunctuation)
++            .textInputAutocapitalization(hex ? .characters : .never)
++            .autocorrectionDisabled()
++            .focused(focus, equals: label)
++            .onChange(of: focus.wrappedValue == label) { _, active in if active { buffer = value } }
++            .onSubmit { focus.wrappedValue = nil }
++            .accessibilityLabel(label)
++        }
++        .padding(.horizontal, 6).frame(height: 33)
++        .background(Pc.valueGroup, in: RoundedRectangle(cornerRadius: 7))
++        .overlay {
++            if invalid { RoundedRectangle(cornerRadius: 7).strokeBorder(Color.red, lineWidth: 1).allowsHitTesting(false) }
++        }
 +    }
 +}

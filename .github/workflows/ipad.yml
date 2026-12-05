@@ -123,6 +123,7 @@ jobs:
           test -s "$PROCRAFT_SPARSE_TEST_FILE"
           cargo test --locked -p procraft-core --test sparse_editing -- --ignored --nocapture
           cargo test --locked -p procraft-gpu --test layers nested_pass_through_groups_page_their_members_without_changing_the_composite -- --exact
+          cargo test --locked -p procraft-gpu --test canvas overlay_picker_changes_the_screen_before_commit_and_keeps_exports_clean -- --exact
       - name: Round-trip both print-size 320-layer files through the editor
         run: |
           export XDG_RUNTIME_DIR="$RUNNER_TEMP"
@@ -208,7 +209,7 @@ jobs:
         run: cargo test --locked -p procraft-engine --lib 'psd::'
       - name: Build and verify the Chinese resources
         run: |
-          BUILD=804 bash ios/build-ipa.sh
+          BUILD=805 bash ios/build-ipa.sh
           python3 - <<'PY'
           import glob, plistlib, zipfile
           [ipa] = glob.glob("dist/*-ipados-unsigned.ipa")
