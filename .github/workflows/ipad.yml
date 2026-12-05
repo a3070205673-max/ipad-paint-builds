@@ -178,6 +178,8 @@ jobs:
           export PROCRAFT_PSB_SOURCE="$RUNNER_TEMP/print.psb" PROCRAFT_PSB_RETURN="$RUNNER_TEMP/return.psb"
           export PROCRAFT_PSB_LAYER="Ink swatches" PROCRAFT_PSB_X=4 PROCRAFT_PSB_Y=4
           cargo test --locked -p procraft-engine --test large_document_return -- --ignored --nocapture
+          export PROCRAFT_EDITOR_RUN="$RUNNER_TEMP/print-editor-psb"
+          cargo test --locked -p procraft-core --test print_editor_return -- --ignored --nocapture
           "$py" - <<'PY'
           import os
           from psd_tools import PSDImage
@@ -192,6 +194,12 @@ jobs:
           assert a.image_resources.get_data(Resource.ICC_PROFILE) == b.image_resources.get_data(Resource.ICC_PROFILE)
           [effect] = list(b[0].effects)
           assert type(effect).__name__ == "ColorOverlay" and effect.enabled and effect.opacity == 57
+          from pathlib import Path
+          edited = PSDImage.open(Path(os.environ["PROCRAFT_EDITOR_RUN"]) / "editor-return.psb")
+          assert edited._record.header.version == 2 and edited.size == a.size
+          assert edited.image_resources.get_data(Resource.ICC_PROFILE) == a.image_resources.get_data(Resource.ICC_PROFILE)
+          [saved] = list(edited[0].effects)
+          assert type(saved).__name__ == "ColorOverlay" and saved.opacity == 57 and saved.enabled
           for left,right in zip(a[0]._channels, b[0]._channels, strict=True):
               p,q = [ch.get_data(a.width,a.height,8,2) for ch in (left,right)]
               assert all(x==y for i,(x,y) in enumerate(zip(p,q,strict=True)) if i!=4*a.width+4)
@@ -229,9 +237,13 @@ jobs:
         run: |
           swiftc ios/ProCraft/LayerListMetrics.swift ios/tests/LayerListMetricsTests.swift -o "$RUNNER_TEMP/layer-layout"
           "$RUNNER_TEMP/layer-layout"
+      - name: Check Photoshop and large-document export routing
+        run: |
+          swiftc ios/ProCraft/PhotoshopExport.swift ios/tests/PhotoshopExportTests.swift -o "$RUNNER_TEMP/photoshop-export"
+          "$RUNNER_TEMP/photoshop-export"
       - name: Build and verify the Chinese resources
         run: |
-          BUILD=807 bash ios/build-ipa.sh
+          BUILD=808 bash ios/build-ipa.sh
           python3 - <<'PY'
           import glob, plistlib, zipfile
           [ipa] = glob.glob("dist/*-ipados-unsigned.ipa")
