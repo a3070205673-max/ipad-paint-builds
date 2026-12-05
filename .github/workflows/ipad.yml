@@ -122,6 +122,8 @@ jobs:
           cargo test --locked -p procraft-engine --lib parked_sparse_psd
           test -s "$PROCRAFT_SPARSE_TEST_FILE"
           cargo test --locked -p procraft-core --test sparse_editing -- --ignored --nocapture
+          cargo test --locked -p procraft-core --lib layout::tests::
+          cargo test --locked -p procraft-core --lib bars::tests::
           cargo test --locked -p procraft-gpu --test layers nested_pass_through_groups_page_their_members_without_changing_the_composite -- --exact
           cargo test --locked -p procraft-gpu --test canvas overlay_picker_changes_the_screen_before_commit_and_keeps_exports_clean -- --exact
       - name: Round-trip both print-size 320-layer files through the editor
@@ -207,9 +209,13 @@ jobs:
           brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
       - name: Test sparse PSD import and the dense-layer limit
         run: cargo test --locked -p procraft-engine --lib 'psd::'
+      - name: Check layer controls and hit regions in compact iPad windows
+        run: |
+          swiftc ios/ProCraft/LayerListMetrics.swift ios/tests/LayerListMetricsTests.swift -o "$RUNNER_TEMP/layer-layout"
+          "$RUNNER_TEMP/layer-layout"
       - name: Build and verify the Chinese resources
         run: |
-          BUILD=805 bash ios/build-ipa.sh
+          BUILD=806 bash ios/build-ipa.sh
           python3 - <<'PY'
           import glob, plistlib, zipfile
           [ipa] = glob.glob("dist/*-ipados-unsigned.ipa")

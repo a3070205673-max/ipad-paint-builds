@@ -41,21 +41,23 @@ index 72087c9..27779f3 100644
   "serde",
   "serde_json",
 diff --git a/crates/core/src/bars.rs b/crates/core/src/bars.rs
-index 093fee3..2da6789 100644
+index 093fee3..b0db40f 100644
 --- a/crates/core/src/bars.rs
 +++ b/crates/core/src/bars.rs
-@@ -189,6 +189,10 @@ struct Bars {
+@@ -189,6 +189,12 @@ struct Bars {
      snap: f32,
      /// Each bar's length and thickness, laid down.
      sizes: [(f32, f32); 4],
 +    /// Common rail width for hosts that align all vertically docked controls.
 +    upright_width: Option<f32>,
 +    left_paint: bool,
++    /// Relative to the size that fits the current window; absent for the original full size.
++    rail_zoom: Option<f32>,
 +    belt_visible: bool,
      /// Where the app always has each.
      own: [Option<BarPlace>; 4],
      /// Each moved bar's place, portrait and landscape.
-@@ -228,6 +232,10 @@ impl BarLayout {
+@@ -228,6 +234,16 @@ impl BarLayout {
          for bar in kept.split(';') {
              let words: Vec<&str> = bar.split_whitespace().collect();
              let Some((name, places)) = words.split_first() else { continue };
@@ -63,20 +65,29 @@ index 093fee3..2da6789 100644
 +                b.left_paint = true;
 +                continue;
 +            }
++            if *name == "paint-rail-zoom" {
++                if let Some(zoom) = places.first().and_then(|v| v.parse::<f32>().ok()) {
++                    b.set_rail_zoom(zoom);
++                }
++                continue;
++            }
              if *name == COLLAPSED_WORD {
                  let mut way = None;
                  for word in places {
-@@ -265,6 +273,9 @@ impl BarLayout {
+@@ -265,6 +281,12 @@ impl BarLayout {
      pub fn kept(&self) -> String {
          let b = self.lock();
          let mut bars = Vec::new();
 +        if b.left_paint {
 +            bars.push("left-paint".to_owned());
 +        }
++        if let Some(zoom) = b.rail_zoom {
++            bars.push(format!("paint-rail-zoom {zoom}"));
++        }
          for bar in BARS {
              let mut words = vec![bar.word().to_owned()];
              for (way, letter) in [(0, "P"), (1, "L")] {
-@@ -322,6 +333,29 @@ impl BarLayout {
+@@ -322,6 +344,38 @@ impl BarLayout {
          }
      }
  
@@ -103,10 +114,19 @@ index 093fee3..2da6789 100644
 +        self.lock().rail_scale()
 +    }
 +
++    /// The user's preferred size as a fraction of the largest left rail that fits.
++    pub fn paint_rail_zoom(&self) -> f32 {
++        self.lock().rail_zoom.unwrap_or(1.0)
++    }
++
++    pub fn set_paint_rail_zoom(&self, zoom: f32) -> bool {
++        self.lock().set_rail_zoom(zoom)
++    }
++
      /// Where `bar` shows: where it was moved to in this way of turning, inside the window; else where
      /// the app always has it.
      pub fn shown(&self, bar: LayoutBar) -> Option<BarPlace> {
-@@ -567,6 +601,9 @@ impl BarLayout {
+@@ -567,6 +621,9 @@ impl BarLayout {
      /// pointer until let go.
      pub fn hold(&self, bar: LayoutBar, x: f32, y: f32) -> bool {
          let mut b = self.lock();
@@ -116,26 +136,38 @@ index 093fee3..2da6789 100644
          let start = b.moved_place(bar).or_else(|| b.own.get(bar.at()).copied().flatten());
          let Some(start) = start.filter(|_| b.editing && x.is_finite() && y.is_finite()) else { return false };
          // (collapsed, it comes back out to be moved)
-@@ -609,6 +646,7 @@ impl BarLayout {
+@@ -609,6 +666,8 @@ impl BarLayout {
      /// Every bar back where the app always has it, in both ways of turning.
      pub fn reset(&self) {
          let mut b = self.lock();
 +        b.left_paint = false;
++        b.rail_zoom = None;
          b.moved = [[None; 4]; 2];
          b.collapsed = [[false; 4]; 2];
          b.held = None;
-@@ -621,6 +659,7 @@ impl BarLayout {
+@@ -621,6 +680,8 @@ impl BarLayout {
      pub(crate) fn replace_kept(&self, kept: &str) {
          {
              let mut b = self.lock();
 +            b.left_paint = false;
++            b.rail_zoom = None;
              b.moved = Default::default();
              b.collapsed = Default::default();
              b.held = None;
-@@ -634,6 +673,20 @@ impl BarLayout {
+@@ -634,6 +695,31 @@ impl BarLayout {
  }
  
  impl Bars {
++    fn set_rail_zoom(&mut self, zoom: f32) -> bool {
++        if !zoom.is_finite() {
++            return false;
++        }
++        let value = Some(zoom.clamp(0.5, 1.0)).filter(|v| *v < 1.0);
++        let changed = self.rail_zoom != value;
++        self.rail_zoom = value;
++        changed
++    }
++
 +    fn rail_top(&self) -> f32 {
 +        self.sizes[LayoutBar::TopLeft.at()].1 + 4.0
 +    }
@@ -148,12 +180,13 @@ index 093fee3..2da6789 100644
 +        if self.belt_visible {
 +            length += self.sizes[LayoutBar::Belt.at()].0;
 +        }
-+        ((self.window.1 - self.rail_top() - 12.0) / length.max(1.0)).clamp(0.01, 1.0)
++        let fit = ((self.window.1 - self.rail_top() - 12.0) / length.max(1.0)).clamp(0.01, 1.0);
++        fit * self.rail_zoom.unwrap_or(1.0)
 +    }
      fn landscape(&self) -> bool {
          self.window.0 >= self.window.1
      }
-@@ -649,8 +702,10 @@ impl Bars {
+@@ -649,8 +735,10 @@ impl Bars {
      /// What `bar` covers at `place`.
      fn rect(&self, bar: LayoutBar, place: BarPlace) -> LayoutRect {
          let (length, thickness) = self.sizes.get(bar.at()).copied().unwrap_or((0.0, 0.0));
@@ -166,7 +199,7 @@ index 093fee3..2da6789 100644
      }
  
      /// `bar` at `place`, inside the window (from its top-left where it doesn't fit).
-@@ -696,6 +751,19 @@ impl Bars {
+@@ -696,6 +784,19 @@ impl Bars {
      }
  
      fn moved_place(&self, bar: LayoutBar) -> Option<BarPlace> {
@@ -186,7 +219,7 @@ index 093fee3..2da6789 100644
          let p = self.moved.get(self.way()).and_then(|m| m.get(bar.at())).copied().flatten()?;
          Some(self.inside(bar, p))
      }
-@@ -726,7 +794,7 @@ impl Bars {
+@@ -726,7 +827,7 @@ impl Bars {
          if self.fixed.get(bar.at()).copied().unwrap_or(false) {
              return placed(start.vertical, x, y);
          }
@@ -195,7 +228,7 @@ index 093fee3..2da6789 100644
          // the pointer, and where it holds the bar: along its length from its start, and across it
          // (turning, the bar turns about the finger, the place held staying under it)
          let pointer = (held.from.0 + dx, held.from.1 + dy);
-@@ -812,6 +880,48 @@ mod tests {
+@@ -812,6 +913,97 @@ mod tests {
          BarPlace { x, y, vertical }
      }
  
@@ -239,6 +272,55 @@ index 093fee3..2da6789 100644
 +        bars.set_window(1600.0, 1000.0, 16.0);
 +        bars.set_left_paint(false);
 +        assert_eq!(bars.shown(LayoutBar::TopRight).unwrap(), before);
++    }
++
++    #[test]
++    fn left_rail_zoom_scales_every_drawing_control_and_preserves_alignment() {
++        let bars = bars();
++        bars.set_upright_width(51.0);
++        bars.set_bar(LayoutBar::Belt, at(12.0, 800.0, false), 240.0, 36.0);
++        bars.set_belt_visible(true);
++        bars.set_left_paint(true);
++        let rail = [LayoutBar::TopRight, LayoutBar::SideBar, LayoutBar::Belt];
++        for (w, h) in [(1000.0, 650.0), (650.0, 1000.0), (530.0, 390.0)] {
++            bars.set_window(w, h, 16.0);
++            bars.set_paint_rail_zoom(1.0);
++            let full = rail.map(|bar| bars.rect(bar).unwrap());
++            let left = bars.rect(LayoutBar::TopLeft);
++            assert!(bars.set_paint_rail_zoom(0.5));
++            let half = rail.map(|bar| bars.rect(bar).unwrap());
++            for (small, large) in half.iter().zip(full) {
++                assert_eq!((small.x, small.width, small.height), (0.0, large.width / 2.0, large.height / 2.0));
++            }
++            assert_eq!(half[0].y, full[0].y);
++            assert!(half[0].bottom() <= half[1].y && half[1].bottom() <= half[2].y && half[2].bottom() <= h);
++            assert_eq!(bars.rect(LayoutBar::TopLeft), left);
++        }
++    }
++
++    #[test]
++    fn left_rail_zoom_survives_toggling_and_restores_old_and_new_named_layouts() {
++        let bars = bars();
++        bars.read_kept("left-paint".into());
++        assert_eq!(bars.paint_rail_zoom(), 1.0);
++        assert!(!bars.set_paint_rail_zoom(f32::NAN));
++        assert!(bars.set_paint_rail_zoom(0.33));
++        assert_eq!(bars.paint_rail_zoom(), 0.5);
++        assert!(!bars.set_paint_rail_zoom(0.5));
++        assert!(bars.set_paint_rail_zoom(0.68));
++        let kept = bars.kept();
++        bars.set_left_paint(false);
++        assert_eq!(bars.paint_rail_scale(), 1.0);
++        assert_eq!(bars.paint_rail_zoom(), 0.68);
++        bars.set_left_paint(true);
++        assert_eq!(bars.kept(), kept);
++        bars.reset();
++        assert_eq!(bars.paint_rail_zoom(), 1.0);
++        bars.replace_kept(&kept);
++        assert!(bars.left_paint());
++        assert_eq!(bars.paint_rail_zoom(), 0.68);
++        bars.replace_kept("left-paint;paint-rail-zoom garbage");
++        assert_eq!(bars.paint_rail_zoom(), 1.0);
 +    }
 +
      #[test]
@@ -532,26 +614,28 @@ index c0d9c44..9e6a313 100644
  }
  
 diff --git a/crates/core/src/layout.rs b/crates/core/src/layout.rs
-index 09f70d6..1aa1e1a 100644
+index 09f70d6..05c8dc9 100644
 --- a/crates/core/src/layout.rs
 +++ b/crates/core/src/layout.rs
-@@ -389,6 +389,7 @@ struct Held {
+@@ -389,6 +389,8 @@ struct Held {
  #[derive(Debug)]
  struct Inner {
      look: PanelLayoutLook,
 +    resize_colours: bool,
++    compact_paint_panels: bool,
      /// Which panels the plugins let float (by their place among those kept: the colour panel always
      /// may), as they said at their generation.
      floats: [bool; PIECES],
-@@ -434,6 +435,7 @@ impl Default for Inner {
+@@ -434,6 +436,8 @@ impl Default for Inner {
      fn default() -> Inner {
          Inner {
              look: PanelLayoutLook::default(),
 +            resize_colours: false,
++            compact_paint_panels: false,
              floats: KEPT.map(|p| p == LayoutPiece::Colours),
              told: None,
              room: FloatingRoom { left: 0.0, top: 0.0, right: 1.0, bottom: 1.0 },
-@@ -543,6 +545,11 @@ impl PanelLayout {
+@@ -543,6 +547,34 @@ impl PanelLayout {
          self.set_size(LayoutPiece::Colours, width, height);
      }
  
@@ -560,19 +644,51 @@ index 09f70d6..1aa1e1a 100644
 +        self.lock().resize_colours = true;
 +    }
 +
++    /// The iPad renders the brush and layer lists at a matching content scale in small windows.
++    pub fn enable_compact_paint_panels(&self) {
++        self.lock().compact_paint_panels = true;
++    }
++
++    /// Change a visible brush or layer window to its smallest or default size at its existing dock.
++    pub fn set_paint_panel_compact(&self, piece: LayoutPiece, compact: bool) -> bool {
++        let mut inner = self.lock();
++        if !inner.compact_paint_panels || piece.panel().is_none() {
++            return false;
++        }
++        let Some(shown) = inner.shown(piece).filter(|s| !s.folded) else { return false };
++        let sizes = inner.sizes_of(piece);
++        let (width, height) = if compact { (sizes.least_width, sizes.least_height) } else { (sizes.width, sizes.height) };
++        let spot = Spot { x: shown.x, y: shown.y, width, height, dock: shown.dock, folded: false, collapsed: false };
++        let placed = inner.shown_spot(piece, spot);
++        inner.set_spot(piece, Spot { x: placed.x, y: placed.y, width: placed.width, height: placed.height, ..spot });
++        if inner.held.is_some_and(|held| held.piece == piece) {
++            inner.held = None;
++        }
++        true
++    }
++
      /// How big `piece` is in its own points, as the app lays it out now: for a piece that isn't
      /// sized (see [`piece_sizes`]), what it shows at. A size that isn't one is passed over.
      pub fn set_size(&self, piece: LayoutPiece, width: f32, height: f32) {
-@@ -1147,7 +1154,7 @@ impl Inner {
+@@ -1147,7 +1179,8 @@ impl Inner {
      /// Whether the plugins let `piece` float now (see [`PanelLayout::may_float`]).
      fn may(&self, piece: LayoutPiece) -> bool {
          match piece {
 -            LayoutPiece::Colours => self.look.on,
 +            LayoutPiece::Colours => self.look.on || self.resize_colours,
++            LayoutPiece::Layers | LayoutPiece::Brushes if self.compact_paint_panels => true,
              _ => piece.kept_at().and_then(|at| self.floats.get(at)).copied().unwrap_or(false),
          }
      }
-@@ -1176,6 +1183,16 @@ impl Inner {
+@@ -1171,11 +1204,24 @@ impl Inner {
+     /// as the app says it is for one that isn't.
+     fn sizes_of(&self, piece: LayoutPiece) -> PieceSizes {
+         let sizes = piece_sizes(piece);
++        if self.compact_paint_panels && piece.panel().is_some() {
++            return PieceSizes { least_width: sizes.least_width * 0.5, least_height: sizes.least_height * 0.5, ..sizes };
++        }
+         if sizes.sizable {
+             return sizes;
          }
          let (width, height) =
              piece.kept_at().and_then(|at| self.sizes.get(at)).copied().unwrap_or((sizes.width, sizes.height));
@@ -589,7 +705,7 @@ index 09f70d6..1aa1e1a 100644
          PieceSizes { width, least_width: width, most_width: width, height, least_height: height, sizable: false }
      }
  
-@@ -1304,7 +1321,18 @@ impl Inner {
+@@ -1304,7 +1350,18 @@ impl Inner {
      fn shown_spot(&self, piece: LayoutPiece, spot: Spot) -> PieceShown {
          let k = self.scale;
          let sizes = self.sizes_of(piece);
@@ -609,7 +725,7 @@ index 09f70d6..1aa1e1a 100644
          if spot.folded {
              let tab = tab_of(&spot, k);
              let placed = docked_place(tab, spot.dock, self.room, self.bar);
-@@ -1320,7 +1348,12 @@ impl Inner {
+@@ -1320,7 +1377,12 @@ impl Inner {
          }
          let window = if sizes.sizable {
              let window = FloatingWindow { open: true, x: spot.x, y: spot.y, width: spot.width, height: spot.height };
@@ -623,7 +739,7 @@ index 09f70d6..1aa1e1a 100644
              let rect = docked_place(
                  LayoutRect { x: sized.x, y: sized.y, width: sized.width * k, height: sized.height * k },
                  spot.dock,
-@@ -1376,28 +1409,57 @@ impl Inner {
+@@ -1376,28 +1438,57 @@ impl Inner {
              if !sizes.sizable {
                  return start;
              }
@@ -694,7 +810,7 @@ index 09f70d6..1aa1e1a 100644
              let inside = inside_room(moved, self.room);
              let snapped = snap_moved(inside, &others, self.room, self.bar, reach);
              inside_room(snapped, self.room)
-@@ -1535,9 +1597,10 @@ fn fitted(sizes: PieceSizes, window: FloatingWindow, room: FloatingRoom, k: f32)
+@@ -1535,9 +1626,10 @@ fn fitted(sizes: PieceSizes, window: FloatingWindow, room: FloatingRoom, k: f32)
      let or = |v: f32, otherwise: f32| if v.is_finite() { v } else { otherwise };
      let (left, top) = (or(room.left, 0.0), or(room.top, 0.0));
      let (right, bottom) = (or(room.right, left).max(left), or(room.bottom, top).max(top));
@@ -708,10 +824,44 @@ index 09f70d6..1aa1e1a 100644
      let x = or(window.x, left).min(right - width * k).max(left);
      let y = or(window.y, top).min(bottom - height * k).max(top);
      FloatingWindow { open: window.open, x, y, width, height }
-@@ -1971,6 +2034,42 @@ mod tests {
+@@ -1971,6 +2063,76 @@ mod tests {
  
      const COLLAPSING: PanelLayoutLook = PanelLayoutLook { collapse: true, ..SNAPPING };
  
++    #[test]
++    fn compact_ipad_brush_and_layer_windows_keep_their_dock_and_size() {
++        for (piece, least, normal) in [
++            (LayoutPiece::Layers, (160.0, 120.0), (384.0, 520.0)),
++            (LayoutPiece::Brushes, (190.0, 140.0), (440.0, 600.0)),
++        ] {
++            for k in [1.0, 1.25] {
++                let layout = PanelLayout::new();
++                layout.set_room(ROOM, 1600.0, 1000.0, BAR, k);
++                assert!(!layout.may_float(piece));
++                layout.enable_compact_paint_panels();
++                assert!(layout.may_float(piece));
++                let original = opened(&layout, piece);
++                assert_eq!((original.width, original.height), normal);
++                // As on a right-docked iPad window, pull the lower-left grip in and up.
++                let (x, y) = (original.x + 6.0, original.rect().bottom() - 6.0);
++                assert!(layout.hold(piece, true, x, y));
++                let tiny = layout.drag(x + 900.0, y - 900.0).unwrap();
++                assert!(layout.let_go());
++                assert_eq!((tiny.width, tiny.height), least);
++                assert_eq!(tiny.rect().right(), original.rect().right());
++                let restored = PanelLayout::new();
++                restored.enable_compact_paint_panels();
++                restored.read_kept(panel_layout_key(), layout.kept());
++                restored.set_room(ROOM, 1600.0, 1000.0, BAR, k);
++                assert_eq!(restored.shown(piece), Some(tiny));
++                assert!(restored.set_paint_panel_compact(piece, false));
++                assert_eq!(restored.shown(piece), Some(original));
++                assert!(restored.set_paint_panel_compact(piece, true));
++                assert_eq!(restored.shown(piece), Some(tiny));
++            }
++        }
++    }
++
 +    #[test]
 +    fn docked_ipad_panels_resize_inwards_and_keep_their_geometry() {
 +        let layout = laid_out(SNAPPING);
@@ -3450,10 +3600,10 @@ index c46c7e7..41721d8 100644
  fn layers_uploaded_with_their_copies_are_let_go_without_reading_them_back() {
      let Some((gpu, _, _)) = setup() else { return };
 diff --git a/ios/ProCraft/ActionsPanel.swift b/ios/ProCraft/ActionsPanel.swift
-index 9e5aa87..9dc2d3e 100644
+index 9e5aa87..4d0dad4 100644
 --- a/ios/ProCraft/ActionsPanel.swift
 +++ b/ios/ProCraft/ActionsPanel.swift
-@@ -270,7 +270,8 @@ struct ActionsPanel: View {
+@@ -270,8 +270,12 @@ struct ActionsPanel: View {
                          // and Edit Layout, while a plugin lets the bars move
                          PluginPlaceRows(
                              model: model, place: .canvas,
@@ -3461,9 +3611,13 @@ index 9e5aa87..9dc2d3e 100644
 +                            more: model.layoutLook.edit ? (tr("Edit Layout"), { model.startEditLayout() })
 +                                : (model.leftPaintRail ? "恢复自定义布局" : "左侧绘画", { model.togglePaintRail() })
                          )
++                        if model.leftPaintRail {
++                            PaintRailSizeControl(model: model)
++                        }
                      }
                  }
-@@ -378,6 +379,7 @@ struct ActionsPanel: View {
+                 .padding(.horizontal, 12)
+@@ -378,6 +382,7 @@ struct ActionsPanel: View {
                      // ours first, then the same package named for the other app
                      .act(tr("ProCraft"), action: { model.sharePackage(suffix: ".procraft") }),
                      .act(tr("Procreate"), action: { model.sharePackage(suffix: ".procreate") }),
@@ -3471,6 +3625,348 @@ index 9e5aa87..9dc2d3e 100644
                      .act(tr("PSD"), action: { model.share(.psd) }),
                      .act(tr("PDF"), action: { model.pdfAsking = .pdf }),
                      .act(tr("JPEG"), action: { model.share(.jpeg) }),
+diff --git a/ios/ProCraft/BrushLibraries.swift b/ios/ProCraft/BrushLibraries.swift
+index d7508a3..a1d7a92 100644
+--- a/ios/ProCraft/BrushLibraries.swift
++++ b/ios/ProCraft/BrushLibraries.swift
+@@ -12,17 +12,15 @@ private let cardSetsTop: CGFloat = 27
+ /// The sets and brushes a card has room for under its name: any more would only be cut off.
+ private let cardSetsShown = 17
+ private let cardBrushesShown = 12
+-/// How tall a card's columns of sets and brushes are, under its name.
+-private let cardColumnHeight = cardHeight - cardSetsTop + 12 * cardScale
+ 
+ /// How far a card's column is moved up for its lit row to sit in the column's middle, no further
+ /// than its last row lets it (as the library's own card shows them): `count` rows `row` tall and
+ /// `pitch` apart, `lead` above the first and `trail` under the last.
+-private func cardScroll(lit: Int?, count: Int, lead: CGFloat, row: CGFloat, pitch: CGFloat, trail: CGFloat) -> CGFloat {
++private func cardScroll(lit: Int?, count: Int, lead: CGFloat, row: CGFloat, pitch: CGFloat, trail: CGFloat, visibleHeight: CGFloat) -> CGFloat {
+     guard let lit, count > 0 else { return 0 }
+     let content = lead + pitch * CGFloat(count - 1) + row + trail
+     let middle = lead + pitch * CGFloat(lit) + row / 2
+-    return min(max(middle - cardColumnHeight / 2, 0), max(content - cardColumnHeight, 0))
++    return min(max(middle - visibleHeight / 2, 0), max(content - visibleHeight, 0))
+ }
+ 
+ /// The rows of a column moved up `scroll` that it has room for: from the first that shows, at most
+@@ -36,9 +34,14 @@ private let librariesMenuTop: CGFloat = 57
+ /// The space the cards report their places in, for a card's menu.
+ private let librariesSpace = "libraries"
+ 
+-/// Where a library's title menu hangs in its panel, as measured: 8 in from the panel's left, its
+-/// top 54 below the panel's (the header starting under the arrow).
+-let libraryTitleMenuAt = CGPoint(x: 8, y: Pc.arrowHeight + 54)
++func brushLibraryHeader(_ floating: FloatingFrame?) -> CGRect {
++    CGRect(x: 0, y: floating == nil ? Pc.arrowHeight : floatingTopHeight,
++           width: floating?.width ?? brushLibraryWidth, height: 52)
++}
++
++func libraryTitleMenuAt(_ header: CGRect) -> CGPoint {
++    CGPoint(x: header.minX + 8, y: header.maxY + 2)
++}
+ 
+ /// `p`, a menu `size` big's place in a panel whose top left corner is `origin` on a screen
+ /// `screen` big, moved as little as keeps the menu on the screen and its top at least `top` down it.
+@@ -111,12 +114,13 @@ struct LibrariesPanel: View {
+     var body: some View {
+         let showing = model.showingLibraries
+         let renaming = !showing && model.renamingLibrary == model.libraryPlace
+-        Popover(width: floating?.width ?? brushLibraryWidth, arrowX: arrowX, side: floating == nil ? .top : .none) {
++        let header = brushLibraryHeader(floating)
++        Popover(width: header.width, arrowX: arrowX, side: floating == nil ? .top : .none) {
+             if let floating {
+                 FloatingTopStrip(frame: floating)
+             }
+             PanelHeader(
+-                title: showing ? tr("Brush Libraries") : model.libraryName, start: 20, end: 12, height: 52,
++                title: showing ? tr("Brush Libraries") : model.libraryName, start: 20, end: 12, height: header.height,
+                 onTitle: { withAnimation(Motion.menuOpen) { ui.titleMenu = true } },
+                 rename: renaming ? { model.renameLibrary(model.libraryPlace, name: $0) } : nil
+             ) {
+@@ -127,18 +131,18 @@ struct LibrariesPanel: View {
+                     .padding(.top, 12)
+             }
+             if showing {
+-                LibraryCards(model: model, ui: ui)
++                let height = floating.map { min(cardHeight, max(120, $0.height - floatingStrips - header.height - 12)) } ?? cardHeight
++                LibraryCards(model: model, ui: ui, height: height)
+             } else {
+                 EmptyLibrary()
+             }
+             if floating != nil {
+-                Spacer(minLength: 0)
+                 FloatingBottomStrip()
+             }
+         }
+         .coordinateSpace(.named(librariesSpace))
+         .onPreferenceChange(CardFrames.self) { ui.cardFrames = $0 }
+-        .overlay(alignment: .topLeading) { LibrariesMenus(model: model, ui: ui, origin: origin, screen: screen) }
++        .overlay(alignment: .topLeading) { LibrariesMenus(model: model, ui: ui, origin: origin, screen: screen, header: header) }
+         .filePicker(isPresented: $ui.importing, types: [.item]) { urls in
+             if let url = urls.first {
+                 model.importBrushes(from: url)
+@@ -186,13 +190,14 @@ private struct EmptyLibrary: View {
+ private struct LibraryCards: View {
+     let model: CanvasModel
+     let ui: LibrariesUi
++    let height: CGFloat
+ 
+     var body: some View {
+         let columns = [GridItem(.flexible(), spacing: cardGap), GridItem(.flexible(), spacing: cardGap)]
+         ScrollView {
+             LazyVGrid(columns: columns, spacing: cardGap) {
+                 ForEach(Array(model.brushLibraries.enumerated()), id: \.offset) { i, library in
+-                    LibraryCard(model: model, ui: ui, index: i, library: library)
++                    LibraryCard(model: model, ui: ui, index: i, library: library, height: height)
+                 }
+             }
+             .padding(.horizontal, 12)
+@@ -210,6 +215,7 @@ private struct LibraryCard: View {
+     let ui: LibrariesUi
+     let index: Int
+     let library: BrushLibraryInfo
++    let height: CGFloat
+     /// Two fingers pinching out on it: how far (their spread, a part of what it was).
+     @State private var zoom: CGFloat = 1
+ 
+@@ -218,21 +224,23 @@ private struct LibraryCard: View {
+         // the one in use's shown set; another's first with a brush chosen in it
+         let chosen = library.current ? model.shownSet : (library.sets.firstIndex { $0.chosen != nil } ?? 0)
+         let k = cardScale
++        let columnHeight = height - cardSetsTop + 12 * k
+         ZStack(alignment: .topLeading) {
+             // the library's lists, small: the sets (Recent first) and the shown one's brushes
+             HStack(alignment: .top, spacing: 0) {
+                 CardSets(
+                     model: model, sets: library.sets, chosen: chosen,
+-                    recentLit: library.current && model.shownSet == CanvasModel.recentSet, current: library.current
++                    recentLit: library.current && model.shownSet == CanvasModel.recentSet, current: library.current,
++                    visibleHeight: columnHeight
+                 )
+-                    .frame(width: 168 * k, height: cardColumnHeight, alignment: .top)
++                    .frame(width: 168 * k, height: columnHeight, alignment: .top)
+                     .clipped()
+                 CardBrushes(
+                     model: model, library: index, current: library.current,
+                     set: library.sets.indices.contains(chosen) ? library.sets[chosen] : nil,
+-                    tint: model.previewTints().other
++                    tint: model.previewTints().other, visibleHeight: columnHeight
+                 )
+-                .frame(maxWidth: .infinity, minHeight: cardColumnHeight, maxHeight: cardColumnHeight, alignment: .top)
++                .frame(maxWidth: .infinity, minHeight: columnHeight, maxHeight: columnHeight, alignment: .top)
+                 .clipped()
+                 .background(Pc.brushColumn)
+             }
+@@ -254,7 +262,7 @@ private struct LibraryCard: View {
+             .padding(.trailing, 9)
+             .frame(height: 29)
+         }
+-        .frame(maxWidth: .infinity, minHeight: cardHeight, maxHeight: cardHeight, alignment: .topLeading)
++        .frame(maxWidth: .infinity, minHeight: height, maxHeight: height, alignment: .topLeading)
+         .background(shape.fill(Pc.setCell))
+         .overlay {
+             if library.current {
+@@ -295,6 +303,7 @@ private struct CardSets: View {
+     let chosen: Int
+     let recentLit: Bool
+     let current: Bool
++    let visibleHeight: CGFloat
+ 
+     var body: some View {
+         let k = cardScale
+@@ -303,7 +312,7 @@ private struct CardSets: View {
+         // Recent first, then the sets
+         let count = sets.count + 1
+         let lit: Int? = recentLit ? 0 : (sets.indices.contains(chosen) ? chosen + 1 : nil)
+-        let scroll = cardScroll(lit: current ? lit : nil, count: count, lead: lead, row: 50 * k, pitch: pitch, trail: lead)
++        let scroll = cardScroll(lit: current ? lit : nil, count: count, lead: lead, row: 50 * k, pitch: pitch, trail: lead, visibleHeight: visibleHeight)
+         let rows = cardRows(scroll: scroll, count: count, lead: lead, pitch: pitch, most: cardSetsShown + 1)
+         VStack(spacing: 12 * k) {
+             ForEach(Array(rows), id: \.self) { i in
+@@ -355,6 +364,7 @@ private struct CardBrushes: View {
+     let set: BrushSetInfo?
+     /// The colour a plugin gives the sample strokes, if one does.
+     let tint: Color?
++    let visibleHeight: CGFloat
+ 
+     private func lit(_ b: BrushInfo) -> Bool {
+         current ? model.highlighted(b) : set?.chosen == b.index
+@@ -368,7 +378,7 @@ private struct CardBrushes: View {
+         // the library in use's moved up as far as puts the lit one in the column's middle
+         let scroll = cardScroll(
+             lit: current ? brushes.firstIndex { lit($0) } : nil,
+-            count: brushes.count, lead: lead, row: 80 * k, pitch: pitch, trail: lead
++            count: brushes.count, lead: lead, row: 80 * k, pitch: pitch, trail: lead, visibleHeight: visibleHeight
+         )
+         let rows = cardRows(scroll: scroll, count: brushes.count, lead: lead, pitch: pitch, most: cardBrushesShown + 1)
+         VStack(spacing: 8 * k) {
+@@ -428,6 +438,7 @@ private struct LibrariesMenus: View {
+     let ui: LibrariesUi
+     let origin: CGPoint
+     let screen: CGSize
++    let header: CGRect
+ 
+     private func kept(_ p: CGPoint, _ size: CGSize) -> CGPoint {
+         keptOnScreen(p, size, origin: origin, screen: screen, below: librariesMenuTop)
+@@ -462,7 +473,7 @@ private struct LibrariesMenus: View {
+     @ViewBuilder
+     private var titleMenu: some View {
+         if model.showingLibraries {
+-            let at = kept(libraryTitleMenuAt, CGSize(width: glassMenuWidth, height: 14 + 40))
++            let at = kept(libraryTitleMenuAt(header), CGSize(width: glassMenuWidth, height: 14 + 40))
+             // a title's menu, as a library's is
+             GlassMenu(system: true) {
+                 MenuRow(icon: PcIcons.menuRestore, label: tr("Restore default library")) {
+@@ -473,7 +484,7 @@ private struct LibrariesMenus: View {
+             .offset(x: at.x, y: at.y)
+             .menuTransition(.topLeading)
+         } else {
+-            let at = kept(libraryTitleMenuAt, CGSize(width: glassMenuWidth, height: LibraryTitleMenu.height))
++            let at = kept(libraryTitleMenuAt(header), CGSize(width: glassMenuWidth, height: LibraryTitleMenu.height))
+             LibraryTitleMenu(model: model) { closeAll() }
+                 .offset(x: at.x, y: at.y)
+                 .menuTransition(.topLeading)
+@@ -485,9 +496,7 @@ private struct LibrariesMenus: View {
+     private var addMenu: some View {
+         let showing = model.showingLibraries
+         let height: CGFloat = showing ? 14 + 80 : 14 + 40 + 23 + 40
+-        // the plus's lower right corner: 12 in from the header's right, its 40 under the header's
+-        // first 12 (the header starting under the arrow)
+-        let plus = CGPoint(x: brushLibraryWidth - 12, y: Pc.arrowHeight + 12 + 40)
++        let plus = CGPoint(x: header.maxX - 12, y: header.maxY)
+         let spot = kept(CGPoint(x: plus.x - glassMenuWidth, y: plus.y), CGSize(width: glassMenuWidth, height: height))
+         return GlassMenu(overPanel: true) {
+             if showing {
+diff --git a/ios/ProCraft/BrushLibrary.swift b/ios/ProCraft/BrushLibrary.swift
+index b8952bf..7e22afd 100644
+--- a/ios/ProCraft/BrushLibrary.swift
++++ b/ios/ProCraft/BrushLibrary.swift
+@@ -325,7 +325,7 @@ struct BrushLibrary: View {
+     /// menus are kept on it.
+     let origin: CGPoint
+     let screen: CGSize
+-    /// Floating in a window of its own (a plugin lets it): its frame; none while it hangs.
++    /// The frame in local layout points when the library floats.
+     var floating: FloatingFrame?
+     @State private var ui = LibraryUi()
+     @FocusState private var searching: Bool
+@@ -336,10 +336,18 @@ struct BrushLibrary: View {
+     var body: some View {
+         let shown = model.shownSet == CanvasModel.recentSet || model.brushSets.indices.contains(model.shownSet)
+         // every library's card, or a library with no sets yet: a panel of their own
+-        if model.showingLibraries || model.brushSets.isEmpty || !shown {
+-            LibrariesPanel(model: model, arrowX: arrowX, origin: origin, screen: screen, floating: floating)
+-        } else {
+-            library
++        Group {
++            if model.showingLibraries || model.brushSets.isEmpty || !shown {
++                LibrariesPanel(model: model, arrowX: arrowX, origin: origin, screen: screen, floating: floating)
++            } else {
++                library
++            }
++        }
++        .overlay(alignment: .top) {
++            if floating == nil, model.mayFloat(.brushes) {
++                PanelGrabber(model: model, panel: .brushes)
++                    .padding(.top, Pc.arrowHeight)
++            }
+         }
+     }
+ 
+@@ -386,13 +394,14 @@ struct BrushLibrary: View {
+ 
+     private var library: some View {
+         let renaming = model.renamingLibrary == model.libraryPlace
++        let header = brushLibraryHeader(floating)
+         // floating in a window of its own: as wide as the window, no arrow, a strip over it and under it
+-        return Popover(width: floating?.width ?? libraryWidth, arrowX: arrowX, side: floating == nil ? .top : .none) {
++        return Popover(width: header.width, arrowX: arrowX, side: floating == nil ? .top : .none) {
+             if let floating {
+                 FloatingTopStrip(frame: floating)
+             }
+             PanelHeader(
+-                title: model.libraryName, start: 20, end: 12, height: 52,
++                title: model.libraryName, start: 20, end: 12, height: header.height,
+                 onTitle: { withAnimation(Motion.menuOpen) { ui.titleMenu.toggle() } },
+                 rename: renaming ? { model.renameLibrary(model.libraryPlace, name: $0) } : nil
+             ) {
+@@ -437,7 +446,7 @@ struct BrushLibrary: View {
+                     }
+                 } else {
+                     HStack(spacing: 0) {
+-                        SetColumn(model: model, ui: ui)
++                        SetColumn(model: model, ui: ui, width: min(setsWidth, header.width * setsWidth / libraryWidth))
+                         BrushColumn(model: model, ui: ui)
+                     }
+                     .frame(maxHeight: .infinity)
+@@ -464,21 +473,13 @@ struct BrushLibrary: View {
+                 FloatingBottomStrip()
+             }
+         }
+-        // hanging from its button, its grabber tears it off into a window of its own, while a
+-        // plugin lets it
+-        .overlay(alignment: .top) {
+-            if floating == nil, model.floating.allowed(.brushes) {
+-                PanelGrabber(model: model, panel: .brushes)
+-                    .padding(.top, Pc.arrowHeight)
+-            }
+-        }
+         // under it all, filling it: where the window follows a finger dragging brushes from
+         .background(LibraryTouches(model: model, ui: ui))
+         .coordinateSpace(.named(librarySpace))
+         .onPreferenceChange(SetFrames.self) { ui.setFrames = $0 }
+         .onPreferenceChange(BrushFrames.self) { ui.brushFrames = $0 }
+         .onPreferenceChange(BrushListFrame.self) { ui.brushListFrame = $0 }
+-        .overlay(alignment: .topLeading) { LibraryMenus(model: model, ui: ui, origin: origin, screen: screen) }
++        .overlay(alignment: .topLeading) { LibraryMenus(model: model, ui: ui, origin: origin, screen: screen, header: header) }
+         .overlay(alignment: .topLeading) { DragGhost(model: model, ui: ui) }
+         .filePicker(isPresented: $ui.importing, types: [.item]) { urls in
+             if let url = urls.first {
+@@ -921,6 +922,7 @@ private struct LibraryTouches: UIViewRepresentable {
+ private struct SetColumn: View {
+     let model: CanvasModel
+     let ui: LibraryUi
++    let width: CGFloat
+ 
+     var body: some View {
+         ScrollViewReader { reader in
+@@ -951,7 +953,7 @@ private struct SetColumn: View {
+         }
+         .scrollIndicators(.hidden)
+         .scrollDisabled(ui.dragging || ui.holding)
+-        .frame(width: setsWidth)
++        .frame(width: width)
+         .background(Pc.setColumn)
+     }
+ }
+@@ -1543,6 +1545,7 @@ private struct LibraryMenus: View {
+     /// The library's top left corner on the screen, and the screen's size.
+     let origin: CGPoint
+     let screen: CGSize
++    let header: CGRect
+ 
+     /// `p`, a menu `size` big's place in the library, moved as little as keeps the menu on the
+     /// screen and its top at least `top` down it.
+@@ -1566,7 +1569,7 @@ private struct LibraryMenus: View {
+             }
+             if ui.titleMenu {
+                 MenuDismissal { closeAll() }
+-                let at = kept(libraryTitleMenuAt, CGSize(width: glassMenuWidth, height: LibraryTitleMenu.height), below: menuTop)
++                let at = kept(libraryTitleMenuAt(header), CGSize(width: glassMenuWidth, height: LibraryTitleMenu.height), below: menuTop)
+                 LibraryTitleMenu(model: model) { closeAll() }
+                     .offset(x: at.x, y: at.y)
+                     .menuTransition(.topLeading)
+@@ -1662,9 +1665,7 @@ private struct LibraryMenus: View {
+         let recent = model.shownSet == CanvasModel.recentSet
+         // its rows, and Import under a line 11 clear of them
+         let height: CGFloat = 14 + (recent ? 40 : 80) + 23 + 40
+-        // the plus's lower right corner: 12 in from the header's right, its 40 under the header's
+-        // first 12 (the header starting under the arrow)
+-        let plus = CGPoint(x: libraryWidth - 12, y: Pc.arrowHeight + 12 + 40)
++        let plus = CGPoint(x: header.maxX - 12, y: header.maxY)
+         let spot = kept(CGPoint(x: plus.x - glassMenuWidth, y: plus.y), CGSize(width: glassMenuWidth, height: height))
+         return GlassMenu(overPanel: true) {
+             // the Recent set holds no brushes of its own to add one to
 diff --git a/ios/ProCraft/CanvasActions.swift b/ios/ProCraft/CanvasActions.swift
 index 63f39eb..676b8db 100644
 --- a/ios/ProCraft/CanvasActions.swift
@@ -3639,7 +4135,7 @@ index 68a4edb..b120361 100644
              }
          }
 diff --git a/ios/ProCraft/CanvasScreen.swift b/ios/ProCraft/CanvasScreen.swift
-index d81d75c..a1426d2 100644
+index d81d75c..01de594 100644
 --- a/ios/ProCraft/CanvasScreen.swift
 +++ b/ios/ProCraft/CanvasScreen.swift
 @@ -91,6 +91,7 @@ struct CanvasScreen: View {
@@ -3650,7 +4146,21 @@ index d81d75c..a1426d2 100644
                          .rotationEffect(.degrees(moved.vertical ? 0 : -90), anchor: .topLeading)
                          .offset(x: CGFloat(moved.x), y: CGFloat(moved.y) + (moved.vertical ? 0 : Pc.sideBarShown))
                          // collapsed: slid into its side
-@@ -612,14 +613,14 @@ private struct PanelHost: View {
+@@ -148,9 +149,10 @@ struct CanvasScreen: View {
+                     .onChange(
+                         of: LayoutRoomKey(
+                             size: screen.size,
+-                            sideBar: model.showSideBar && model.barMoved(.sideBar) == nil && model.barCollapsed(.sideBar) == nil,
+-                            rightHanded: AppSettings.shared.rightHanded,
+-                            sideBarShown: Pc.sideBarShown, barShown: Pc.barShown, floating: Look.shared.scale(.floating)
++                            sideBar: model.leftPaintRail || (model.showSideBar && model.barMoved(.sideBar) == nil && model.barCollapsed(.sideBar) == nil),
++                            rightHanded: !model.leftPaintRail && AppSettings.shared.rightHanded,
++                            sideBarShown: Pc.sideBarShown * (model.leftPaintRail ? model.paintRailScale : 1),
++                            barShown: Pc.barShown, floating: Look.shared.scale(.floating)
+                         ),
+                         initial: true
+                     ) { _, room in model.layoutRoom(room) }
+@@ -612,14 +614,14 @@ private struct PanelHost: View {
      /// where it always is. None from a half where it always is.
      private func moved(_ left: Bool, _ index: Int, _ width: CGFloat, nudge: CGFloat = 0) -> BarHang? {
          let half: LayoutBar = left ? .topLeft : .topRight
@@ -3668,10 +4178,54 @@ index d81d75c..a1426d2 100644
          )
      }
 diff --git a/ios/ProCraft/Chrome.swift b/ios/ProCraft/Chrome.swift
-index 9edec89..c2bd943 100644
+index 9edec89..b8e550c 100644
 --- a/ios/ProCraft/Chrome.swift
 +++ b/ios/ProCraft/Chrome.swift
-@@ -117,10 +117,11 @@ struct TopBarHalf: View {
+@@ -5,6 +5,43 @@ private let sliderLeft: CGFloat = 5
+ private let sizeTrackTop: CGFloat = 6
+ private let opacityTrackTop: CGFloat = 248
+ 
++extension CanvasModel {
++    var paintRailZoom: Double {
++        _ = barChanges
++        return Double(barLayout.paintRailZoom())
++    }
++
++    func resizePaintRail(to zoom: Double) {
++        guard barLayout.setPaintRailZoom(zoom: Float(zoom)) else { return }
++        UserDefaults.standard.set(barLayout.kept(), forKey: barLayoutKey())
++        barChanges += 1
++        applyFitInsets()
++    }
++}
++
++struct PaintRailSizeControl: View {
++    let model: CanvasModel
++
++    var body: some View {
++        let percent = Int((model.paintRailZoom * 100).rounded())
++        VStack(alignment: .leading, spacing: 2) {
++            HStack {
++                Text("左侧工具栏大小")
++                Spacer()
++                Text("\(percent)%").monospacedDigit()
++            }
++            .foregroundStyle(Pc.panelTitle)
++            Slider(value: Binding(get: { model.paintRailZoom }, set: { model.resizePaintRail(to: $0) }),
++                   in: 0.5...1, step: 0.01)
++                .tint(Pc.accent)
++                .accessibilityLabel("左侧工具栏大小")
++                .accessibilityValue("\(percent)%")
++        }
++        .padding(.horizontal, 16)
++        .padding(.vertical, 4)
++    }
++}
++
+ /// A button lights up fast and goes back more slowly.
+ private func highlight(_ on: Bool) -> Animation {
+     .linear(duration: on ? 0.067 : 0.15)
+@@ -117,10 +154,11 @@ struct TopBarHalf: View {
  
      var body: some View {
          let k = Look.shared.scale(.topBar)
@@ -3684,7 +4238,7 @@ index 9edec89..c2bd943 100644
          let h = upright ? length : Pc.barHeight
          Group {
              if upright {
-@@ -143,8 +144,8 @@ struct TopBarHalf: View {
+@@ -143,8 +181,8 @@ struct TopBarHalf: View {
              .clipShape(UnevenRoundedRectangle(cornerRadii: barCorners(edges, radius: Pc.barHeight / 2), style: .circular))
              .animation(barCornerEase, value: edges)
          }
@@ -3695,6 +4249,59 @@ index 9edec89..c2bd943 100644
      }
  }
  
+@@ -704,11 +742,10 @@ final class TouchKinds: NSObject, UIGestureRecognizerDelegate {
+         true
+     }
+ 
+-    /// Whether the touch down nearest `at` (the interface's points on the window) is the Pencil's;
+-    /// false if none is seen down.
+-    func pencil(near at: CGPoint) -> Bool {
++    /// Whether the touch nearest this position in the window's points is the Pencil's.
++    func pencil(atWindow point: CGPoint) -> Bool {
+         guard let watcher, let window = watcher.view else { return false }
+-        return watcher.nearest(to: Interface.shared.onWindow(at), in: window)?.type == .pencil
++        return watcher.nearest(to: point, in: window)?.type == .pencil
+     }
+ }
+ 
+@@ -736,6 +773,16 @@ private final class SliderTouch {
+     func placed(_ frame: CGRect) {
+         self.frame = frame
+     }
++
++    /// The frame already contains the interface and rail scales. The sideways bar rotates -90°.
++    func windowPoint(_ local: CGPoint) -> CGPoint {
++        let x = local.x / Pc.sliderWidth
++        let y = local.y / Pc.sliderHeight
++        if frame.width > frame.height {
++            return CGPoint(x: frame.minX + y * frame.width, y: frame.maxY - x * frame.height)
++        }
++        return CGPoint(x: frame.minX + x * frame.width, y: frame.minY + y * frame.height)
++    }
+ }
+ 
+ /// An upright slider, 1 at the top, as the core's side slider rules say: a touch landing well off
+@@ -783,9 +830,9 @@ struct BrushSlider: View {
+         let off = Float(hypot(start.x - Pc.sliderWidth / 2, start.y - thumbY))
+         let thumb = Float(Pc.thumbHeight / 2 / travel)
+         let marks = notches
+-        let onWindow = CGPoint(x: t.frame.minX + start.x, y: t.frame.minY + start.y)
++        let onWindow = t.windowPoint(start)
+         DispatchQueue.main.async { [panel, onChange] in
+-            let pen = TouchKinds.shared.pencil(near: onWindow)
++            let pen = TouchKinds.shared.pencil(atWindow: onWindow)
+             guard let to = sideSliderLand(at: at, fromThumb: off, pen: pen, thumb: thumb, notches: marks) else { return }
+             t.jumped = true
+             t.raw = to
+@@ -896,7 +943,7 @@ struct BrushSlider: View {
+                         // pulled onto a notch, it is felt there (Apple Pencil Pro)
+                         if let notch, notch != t.notch {
+                             let y = Pc.thumbInset + Pc.thumbHeight / 2 + travel * CGFloat(1 - notch)
+-                            PencilFeedback.canvas?.aligned(onWindow: CGPoint(x: t.frame.midX, y: t.frame.minY + y))
++                            PencilFeedback.canvas?.aligned(onWindow: t.windowPoint(CGPoint(x: Pc.sliderWidth / 2, y: y)))
+                         }
+                         t.notch = notch
+                     }
 diff --git a/ios/ProCraft/ColorPanel.swift b/ios/ProCraft/ColorPanel.swift
 index 22c6b53..00bc6d5 100644
 --- a/ios/ProCraft/ColorPanel.swift
@@ -3945,33 +4552,77 @@ index 22c6b53..00bc6d5 100644
  }
  
 diff --git a/ios/ProCraft/FloatingPanels.swift b/ios/ProCraft/FloatingPanels.swift
-index 5b6c0d2..8d59fb9 100644
+index 5b6c0d2..517f3f9 100644
 --- a/ios/ProCraft/FloatingPanels.swift
 +++ b/ios/ProCraft/FloatingPanels.swift
-@@ -66,6 +66,7 @@ struct FloatingFrame {
+@@ -36,12 +36,6 @@ final class FloatingPanels {
+     /// The sizes told the layout of the pieces that aren't sized, so the same size tells nothing.
+     @ObservationIgnored var sizesTold: [LayoutPiece: CGSize] = [:]
+ 
+-    /// Whether a plugin lets `panel` float now.
+-    func allowed(_ panel: FloatingPanel) -> Bool {
+-        _ = PluginsModel.shared.changes
+-        return PluginsModel.shared.store.floats(panel: panel)
+-    }
+-
+     /// How big the windows show next to the rest of the interface, as a plugin says (1: as the rest).
+     var scale: Float {
+         Float(Look.shared.scale(.floating))
+@@ -66,6 +60,8 @@ struct FloatingFrame {
      /// Collapse to edge: the side its collapse button sends it into, and what that does.
      var collapseEdge: WindowEdge?
      var onCollapse: () -> Void = {}
 +    var resizeDock: LayoutDock?
++    var cornerClearance: CGFloat = 40
  }
  
  /// A tab on a window holding several panels: its name, whether it shows, and what tapping it and
-@@ -270,6 +271,9 @@ struct FloatingTopStrip: View {
+@@ -156,6 +152,7 @@ struct WindowMenu {
+     /// Collapse to edge: Collapse All, or Open All while any bar or window is collapsed; none with it off.
+     var anyCollapsed = false
+     var onCollapseAll: (() -> Void)?
++    var onSetCompact: ((Bool) -> Void)?
+ }
+ 
+ /// `piece`'s window menu, as the layout has it now.
+@@ -168,7 +165,8 @@ func windowMenu(_ model: CanvasModel, _ piece: LayoutPiece) -> WindowMenu {
+         onPin: { model.pinPiece(piece, !pinned) },
+         onReset: { model.resetPiece(piece) },
+         anyCollapsed: model.anyCollapsed(),
+-        onCollapseAll: model.layoutLook.collapse ? { model.collapseAll(!model.anyCollapsed()) } : nil
++        onCollapseAll: model.layoutLook.collapse ? { model.collapseAll(!model.anyCollapsed()) } : nil,
++        onSetCompact: piece == .layers || piece == .brushes ? { model.setPaintPanelCompact(piece, $0) } : nil
+     )
+ }
+ 
+@@ -179,6 +177,10 @@ struct FloatingMenuButton: View {
+ 
+     var body: some View {
+         Menu {
++            if let resize = menu.onSetCompact {
++                Button("缩至最小") { resize(true) }
++                Button("恢复默认大小") { resize(false) }
++            }
+             if let fold = menu.onFold {
+                 Button(tr("Fold"), action: fold)
+             }
+@@ -270,6 +272,9 @@ struct FloatingTopStrip: View {
                      .frame(maxWidth: .infinity, alignment: .leading)
              }
          }
 +        // A bottom-docked window resizes from its upper corner. Keep the menu, tabs and Close clear.
-+        .padding(.leading, frame.resizeDock.map { $0.bottom && !$0.top && $0.right && !$0.left ? CGFloat(40) : 0 } ?? 0)
-+        .padding(.trailing, frame.resizeDock.map { $0.bottom && !$0.top && (!$0.right || $0.left) ? CGFloat(40) : 0 } ?? 0)
++        .padding(.leading, frame.resizeDock.map { $0.bottom && !$0.top && $0.right && !$0.left ? frame.cornerClearance : 0 } ?? 0)
++        .padding(.trailing, frame.resizeDock.map { $0.bottom && !$0.top && (!$0.right || $0.left) ? frame.cornerClearance : 0 } ?? 0)
          .frame(height: floatingTopHeight)
          .accessibilityElement(children: .contain)
      }
-@@ -311,20 +315,27 @@ private struct FloatingPanelClose: View {
+@@ -311,20 +316,29 @@ private struct FloatingPanelClose: View {
  /// A floating panel's lower right corner, two short lines across it: dragged, it sizes the window.
  struct FloatingCorner: View {
      let frame: FloatingFrame
 +    var leading = false
 +    var top = false
++    var hitSize = CGSize(width: 36, height: 32)
 +
 +    static func alignment(_ window: PieceShown) -> Alignment {
 +        Alignment(horizontal: window.dock.right && !window.dock.left ? .leading : .trailing,
@@ -3983,7 +4634,8 @@ index 5b6c0d2..8d59fb9 100644
              // two lines across the corner, the nearer shorter
 -            let end = CGPoint(x: size.width - 12, y: size.height - 6)
 -            for reach: CGFloat in [10, 5] {
-+            let end = CGPoint(x: size.width - 9, y: size.height - 9)
++            let inset = min(9, size.height * 0.25)
++            let end = CGPoint(x: size.width - inset, y: size.height - inset)
 +            for reach: CGFloat in [14, 9, 4] {
                  var line = Path()
                  line.move(to: CGPoint(x: end.x - reach, y: end.y))
@@ -3995,11 +4647,32 @@ index 5b6c0d2..8d59fb9 100644
 -        .frame(width: 36, height: floatingBottomHeight)
 -        .padding(.trailing, 6)
 +        .scaleEffect(x: leading ? -1 : 1, y: top ? -1 : 1)
-+        .frame(width: 36, height: 32)
++        .frame(width: hitSize.width, height: hitSize.height)
          .contentShape(Rectangle())
          .modifier(HeldDrag(frame: frame, sizing: true))
          .accessibilityLabel(tr("Resize"))
-@@ -454,9 +465,9 @@ private struct FloatingPopoverWindow: View {
+@@ -361,6 +375,11 @@ struct PanelGrabber: View {
+                             }
+                         }
+                 )
++                .simultaneousGesture(SpatialTapGesture(count: 2, coordinateSpace: .global).onEnded { tap in
++                    model.openCompactPanel(panel, at: Interface.shared.point(tap.location))
++                })
++                .accessibilityLabel("面板抓手")
++                .accessibilityHint("拖动可浮动，轻点两下缩至最小")
+         }
+         .frame(maxWidth: .infinity, alignment: .top)
+     }
+@@ -405,7 +424,7 @@ struct FloatingPanelWindows: View {
+                             onLetGo: { model.letGoPiece() }
+                         )
+                     } else if piece == .layers || piece == .brushes {
+-                        FloatingPanelWindow(model: model, panel: piece == .layers ? .layers : .brushes, window: window)
++                        FloatingPanelWindow(model: model, panel: piece == .layers ? .layers : .brushes, window: window, screen: screen)
+                     } else {
+                         FloatingPopoverWindow(model: model, piece: piece, window: window)
+                     }
+@@ -454,9 +473,9 @@ private struct FloatingPopoverWindow: View {
              menu: windowMenu(model, piece),
              tabs: windowTabs(model, piece),
              collapseEdge: model.pieceCollapseEdge(piece),
@@ -4011,7 +4684,7 @@ index 5b6c0d2..8d59fb9 100644
              Group {
                  switch piece {
                  case .actions: ActionsPanel(model: model, arrowX: 0, maxHeight: frame.height)
-@@ -465,7 +476,7 @@ private struct FloatingPopoverWindow: View {
+@@ -465,7 +484,7 @@ private struct FloatingPopoverWindow: View {
              }
              .environment(\.floatWindow, FloatWindow(frame: frame, sizable: sizable))
              if sizable {
@@ -4020,14 +4693,25 @@ index 5b6c0d2..8d59fb9 100644
              }
          }
          .frame(width: frame.width, height: frame.height, alignment: .top)
-@@ -624,9 +635,13 @@ private struct FloatingPanelWindow: View {
+@@ -620,13 +639,24 @@ private struct FloatingPanelWindow: View {
+     let model: CanvasModel
+     let panel: FloatingPanel
+     let window: PieceShown
++    let screen: CGSize
+ 
      var body: some View {
          let piece = model.piece(panel)
          let folds = model.layoutLook.on && model.layoutLook.fold
 +        // Grow the layer controls more slowly than the window so a wider list also gains name space.
 +        let width = CGFloat(window.width)
 +        let height = CGFloat(window.height)
-+        let zoom: CGFloat = panel == .layers ? min(1.3, max(0.8, (width / 384).squareRoot())) : 1
++        let sizes = floatingSizes(panel: panel)
++        let oldWidth = CGFloat(sizes.leastWidth)
++        let compact = min(1, width / oldWidth, height / CGFloat(sizes.leastHeight))
++        let regularZoom: CGFloat = panel == .layers ? min(1.3, (max(width, oldWidth) / CGFloat(sizes.width)).squareRoot()) : 1
++        let zoom = compact * regularZoom
++        let screenScale = CGFloat(window.scale) * zoom
++        let grip = CGSize(width: max(24, 36 * compact), height: max(22, 32 * compact))
          let frame = FloatingFrame(
 -            width: CGFloat(window.width),
 -            height: CGFloat(window.height),
@@ -4036,34 +4720,49 @@ index 5b6c0d2..8d59fb9 100644
              onHold: { model.holdPiece(piece, sizing: $0, at: $1) },
              onDrag: { model.dragPiece(by: $0) },
              onLetGo: { model.letGoPiece() },
-@@ -635,20 +650,22 @@ private struct FloatingPanelWindow: View {
+@@ -635,20 +665,30 @@ private struct FloatingPanelWindow: View {
              menu: windowMenu(model, piece),
              tabs: windowTabs(model, piece),
              collapseEdge: model.pieceCollapseEdge(piece),
 -            onCollapse: { model.collapsePiece(piece, true) }
-+            onCollapse: { model.collapsePiece(piece, true) }, resizeDock: window.dock
++            onCollapse: { model.collapsePiece(piece, true) }, resizeDock: window.dock,
++            cornerClearance: max(40, (grip.width + 4) / zoom)
          )
 -        ZStack(alignment: .bottomTrailing) {
+-            switch panel {
+-            case .layers:
+-                LayersPanel(model: model, arrowX: 0, maxHeight: frame.height, floating: frame)
+-                    // what shows when it opens: the layers' thumbnails
+-                    .onAppear { model.refreshThumbnails() }
+-            case .brushes:
+-                BrushLibrary(model: model, arrowX: 0, origin: .zero, screen: CGSize(width: frame.width, height: frame.height), floating: frame)
 +        ZStack(alignment: FloatingCorner.alignment(window)) {
-             switch panel {
-             case .layers:
-                 LayersPanel(model: model, arrowX: 0, maxHeight: frame.height, floating: frame)
-+                    .scaleEffect(zoom, anchor: .topLeading)
-+                    .frame(width: width, height: height, alignment: .topLeading)
-                     // what shows when it opens: the layers' thumbnails
-                     .onAppear { model.refreshThumbnails() }
-             case .brushes:
-                 BrushLibrary(model: model, arrowX: 0, origin: .zero, screen: CGSize(width: frame.width, height: frame.height), floating: frame)
++            Group {
++                switch panel {
++                case .layers:
++                    LayersPanel(model: model, arrowX: 0, maxHeight: frame.height, floating: frame,
++                                shownSize: CGSize(width: width, height: height))
++                        .onAppear { model.refreshThumbnails() }
++                case .brushes:
++                    BrushLibrary(
++                        model: model, arrowX: 0,
++                        origin: CGPoint(x: CGFloat(window.x) / screenScale, y: CGFloat(window.y) / screenScale),
++                        screen: CGSize(width: screen.width / screenScale, height: screen.height / screenScale), floating: frame
++                    )
++                }
              }
 -            FloatingCorner(frame: frame)
-+            FloatingCorner(frame: frame, leading: window.dock.right && !window.dock.left, top: window.dock.bottom && !window.dock.top)
++            .frame(width: frame.width, height: frame.height, alignment: .topLeading)
++            .scaleEffect(zoom, anchor: .topLeading)
++            .frame(width: width, height: height, alignment: .topLeading)
++            FloatingCorner(frame: frame, leading: window.dock.right && !window.dock.left, top: window.dock.bottom && !window.dock.top, hitSize: grip)
          }
 -        .frame(width: frame.width, height: frame.height, alignment: .top)
 +        .frame(width: width, height: height, alignment: .top)
          // the canvas under it takes no touch
          .contentShape(Rectangle())
          .onTapGesture {}
-@@ -670,7 +687,7 @@ private struct ToolBelt: View {
+@@ -670,7 +710,7 @@ private struct ToolBelt: View {
          let place = model.beltPlace(belt)
          let upright = place.vertical
          let layout = upright ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
@@ -4072,7 +4771,7 @@ index 5b6c0d2..8d59fb9 100644
          let h = CGFloat(upright ? belt.width : belt.height)
          layout {
              if belt.pieces.isEmpty {
-@@ -688,7 +705,7 @@ private struct ToolBelt: View {
+@@ -688,7 +728,7 @@ private struct ToolBelt: View {
                      .lineLimit(1)
                      .frame(width: 116)
                      .rotationEffect(.degrees(upright ? -90 : 0))
@@ -4081,7 +4780,7 @@ index 5b6c0d2..8d59fb9 100644
                      .contentShape(Rectangle())
                      .onTapGesture { model.unparkPiece(piece) }
                      .gesture(
-@@ -718,7 +735,7 @@ private struct ToolBelt: View {
+@@ -718,7 +758,7 @@ private struct ToolBelt: View {
                  .fill(Pc.popoverFill)
                  .animation(barCornerEase, value: model.barTouching(.belt))
          )
@@ -4105,11 +4804,91 @@ index ce7f94c..1a1d6d3 100644
      ])
  
      static let freeform = PcIcon(name: "freeform", width: 44.0, height: 44.0, parts: [
+diff --git a/ios/ProCraft/LayerListMetrics.swift b/ios/ProCraft/LayerListMetrics.swift
+new file mode 100644
+index 0000000..7f622e8
+--- /dev/null
++++ b/ios/ProCraft/LayerListMetrics.swift
+@@ -0,0 +1,48 @@
++import Foundation
++
++/// Layout values are in the list's own coordinates; shownSize is the size on the canvas before
++/// the app-wide interface scale. The floating shell already scales both drawing and hit testing.
++struct LayerListMetrics {
++    let width: CGFloat
++    let compactness: CGFloat
++    let shortness: CGFloat
++
++    init(width: CGFloat = 384, shownSize: CGSize? = nil) {
++        self.width = width
++        compactness = shownSize.map { min(1, max(0, (320 - $0.width) / 160)) } ?? 0
++        shortness = shownSize.map { min(1, max(0, (240 - $0.height) / 120)) } ?? 0
++    }
++
++    var margin: CGFloat { 12 - 6 * compactness }
++    var thumbnail: CGFloat {
++        // Reserve a readable name even for a clipped 3D layer with every trailing control.
++        let controls = 2 * margin + 4 + fxWidth + 2 * buttonWidth + end + 16 + 22
++        let room = width - controls - nameLead - 6 - 52
++        return max(24, min(93 - 47 * compactness, room))
++    }
++    var fxWidth: CGFloat { 34 + 14 * compactness }
++    var buttonWidth: CGFloat { 44 + 4 * compactness }
++    var buttonShift: CGFloat { 8 * (1 - compactness) }
++    var end: CGFloat { 8 - 6 * compactness }
++    var nameFont: CGFloat { 17 + 5 * compactness }
++    var blendFont: CGFloat { 14 + 7 * compactness }
++    var styleFont: CGFloat { 17 + 6 * compactness }
++    var headerHeight: CGFloat { 64 - 12 * shortness }
++    var rowHeight: CGFloat { 69 - 9 * shortness }
++    var nameLead: CGFloat { 29 - 23 * compactness }
++
++    func leading(depth: Int, clipped: Bool = false, inset: CGFloat = 0, cube: Bool = false) -> CGFloat {
++        let requested = CGFloat(depth) * (21 - 14 * compactness)
++            + (clipped ? 18 * (1 - compactness) : 0) + inset
++        // Deeply nested groups can consume the entire name field. Keep the thumbnail, clipping
++        // marker, style, blend and visibility targets independent, even during an inline rename.
++        let fixed = margin * 2 + thumbnail + 4 + fxWidth + 2 * buttonWidth + end
++            + (clipped ? 16 : 0) + (cube ? 22 : 0)
++        let name = nameLead + 6 + 52
++        return min(requested, max(0, width - fixed - name))
++    }
++
++    static func scrollEdge(listHeight: CGFloat, scale: CGFloat) -> CGFloat {
++        min(56 * scale, max(0, listHeight) / 3)
++    }
++}
 diff --git a/ios/ProCraft/LayersPanel.swift b/ios/ProCraft/LayersPanel.swift
-index 4467be3..5b86f0b 100644
+index 4467be3..09abe51 100644
 --- a/ios/ProCraft/LayersPanel.swift
 +++ b/ios/ProCraft/LayersPanel.swift
-@@ -127,6 +127,9 @@ private final class LayersUi {
+@@ -2,6 +2,17 @@ import PhotosUI
+ import SwiftUI
+ import UIKit
+ 
++private struct LayerListMetricsKey: EnvironmentKey {
++    static let defaultValue = LayerListMetrics()
++}
++
++private extension EnvironmentValues {
++    var layerListMetrics: LayerListMetrics {
++        get { self[LayerListMetricsKey.self] }
++        set { self[LayerListMetricsKey.self] = newValue }
++    }
++}
++
+ private let layersWidth: CGFloat = 384
+ private let rowHeight: CGFloat = 69
+ /// A layer with a mask, and its mask: their rows sit closer.
+@@ -59,7 +70,6 @@ private let blendRowsBack = 0.12
+ private let squeezeFollow: CGFloat = 0.3
+ private let pinchMerge: CGFloat = 0.65
+ /// A dragged row this near an end of the list scrolls it, at most this far a second.
+-private let dragEdge: CGFloat = 56
+ private let dragScroll: CGFloat = 480
+ /// A row's thumbnail (a group's line) held over by a dragged row long enough to take it.
+ private let heldOutline = Color.white
+@@ -127,6 +137,9 @@ private final class LayersUi {
      var blendAt = -1
      var belowShown = 1.0
      var renaming: UInt64?
@@ -4119,7 +4898,7 @@ index 4467be3..5b86f0b 100644
      var swiped: UInt64?
      var titleMenu = false
      /// The plus's menu, with the kinds of layer the plugins on add.
-@@ -145,6 +148,8 @@ private final class LayersUi {
+@@ -145,6 +158,8 @@ private final class LayersUi {
      var squeeze: Squeeze?
      /// Where each row is on the screen.
      @ObservationIgnored var rows: [UInt64: CGRect] = [:]
@@ -4128,7 +4907,17 @@ index 4467be3..5b86f0b 100644
      /// The list on the screen, and the scroll view under it.
      @ObservationIgnored var listBox: CGRect = .zero
      @ObservationIgnored weak var scroller: UIScrollView?
-@@ -212,7 +217,7 @@ private final class LayersUi {
+@@ -161,7 +176,8 @@ private final class LayersUi {
+ 
+     /// The layer whose row is at `y` on the screen.
+     func row(at y: CGFloat) -> UInt64? {
+-        rows.first { y >= $0.value.minY && y <= $0.value.maxY }?.key
++        guard y >= listBox.minY, y <= listBox.maxY else { return nil }
++        return rows.first { y >= $0.value.minY && y <= $0.value.maxY }?.key
+     }
+ 
+     /// Blend modes opening under a layer: the rows under it go at once and the panel grows over
+@@ -212,7 +228,7 @@ private final class LayersUi {
      /// row (with what goes with it) is lifted out, held by the finger from then on wherever it goes.
      func dragged(_ way: CGFloat, at: CGPoint, _ model: CanvasModel, _ l: LayerInfo) {
          guard !lifted else { return }
@@ -4137,7 +4926,7 @@ index 4467be3..5b86f0b 100644
          if at.x < listBox.minX - reach || at.x > listBox.maxX + reach, let frame = rows[l.id] {
              let corner = CGPoint(x: frame.minX, y: frame.minY + dragOffset)
              if HeldLayers.shared.lift(model, l, at: at, corner: corner, thumbnail: model.thumbnails[l.id]) {
-@@ -233,7 +238,7 @@ private final class LayersUi {
+@@ -233,7 +249,7 @@ private final class LayersUi {
          guard dragId == l.id else { return false }
          guard let frame = rows[l.id] else { return true }
          let y = frame.midY + dragOffset
@@ -4146,16 +4935,19 @@ index 4467be3..5b86f0b 100644
          if let step = following?.moved(rows: model.shownRows(rows), gap: gap, y: Float(y), now: CACurrentMediaTime()) {
              var way: [UInt64: CGFloat] = [:]
              for a in step.aside {
-@@ -251,7 +256,7 @@ private final class LayersUi {
+@@ -251,8 +267,9 @@ private final class LayersUi {
              }
          }
          // the list's own points are the interface's
 -        let scale = Interface.shared.scale
+-        let edge = dragEdge * scale
 +        let scale = screenScale
-         let edge = dragEdge * scale
++        let edge = LayerListMetrics.scrollEdge(listHeight: listBox.height, scale: scale)
++        guard edge > 0 else { return true }
          let towards: CGFloat = if y < listBox.minY + edge {
              (y - listBox.minY - edge) / edge
-@@ -288,7 +293,7 @@ private final class LayersUi {
+         } else if y > listBox.maxY - edge {
+@@ -288,7 +305,7 @@ private final class LayersUi {
              lifted = false
              return
          }
@@ -4164,7 +4956,49 @@ index 4467be3..5b86f0b 100644
          let place = rows[l.id].flatMap { frame in
              following?.moved(rows: model.shownRows(rows), gap: gap, y: Float(frame.midY + dragOffset), now: CACurrentMediaTime()).place
          }
-@@ -450,6 +455,9 @@ struct LayersPanel: View {
+@@ -370,6 +387,7 @@ struct LayersPanel: View {
+     let maxHeight: CGFloat
+     /// Floating in a window of its own (a plugin lets it): its frame; none while it hangs.
+     var floating: FloatingFrame?
++    var shownSize: CGSize?
+     /// How tall the rows are together.
+     @State private var listHeight: CGFloat = 0
+     @State private var ui = LayersUi()
+@@ -377,14 +395,15 @@ struct LayersPanel: View {
+     var body: some View {
+         let shown = model.layers.filter { !model.hidden($0) }
+         let ids = shown.map(\.id)
++        let metrics = LayerListMetrics(width: floating?.width ?? layersWidth, shownSize: shownSize)
+         // floating in a window of its own: as wide as the window, no arrow, a strip over it and under it
+         Popover(width: floating?.width ?? layersWidth, arrowX: arrowX, side: floating == nil ? .top : .none) {
+             if let floating {
+                 FloatingTopStrip(frame: floating)
+             }
+             PanelHeader(
+-                title: tr("Layers"),
+-                chevronOn: model.anyPicked,
++                title: tr("Layers"), start: 24 - 10 * metrics.compactness, end: 18 - 10 * metrics.compactness,
++                height: metrics.headerHeight, chevronOn: model.anyPicked,
+                 onTitle: { withAnimation(Motion.menuOpen) { ui.titleMenu.toggle() } }
+             ) {
+                 PcIconView(PcIcons.plusMedium, size: 41, color: Pc.panelGlyph)
+@@ -423,8 +442,8 @@ struct LayersPanel: View {
+                         }
+                     }
+                     .animation(Motion.rowMove, value: ids)
+-                    .padding(.horizontal, 12)
+-                    .padding(.bottom, 12)
++                    .padding(.horizontal, metrics.margin)
++                    .padding(.bottom, metrics.margin)
+                     .background {
+                         GeometryReader { rows in
+                             Color.clear
+@@ -446,10 +465,13 @@ struct LayersPanel: View {
+             }
+             // as tall as its rows, up to what the screen leaves under the header; floating, it fills
+             // its window
+-            .frame(height: floating.map { max(0, $0.height - floatingStrips - 64) } ?? max(0, min(listHeight, maxHeight - 64 - Pc.arrowHeight)))
++            .frame(height: floating.map { max(0, $0.height - floatingStrips - metrics.headerHeight) } ?? max(0, min(listHeight, maxHeight - 64 - Pc.arrowHeight)))
              .background {
                  GeometryReader { list in
                      Color.clear
@@ -4174,7 +5008,30 @@ index 4467be3..5b86f0b 100644
                          .onAppear {
                              ui.listBox = list.frame(in: .global)
                              HeldLayers.shared.panelBox = ui.listBox
-@@ -553,6 +561,15 @@ private struct LayerItem: View {
+@@ -467,11 +489,12 @@ struct LayersPanel: View {
+         // hanging from its button, its grabber tears it off into a window of its own, while a plugin
+         // lets it
+         .overlay(alignment: .top) {
+-            if floating == nil, model.floating.allowed(.layers) {
++            if floating == nil, model.mayFloat(.layers) {
+                 PanelGrabber(model: model, panel: .layers)
+                     .padding(.top, Pc.arrowHeight)
+             }
+         }
++        .environment(\.layerListMetrics, metrics)
+         .background(RowFingers(model: model, ui: ui).frame(width: 0, height: 0))
+         .onDisappear {
+             ui.stopDrag()
+@@ -483,7 +506,7 @@ struct LayersPanel: View {
+         }
+         // a model's meshes are pictured as the model is seen when the panel opens
+         .onAppear { model.scene.refreshMeshThumbnails() }
+-        .overlay(alignment: .topLeading) { LayersMenus(model: model, ui: ui, maxHeight: maxHeight) }
++        .overlay(alignment: .topLeading) { LayersMenus(model: model, ui: ui, maxHeight: maxHeight, floating: floating != nil) }
+         .sheet(isPresented: Binding(get: { ui.filterList != nil }, set: { if !$0 { ui.filterList = nil } })) {
+             FilterLayerList(filters: ui.filterList ?? [], onPick: { id in
+                 ui.filterList = nil
+@@ -553,6 +576,15 @@ private struct LayerItem: View {
          }
      }
  
@@ -4190,7 +5047,7 @@ index 4467be3..5b86f0b 100644
      var body: some View {
          let l = layer
          // dragged, or going with the row dragged (its mask, a group's layers)
-@@ -580,19 +597,20 @@ private struct LayerItem: View {
+@@ -580,19 +612,20 @@ private struct LayerItem: View {
              ) {
                  if l.kind == .group {
                      GroupRow(
@@ -4214,7 +5071,7 @@ index 4467be3..5b86f0b 100644
                          onBlend: {
                              ui.changeBlend(ui.blendFor == l.id ? nil : l.id, shown: shown)
                              ui.options = nil
-@@ -622,7 +640,7 @@ private struct LayerItem: View {
+@@ -622,7 +655,7 @@ private struct LayerItem: View {
              }
          }
          // (the drag, the rows aside and the squeeze go by the window; the rows by the interface)
@@ -4223,7 +5080,99 @@ index 4467be3..5b86f0b 100644
          .opacity(ui.blendAt >= 0 && ui.blendAt < index ? ui.belowShown : 1)
          .background(GeometryReader { g in
              Color.clear.preference(key: LayerFrames.self, value: [l.id: g.frame(in: .global)])
-@@ -1078,11 +1096,23 @@ private struct LayerOptionsMenu: View {
+@@ -902,6 +935,8 @@ private struct LayersMenus: View {
+     let model: CanvasModel
+     let ui: LayersUi
+     let maxHeight: CGFloat
++    var floating = false
++    @State private var optionOverlay: OverlaySettings?
+ 
+     private func closeAll() {
+         withAnimation(Motion.menuClose) {
+@@ -944,11 +979,63 @@ private struct LayersMenus: View {
+                 }
+             }
+         }
+-        .offset(x: plus.x - glassMenuWidth, y: plus.y)
++        .offset(x: floating ? 0 : plus.x - glassMenuWidth, y: floating ? 0 : plus.y)
+         .menuTransition(.topTrailing)
+     }
+ 
+     var body: some View {
++        if floating {
++            GeometryReader { panel in
++                let bounds = panel.frame(in: .global)
++                let row = ui.options.flatMap { ui.rows[$0] }
++                let anchor: UnitPoint = if let row {
++                    UnitPoint(x: 0.5, y: min(1, max(0, (row.midY - bounds.minY) / max(1, bounds.height))))
++                } else {
++                    UnitPoint(x: ui.addKinds == nil ? 0.2 : 0.9, y: min(1, 58 / max(1, panel.size.height)))
++                }
++                Color.clear
++                    .allowsHitTesting(false)
++                    .popover(isPresented: Binding(
++                        get: { ui.titleMenu || ui.addKinds != nil || ui.options != nil },
++                        set: { if !$0 { closeAll() } }
++                    ), attachmentAnchor: .point(anchor)) {
++                        // The system positions the menu in window coordinates, outside the tiny
++                        // panel if necessary. Moving a float against any edge keeps its menu usable.
++                        Group {
++                            if let settings = optionOverlay, let id = ui.options {
++                                PrintOverlayEditor(model: model, layer: id, settings: settings)
++                            } else {
++                                ViewThatFits(in: .vertical) {
++                                    floatingMenu.fixedSize(horizontal: false, vertical: true)
++                                    ScrollView { floatingMenu }.frame(idealHeight: 420)
++                                }
++                                .frame(width: ui.options == nil ? glassMenuWidth : 194)
++                            }
++                        }
++                        .presentationBackground(Pc.panel)
++                        .presentationCompactAdaptation(.popover)
++                    }
++            }
++            .onChange(of: ui.options) { _, _ in optionOverlay = nil }
++        } else {
++            attachedMenus
++        }
++    }
++
++    @ViewBuilder private var floatingMenu: some View {
++        if ui.titleMenu {
++            titleMenu
++        } else if let kinds = ui.addKinds {
++            addMenu(kinds)
++        } else if let id = ui.options, let layer = model.layers.first(where: { $0.id == id }) {
++            LayerOptionsMenu(model: model, ui: ui, layer: layer, rowY: 0, maxHeight: maxHeight, anchored: true,
++                             onStyle: { optionOverlay = model.session.colorOverlay(id: layer.id) }) {
++                closeAll()
++            }
++        }
++    }
++
++    private var attachedMenus: some View {
+         ZStack(alignment: .topLeading) {
+             if ui.titleMenu {
+                 MenuDismissal { closeAll() }
+@@ -1009,7 +1096,7 @@ private struct LayersMenus: View {
+         }
+         // under the title row, whose foot is 60 down with the arrow above it; its left edge 43 left
+         // of the panel's, as measured
+-        .offset(x: -43, y: 60)
++        .offset(x: floating ? 0 : -43, y: floating ? 0 : 60)
+         .menuTransition(.top)
+     }
+ }
+@@ -1023,6 +1110,8 @@ private struct LayerOptionsMenu: View {
+     /// The row's middle on the screen.
+     let rowY: CGFloat
+     let maxHeight: CGFloat
++    var anchored = false
++    var onStyle: (() -> Void)?
+     let onDone: () -> Void
+ 
+     private func act(_ option: LayerOption) {
+@@ -1078,11 +1167,27 @@ private struct LayerOptionsMenu: View {
          // a plugin's actions for the layer, after the app's own
          let actions = model.panelPluginActions(.layer)
          let shape = RoundedRectangle(cornerRadius: 24, style: .circular)
@@ -4241,16 +5190,31 @@ index 4467be3..5b86f0b 100644
 +                    .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
 +                    .contentShape(Rectangle())
 +                    .onTapGesture {
-+                        onDone()
-+                        ui.openStyle(model: model, layer: layer, editor: true)
++                        if let onStyle {
++                            onStyle()
++                        } else {
++                            onDone()
++                            ui.openStyle(model: model, layer: layer, editor: true)
++                        }
 +                    }
 +            }
              ForEach(rows, id: \.option) { r in
                  let ink = r.enabled ? Pc.menuInk : Pc.menuDisabled
                  HStack(spacing: 0) {
-@@ -1490,12 +1520,14 @@ private struct BlendEditor: View {
+@@ -1139,7 +1244,7 @@ private struct LayerOptionsMenu: View {
+         }
+         .clipShape(shape)
+         .shadow(color: .black.opacity(0.14), radius: 15, y: 6)
+-        .offset(x: -183, y: y)
++        .offset(x: anchored ? 0 : -183, y: anchored ? 0 : y)
+         .menuTransition(.trailing)
+     }
+ }
+@@ -1489,13 +1594,16 @@ private struct BlendEditor: View {
+ 
  /// A layer's row.
  private struct LayerRow: View {
++    @Environment(\.layerListMetrics) private var metrics
      let model: CanvasModel
 +    let ui: LayersUi
      let layer: LayerInfo
@@ -4263,7 +5227,7 @@ index 4467be3..5b86f0b 100644
      let onTap: () -> Void
      let onBlend: () -> Void
      /// On a model: how far in it sits under its mesh, what it says under its name, the button that
-@@ -1524,7 +1556,8 @@ private struct LayerRow: View {
+@@ -1524,13 +1632,14 @@ private struct LayerRow: View {
                  .padding(.leading, 4)
                  .offset(y: mask ? 2 : masked ? -2 : 0)
              ZStack(alignment: .leading) {
@@ -4273,7 +5237,14 @@ index 4467be3..5b86f0b 100644
                  if let tag = tag(l) {
                      Text(verbatim: tag)
                          .font(.system(size: 13))
-@@ -1549,6 +1582,9 @@ private struct LayerRow: View {
+                         .foregroundStyle(ink)
+                         .lineLimit(1)
+-                        .padding(.leading, 29)
++                        .padding(.leading, metrics.nameLead)
+                         .offset(y: 17.5)
+                 }
+             }
+@@ -1549,21 +1658,24 @@ private struct LayerRow: View {
              if mask {
                  Spacer().frame(width: 36)
              } else {
@@ -4281,9 +5252,30 @@ index 4467be3..5b86f0b 100644
 +                    LayerStyleBadge(model: model, ui: ui, layer: l, ink: ink)
 +                }
                  Text(verbatim: blendLetters(model, l.blend))
-                     .font(.system(size: 14, weight: .semibold))
+-                    .font(.system(size: 14, weight: .semibold))
++                    .font(.system(size: metrics.blendFont, weight: .semibold))
                      // a locked layer's mode is greyed
-@@ -1605,8 +1641,80 @@ private func blendLetters(_ model: CanvasModel, _ blend: UInt32) -> String {
+                     .foregroundStyle(l.locked && !l.current && !l.picked ? lockedLetter : ink)
+-                    .frame(width: 44, height: 47)
++                    .frame(width: metrics.buttonWidth, height: 47 + 9 * metrics.compactness)
+                     .contentShape(Rectangle())
+                     .onTapGesture(perform: onBlend)
+-                    .offset(x: 8)
++                    .offset(x: metrics.buttonShift)
+             }
+             VisibilityBox(model: model, layer: l, fill: selected || l.picked ? Color.white : Pc.checkFill, height: 47)
+-            Spacer().frame(width: 8)
++            Spacer().frame(width: metrics.end)
+         }
+-        .padding(.leading, indent + (l.clipped ? 18 : 0) + groupIndent * CGFloat(l.depth))
++        .padding(.leading, metrics.leading(depth: Int(l.depth), clipped: l.clipped, inset: indent, cube: onCube != nil))
+         .frame(maxWidth: .infinity)
+-        .frame(height: mask || masked ? maskedRowHeight : rowHeight)
++        .frame(height: metrics.rowHeight - (mask || masked ? rowHeight - maskedRowHeight : 0))
+         .background(RowFill(shape: shape, fill: fill, layer: l))
+         .contentShape(Rectangle())
+         .onTapGesture(perform: onTap)
+@@ -1605,9 +1717,83 @@ private func blendLetters(_ model: CanvasModel, _ blend: UInt32) -> String {
      return String(words[0].prefix(1)) + words[1].prefix(1).lowercased()
  }
  
@@ -4352,21 +5344,39 @@ index 4467be3..5b86f0b 100644
 +}
 +
 +private struct StyleMark: View {
++    @Environment(\.layerListMetrics) private var metrics
 +    let ink: Color
 +    let active: Bool
 +    var body: some View {
 +        Text(verbatim: "fx")
-+            .font(.system(size: 17, weight: .semibold, design: .serif).italic())
++            .font(.system(size: metrics.styleFont, weight: .semibold, design: .serif).italic())
 +            .foregroundStyle(ink.opacity(active ? 1 : 0.62))
-+            .frame(width: 34, height: 47)
++            .frame(width: metrics.fxWidth, height: 47 + 9 * metrics.compactness)
 +    }
 +}
 +
 +/// Tapped to show or hide the layer; held to isolate it.
  private struct VisibilityBox: View {
++    @Environment(\.layerListMetrics) private var metrics
      let model: CanvasModel
      let layer: LayerInfo
-@@ -1631,6 +1739,7 @@ private struct GroupRow: View, Animatable {
+     let fill: Color
+@@ -1615,7 +1801,7 @@ private struct VisibilityBox: View {
+ 
+     var body: some View {
+         CheckBox(checked: layer.visible && !layer.soloedOut, fill: fill)
+-            .frame(width: 44, height: height)
++            .frame(width: metrics.buttonWidth, height: height)
+             .contentShape(Rectangle())
+             .onTapGesture { model.toggleVisible(layer) }
+             .onLongPressGesture { model.toggleSolo(layer) }
+@@ -1626,11 +1812,13 @@ private struct VisibilityBox: View {
+ /// a window on its layers' rows drawn small; its name, its open or closed arrow and its box. Held
+ /// over by a dragged row long enough to take it (`held`), the line or window is outlined.
+ private struct GroupRow: View, Animatable {
++    @Environment(\.layerListMetrics) private var metrics
+     let model: CanvasModel
+     let layer: LayerInfo
      let shape: UnevenRoundedRectangle
      let renaming: Bool
      let onRenamed: (String) -> Void
@@ -4374,7 +5384,20 @@ index 4467be3..5b86f0b 100644
      let onTap: () -> Void
      let held: Bool
      /// 0 open, 1 closed, between as it opens or closes.
-@@ -1664,7 +1773,8 @@ private struct GroupRow: View, Animatable {
+@@ -1651,10 +1839,10 @@ private struct GroupRow: View, Animatable {
+         HStack(spacing: 0) {
+             window
+                 .fill(groupLine)
+-                .frame(width: 93, height: max(height - inset * 2, 0))
++                .frame(width: metrics.thumbnail, height: max(height - inset * 2, 0))
+                 .overlay(alignment: .topLeading) {
+                     if closed > 0 {
+-                        GroupContents(model: model, group: l)
++                        GroupContents(model: model, group: l, thumbnailWidth: metrics.thumbnail)
+                     }
+                 }
+                 .clipShape(window)
+@@ -1664,17 +1852,18 @@ private struct GroupRow: View, Animatable {
                      }
                  }
                  .padding(.leading, 4)
@@ -4383,8 +5406,42 @@ index 4467be3..5b86f0b 100644
 +                       onRename: onRename, onTap: onTap)
                  .frame(maxWidth: .infinity, alignment: .leading)
              PcIconView(l.collapsed ? PcIcons.chevronRight : PcIcons.chevronDown, size: 16, color: ink)
-                 .frame(width: 44, height: groupHeight)
-@@ -1719,6 +1829,9 @@ private struct MiniRow: View {
+-                .frame(width: 44, height: groupHeight)
++                .frame(width: metrics.buttonWidth, height: groupHeight)
+                 .contentShape(Rectangle())
+                 .onTapGesture { model.toggleCollapsed(l) }
+-                .offset(x: 8)
++                .offset(x: metrics.buttonShift)
+             VisibilityBox(model: model, layer: l, fill: l.current || l.picked ? Color.white : Pc.checkFill, height: groupHeight)
+-            Spacer().frame(width: 8)
++            Spacer().frame(width: metrics.end)
+         }
+-        .padding(.leading, groupIndent * CGFloat(l.depth))
++        .padding(.leading, metrics.leading(depth: Int(l.depth)))
+         .frame(maxWidth: .infinity)
+         .frame(height: height)
+         .background(RowFill(shape: shape, fill: l.current ? Pc.rowSelected : l.picked ? pickedRow : Pc.layerRow, layer: l))
+@@ -1689,6 +1878,7 @@ private struct GroupRow: View, Animatable {
+ private struct GroupContents: View {
+     let model: CanvasModel
+     let group: LayerInfo
++    let thumbnailWidth: CGFloat
+ 
+     var body: some View {
+         VStack(spacing: rowGap) {
+@@ -1696,9 +1886,10 @@ private struct GroupContents: View {
+                 MiniRow(model: model, layer: l, depth: max(Int(l.depth) - Int(group.depth) - 1, 0))
+             }
+         }
++        .environment(\.layerListMetrics, LayerListMetrics())
+         .frame(width: listWidth)
+         .fixedSize(horizontal: false, vertical: true)
+-        .scaleEffect((93 - 2) / listWidth, anchor: .topLeading)
++        .scaleEffect((thumbnailWidth - 2) / listWidth, anchor: .topLeading)
+         .offset(x: 1, y: 1)
+         .allowsHitTesting(false)
+     }
+@@ -1719,6 +1910,9 @@ private struct MiniRow: View {
          let chosen = l.current || l.picked
          let ink = chosen ? Color.white : Pc.panelTitle
          HStack(spacing: 0) {
@@ -4394,7 +5451,7 @@ index 4467be3..5b86f0b 100644
              if group {
                  RoundedRectangle(cornerRadius: 2, style: .circular)
                      .fill(groupLine)
-@@ -1743,6 +1856,9 @@ private struct MiniRow: View {
+@@ -1743,6 +1937,9 @@ private struct MiniRow: View {
              } else if mask {
                  Spacer().frame(width: 36)
              } else {
@@ -4404,7 +5461,7 @@ index 4467be3..5b86f0b 100644
                  Text(verbatim: blendLetters(model, l.blend))
                      .font(.system(size: 14, weight: .semibold))
                      .foregroundStyle(l.locked && !chosen ? lockedLetter : ink)
-@@ -1753,7 +1869,7 @@ private struct MiniRow: View {
+@@ -1753,7 +1950,7 @@ private struct MiniRow: View {
                  .frame(width: 44, height: 47)
              Spacer().frame(width: 8)
          }
@@ -4413,7 +5470,12 @@ index 4467be3..5b86f0b 100644
          .frame(maxWidth: .infinity)
          .frame(height: group ? groupHeight : mask || masked ? maskedRowHeight : rowHeight)
          .background(RowFill(shape: Rectangle(), fill: l.current ? Pc.rowSelected : l.picked ? pickedRow : Pc.layerRow, layer: l))
-@@ -1767,6 +1883,8 @@ private struct LockedName: View {
+@@ -1763,10 +1960,13 @@ private struct MiniRow: View {
+ /// A layer's name, renamed in place, with a padlock before it when it is locked (the glyph ends 12
+ /// short of the name).
+ private struct LockedName: View {
++    @Environment(\.layerListMetrics) private var metrics
+     let layer: LayerInfo
      let ink: Color
      let renaming: Bool
      let onRenamed: (String) -> Void
@@ -4422,8 +5484,16 @@ index 4467be3..5b86f0b 100644
  
      var body: some View {
          ZStack(alignment: .leading) {
-@@ -1782,6 +1900,13 @@ private struct LockedName: View {
-                         .font(.system(size: 17))
+@@ -1776,15 +1976,22 @@ private struct LockedName: View {
+             }
+             Group {
+                 if renaming {
+-                    InlineName(name: layer.name, color: ink, fontSize: 17, onDone: onRenamed)
++                    InlineName(name: layer.name, color: ink, fontSize: metrics.nameFont, onDone: onRenamed)
+                 } else {
+                     Text(verbatim: layer.name)
+-                        .font(.system(size: 17))
++                        .font(.system(size: metrics.nameFont))
                          .foregroundStyle(ink)
                          .lineLimit(1)
 +                        .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
@@ -4435,10 +5505,25 @@ index 4467be3..5b86f0b 100644
 +                        .accessibilityAction(named: Text(verbatim: tr("Rename")), onRename)
                  }
              }
-             .padding(.leading, 29)
-@@ -1817,10 +1942,16 @@ private struct Thumb: View {
+-            .padding(.leading, 29)
++            .padding(.leading, layer.locked ? max(23, metrics.nameLead) : metrics.nameLead)
+             .padding(.trailing, 6)
+         }
+     }
+@@ -1794,6 +2001,7 @@ private struct LockedName: View {
+ /// grey, white for a mask, a checkerboard with alpha lock; a text layer's is its glyph. `top` and
+ /// `bottom` say which corners are rounded.
+ private struct Thumb: View {
++    @Environment(\.layerListMetrics) private var metrics
+     let model: CanvasModel
+     let layer: LayerInfo
+     let top: Bool
+@@ -1815,15 +2023,21 @@ private struct Thumb: View {
+                 Rectangle().fill(layer.kind == .mask ? Color.white : Pc.thumbBackground)
+             }
              if layer.text {
-                 PcIconView(PcIcons.textLayer, size: 61, color: Pc.textLayerGlyph)
+-                PcIconView(PcIcons.textLayer, size: 61, color: Pc.textLayerGlyph)
++                PcIconView(PcIcons.textLayer, size: metrics.thumbnail * 61 / 93, color: Pc.textLayerGlyph)
              } else if let picture = model.thumbnails[layer.id] {
 -                Image(uiImage: picture)
 +                let image = Image(uiImage: picture)
@@ -4453,7 +5538,45 @@ index 4467be3..5b86f0b 100644
 +                }
              }
          }
-         .frame(width: 93, height: 61)
+-        .frame(width: 93, height: 61)
++        .frame(width: metrics.thumbnail, height: metrics.thumbnail * 61 / 93)
+         .overlay(alignment: .bottomTrailing) {
+             // a plugin's layer: its kind's badge in its corner, as its manifest draws it
+             if let badge = layer.pluginBadge {
+@@ -1890,6 +2104,7 @@ struct CheckBox: View {
+ 
+ /// The background colour's row: its swatch (none shown while hidden) and its visibility box.
+ private struct BackgroundRow: View {
++    @Environment(\.layerListMetrics) private var metrics
+     let model: CanvasModel
+ 
+     var body: some View {
+@@ -1900,10 +2115,10 @@ private struct BackgroundRow: View {
+             HStack(spacing: 0) {
+                 RoundedRectangle(cornerRadius: 14, style: .circular)
+                     .fill(swatch)
+-                    .frame(width: 92, height: 42)
++                    .frame(width: metrics.thumbnail - 1, height: 42)
+                     .padding(.leading, 4)
+                 Text(verbatim: tr("Background color"))
+-                    .font(.system(size: 17))
++                    .font(.system(size: metrics.nameFont))
+                     .foregroundStyle(Pc.panelTitle)
+                     .lineLimit(1)
+                     .padding(.leading, 14)
+@@ -1912,10 +2127,10 @@ private struct BackgroundRow: View {
+             .contentShape(Rectangle())
+             .onTapGesture { model.pickBackground() }
+             CheckBox(checked: bg.visible, fill: Pc.checkFill)
+-                .frame(width: 44, height: 41)
++                .frame(width: metrics.buttonWidth, height: 41)
+                 .contentShape(Rectangle())
+                 .onTapGesture { model.toggleBackground() }
+-            Spacer().frame(width: 8)
++            Spacer().frame(width: metrics.end)
+         }
+         .frame(height: 50)
+         .background(RoundedRectangle(cornerRadius: 17, style: .circular).fill(Pc.backgroundRow))
 diff --git a/ios/ProCraft/OverlayColorControls.swift b/ios/ProCraft/OverlayColorControls.swift
 new file mode 100644
 index 0000000..84f51d9
@@ -4587,18 +5710,19 @@ index 0000000..84f51d9
 +    ].map { Color(argb: $0) }
 +}
 diff --git a/ios/ProCraft/PanelLayoutModel.swift b/ios/ProCraft/PanelLayoutModel.swift
-index 2a414a2..39fe7eb 100644
+index 2a414a2..a94e02c 100644
 --- a/ios/ProCraft/PanelLayoutModel.swift
 +++ b/ios/ProCraft/PanelLayoutModel.swift
-@@ -33,6 +33,7 @@ extension CanvasModel {
+@@ -33,6 +33,8 @@ extension CanvasModel {
      /// Reads the layout kept (the windows kept before there were layouts, for the first place of
      /// each), and how the plugins lay the panels out.
      func readLayout() {
 +        panelLayout.enableColourResizing()
++        panelLayout.enableCompactPaintPanels()
          for key in [panelLayoutKey()] + FloatingPanels.panels.map({ floatingKey(panel: $0) }) {
              if let kept = UserDefaults.standard.string(forKey: key) {
                  panelLayout.readKept(key: key, value: kept)
-@@ -56,6 +57,7 @@ extension CanvasModel {
+@@ -56,6 +58,7 @@ extension CanvasModel {
      func followLayout() {
          panelLayout.follow(plugins: PluginsModel.shared.store)
          layoutLook = panelLayout.look()
@@ -4606,7 +5730,7 @@ index 2a414a2..39fe7eb 100644
          // (Collapse to edge turned on or off: the bars know at once, not only once they are told again)
          barLayout.setCollapsing(on: layoutLook.collapse)
          // the bars back where they always are as no plugin lets them move: no handles
-@@ -65,7 +67,7 @@ extension CanvasModel {
+@@ -65,7 +68,7 @@ extension CanvasModel {
          barChanges += 1
          applyFitInsets()
          // the colour panel kept floating comes back where it was
@@ -4615,7 +5739,7 @@ index 2a414a2..39fe7eb 100644
              floatingColorsAt = .zero
          }
          layoutChanged()
-@@ -78,7 +80,7 @@ extension CanvasModel {
+@@ -78,7 +81,7 @@ extension CanvasModel {
          let insets = panelLayout.canvasInsets()
          let px = Float(pixels)
          session.setRoomInsets(left: insets.left * px, top: insets.top * px, right: insets.right * px, bottom: insets.bottom * px)
@@ -4624,7 +5748,7 @@ index 2a414a2..39fe7eb 100644
              floatingColorsAt = CGPoint(x: CGFloat(shown.x), y: CGFloat(shown.y))
          }
      }
-@@ -98,10 +100,28 @@ extension CanvasModel {
+@@ -98,10 +101,28 @@ extension CanvasModel {
      /// bars be moved; else none: where it always is.
      func barMoved(_ bar: LayoutBar) -> BarPlace? {
          _ = barChanges
@@ -4654,7 +5778,7 @@ index 2a414a2..39fe7eb 100644
      /// Which sides of `bar` lie against the window's edges where it shows now, as it is dragged too:
      /// square there, round elsewhere.
      func barTouching(_ bar: LayoutBar) -> BarSides? {
-@@ -204,6 +224,7 @@ extension CanvasModel {
+@@ -204,6 +225,7 @@ extension CanvasModel {
          let (w, h) = (Float(size.width), Float(size.height))
          let landscape = size.width >= size.height
          barLayout.setWindow(width: w, height: h, snap: max(layoutLook.snap, 16))
@@ -4662,7 +5786,28 @@ index 2a414a2..39fe7eb 100644
          barLayout.setCollapsing(on: layoutLook.collapse)
          // the top bar's halves as big as it shows: laid out at its own points across the window
          let kb = key.topBar
-@@ -505,8 +526,7 @@ extension CanvasModel {
+@@ -464,6 +486,20 @@ extension CanvasModel {
+         layoutChanged()
+     }
+ 
++    func setPaintPanelCompact(_ piece: LayoutPiece, _ compact: Bool) {
++        if panelLayout.setPaintPanelCompact(piece: piece, compact: compact) {
++            keepLayout()
++            layoutChanged()
++        }
++    }
++
++    func openCompactPanel(_ panel: FloatingPanel, at: CGPoint) {
++        let piece = self.piece(panel)
++        guard panelLayout.openAt(piece: piece, x: Float(at.x), y: Float(at.y), grab: Float(floatingGrabY)) != nil else { return }
++        setPaintPanelCompact(piece, true)
++        closePanels()
++    }
++
+     /// The panels `piece`'s window holds as tabs, the first holding its place; none while alone.
+     func tabsOf(_ piece: LayoutPiece) -> [LayoutPiece] {
+         _ = layoutChanges
+@@ -505,8 +541,7 @@ extension CanvasModel {
          barLayout.setBar(bar: .belt, own: own, length: length, thickness: thickness)
          _ = barChanges
          let place = barLayout.shown(bar: .belt) ?? own
@@ -4672,7 +5817,7 @@ index 2a414a2..39fe7eb 100644
          return place
      }
  
-@@ -566,10 +586,6 @@ extension CanvasModel {
+@@ -566,10 +601,6 @@ extension CanvasModel {
      /// The colour panel's grabber dragged out to `at` (interface points), the window's grabber
      /// `grab` under it.
      func undockColours(at: CGPoint, grab: CGPoint) {
@@ -4683,7 +5828,7 @@ index 2a414a2..39fe7eb 100644
          if panelLayout.holding() != .colours {
              _ = panelLayout.openAt(piece: .colours, x: Float(at.x), y: Float(at.y), grab: Float(grab.y))
          } else {
-@@ -579,12 +595,8 @@ extension CanvasModel {
+@@ -579,12 +610,8 @@ extension CanvasModel {
      }
  
      /// The floating colour panel dragged by its grabber, `by` all told since it was pressed
@@ -4698,7 +5843,7 @@ index 2a414a2..39fe7eb 100644
          if panelLayout.holding() != .colours {
              _ = panelLayout.hold(piece: .colours, sizing: false, x: 0, y: 0)
          }
-@@ -594,7 +606,7 @@ extension CanvasModel {
+@@ -594,7 +621,7 @@ extension CanvasModel {
  
      /// The colour panel's grabber let go: kept where it is.
      func letGoColours() {
@@ -4707,7 +5852,7 @@ index 2a414a2..39fe7eb 100644
              keepLayout()
          }
          layoutChanged()
-@@ -610,11 +622,9 @@ extension CanvasModel {
+@@ -610,11 +637,9 @@ extension CanvasModel {
      /// The floating colour panel closed: kept closed where it was, while the layout keeps it.
      func closeColours() {
          floatingColorsAt = nil
@@ -4722,7 +5867,7 @@ index 2a414a2..39fe7eb 100644
      }
  }
  
-@@ -713,6 +723,7 @@ struct EditLayoutHandles: View {
+@@ -713,6 +738,7 @@ struct EditLayoutHandles: View {
      /// The named layouts: each chosen, renamed or deleted from its own menu, and Save Layout.
      private var layouts: some View {
          Menu {
@@ -5097,5 +6242,44 @@ index 0000000..879b340
 +        .overlay {
 +            if invalid { RoundedRectangle(cornerRadius: 7).strokeBorder(Color.red, lineWidth: 1).allowsHitTesting(false) }
 +        }
++    }
++}
+diff --git a/ios/tests/LayerListMetricsTests.swift b/ios/tests/LayerListMetricsTests.swift
+new file mode 100644
+index 0000000..e180db3
+--- /dev/null
++++ b/ios/tests/LayerListMetricsTests.swift
+@@ -0,0 +1,33 @@
++import Foundation
++
++/// Run with swiftc ios/ProCraft/LayerListMetrics.swift ios/tests/LayerListMetricsTests.swift -o /tmp/layer-layout && /tmp/layer-layout
++@main
++struct LayerListMetricsTests {
++    static func main() {
++        let original = LayerListMetrics()
++        precondition(original.thumbnail == 93 && original.margin == 12 && original.nameFont == 17)
++        precondition(original.rowHeight == 69 && original.fxWidth == 34 && original.buttonWidth == 44)
++        precondition(original.leading(depth: 1) == 21 && original.buttonShift == 8)
++        for width: CGFloat in [160, 200, 255, 319, 320, 384, 576] {
++            for height: CGFloat in [120, 180, 240, 520] {
++                let shellZoom = min(1.3, sqrt(max(width, 320) / 384)) * min(1, width / 320, height / 240)
++                let innerWidth = width / shellZoom
++                let m = LayerListMetrics(width: innerWidth, shownSize: CGSize(width: width, height: height))
++                let availableForName = innerWidth - 2 * m.margin - (m.thumbnail + 4) - 16
++                    - m.fxWidth - 2 * m.buttonWidth - m.end - 22
++                    - m.leading(depth: 40, clipped: true, inset: 21, cube: true) - m.nameLead - 6
++                precondition(availableForName >= 51.9)
++                let list = height / shellZoom - 44 - m.headerHeight
++                precondition(list > m.rowHeight, "even a wide, short window needs a complete scrollable row")
++                let edge = LayerListMetrics.scrollEdge(listHeight: list * shellZoom, scale: shellZoom)
++                precondition(edge * 2 < list * shellZoom)
++                if width == 160 && height == 120 {
++                    precondition(list > m.rowHeight * 2)
++                    precondition(m.fxWidth * shellZoom >= 21 && m.buttonWidth * shellZoom >= 21)
++                    precondition(m.nameFont * shellZoom >= 10)
++                }
++            }
++        }
++        print("Layer layouts fit default, narrow, short and minimum windows, preserve target separation and scrolling.")
 +    }
 +}
