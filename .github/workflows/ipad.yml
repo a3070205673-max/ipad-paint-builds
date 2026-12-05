@@ -168,8 +168,16 @@ jobs:
           icc = Path(os.environ["PROCRAFT_CMYK"]).read_bytes()
           doc.image_resources[Resource.ICC_PROFILE] = ImageResource(key=Resource.ICC_PROFILE, data=icc)
           doc.save(os.environ["PRINT_TEST_PSD"])
+          large = PSDImage.new("CMYK", ink.size)
+          large._record.header.version = 2
+          large.create_pixel_layer(ink, name="Ink swatches")
+          large.image_resources[Resource.ICC_PROFILE] = ImageResource(key=Resource.ICC_PROFILE, data=icc)
+          large.save(os.environ["RUNNER_TEMP"] + "/print.psb")
           PY
           cargo test --locked -p procraft-core --test preserved_psd native_print_style_from_editor -- --exact --ignored --nocapture
+          export PROCRAFT_PSB_SOURCE="$RUNNER_TEMP/print.psb" PROCRAFT_PSB_RETURN="$RUNNER_TEMP/return.psb"
+          export PROCRAFT_PSB_LAYER="Ink swatches" PROCRAFT_PSB_X=4 PROCRAFT_PSB_Y=4
+          cargo test --locked -p procraft-engine --test large_document_return -- --ignored --nocapture
           "$py" - <<'PY'
           import os
           from psd_tools import PSDImage
@@ -179,6 +187,14 @@ jobs:
           assert a[0]._channels.tobytes() == b[0]._channels.tobytes()
           effects = list(b[0].effects)
           assert len(effects) == 1 and type(effects[0]).__name__ == "ColorOverlay" and effects[0].opacity == 57
+          a,b = (PSDImage.open(os.environ[key]) for key in ("PROCRAFT_PSB_SOURCE","PROCRAFT_PSB_RETURN"))
+          assert a._record.header.version == b._record.header.version == 2
+          assert a.image_resources.get_data(Resource.ICC_PROFILE) == b.image_resources.get_data(Resource.ICC_PROFILE)
+          [effect] = list(b[0].effects)
+          assert type(effect).__name__ == "ColorOverlay" and effect.enabled and effect.opacity == 57
+          for left,right in zip(a[0]._channels, b[0]._channels, strict=True):
+              p,q = [ch.get_data(a.width,a.height,8,2) for ch in (left,right)]
+              assert all(x==y for i,(x,y) in enumerate(zip(p,q,strict=True)) if i!=4*a.width+4)
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -215,7 +231,7 @@ jobs:
           "$RUNNER_TEMP/layer-layout"
       - name: Build and verify the Chinese resources
         run: |
-          BUILD=806 bash ios/build-ipa.sh
+          BUILD=807 bash ios/build-ipa.sh
           python3 - <<'PY'
           import glob, plistlib, zipfile
           [ipa] = glob.glob("dist/*-ipados-unsigned.ipa")

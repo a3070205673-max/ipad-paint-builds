@@ -377,10 +377,10 @@ index 2a583da..bc302ad 100644
          }
          let fit = Fit::new(&bundle, st.doc.width(), st.doc.height());
 diff --git a/crates/core/src/layers.rs b/crates/core/src/layers.rs
-index c0d9c44..9e6a313 100644
+index c0d9c44..0fa2195 100644
 --- a/crates/core/src/layers.rs
 +++ b/crates/core/src/layers.rs
-@@ -1,12 +1,110 @@
+@@ -1,12 +1,149 @@
  //! Layers: the list the layers panel shows and every change to it, each one undoable. A slider
  //! drag (opacity, background colour) is one undo step from where it began to `done`.
  
@@ -397,6 +397,10 @@ index c0d9c44..9e6a313 100644
 +    pub srgb: u32,
 +    pub percent: f64,
 +    pub enabled: bool,
++    #[uniffi(default = None)]
++    pub ink_percent: Option<Vec<f64>>,
++    #[uniffi(default = None)]
++    pub display_p3: Option<u32>,
 +}
 +
 +fn can_edit_overlay(doc: &Document, layer: &Layer) -> bool {
@@ -404,30 +408,38 @@ index c0d9c44..9e6a313 100644
 +}
 +
 +fn overlay_settings(doc: &Document, style: &ColorOverlay) -> OverlaySettings {
-+    OverlaySettings { srgb: doc.profile.convert_rgb(style.rgb, Profile::Srgb), percent: style.percent, enabled: style.enabled }
++    OverlaySettings { srgb: doc.profile.convert_rgb(style.rgb, Profile::Srgb), percent: style.percent,
++        enabled: style.enabled, ink_percent: style.ink_percent.map(|ink| ink.to_vec()),
++        display_p3: Some(doc.profile.convert_rgb(style.rgb, Profile::DisplayP3)) }
 +}
 +
 +fn overlay_from_picker(doc: &Document, id: LayerId, srgb: u32, percent: f64, enabled: bool) -> Option<ColorOverlay> {
 +    let layer = doc.layer(id)?;
 +    if !can_edit_overlay(doc, layer) || !(0.0..=100.0).contains(&percent) || srgb > 0xffffff { return None; }
 +    // Changing opacity alone keeps the original wide-gamut colour at full precision.
-+    let rgb = layer.color_overlay.as_ref()
-+        .filter(|s| doc.profile.convert_rgb(s.rgb, Profile::Srgb) == srgb)
-+        .map_or_else(|| Profile::Srgb.convert_rgb(srgb, doc.profile), |s| s.rgb);
-+    Some(ColorOverlay { rgb, percent, enabled })
++    if let Some(style) = layer.color_overlay.as_ref().filter(|s| doc.profile.convert_rgb(s.rgb, Profile::Srgb) == srgb) {
++        return Some(ColorOverlay { percent, enabled, ..style.clone() });
++    }
++    Some(ColorOverlay { rgb: Profile::Srgb.convert_rgb(srgb, doc.profile), percent, enabled, ink_percent: None })
 +}
 +
 +#[derive(uniffi::Object)]
 +pub struct OverlayPress {
 +    press: std::sync::Arc<procraft_engine::psd::PrintPress>,
++    source_dir: Option<std::path::PathBuf>,
++    original: std::sync::OnceLock<std::collections::BTreeMap<u64, (u32, [f64; 4])>>,
 +}
 +
 +#[uniffi::export]
 +impl OverlayPress {
-+    pub fn percentages(&self, srgb: u32) -> Vec<f64> { self.press.ink_percent(srgb) }
++    pub fn percentages(&self, srgb: u32) -> Vec<f64> { self.press.ink_percent(srgb).to_vec() }
 +    pub fn srgb(&self, percentages: Vec<f64>) -> Option<u32> {
 +        let values: [f64; 4] = percentages.try_into().ok()?;
 +        values.iter().all(|v| (0.0..=100.).contains(v)).then(|| self.press.srgb_from_percent(values))
++    }
++    pub fn display_p3(&self, percentages: Vec<f64>) -> Option<u32> {
++        let values: [f64; 4] = percentages.try_into().ok()?;
++        values.iter().all(|v| (0.0..=100.).contains(v)).then(|| self.press.proof_p3(values))
 +    }
 +}
 +
@@ -437,17 +449,28 @@ index c0d9c44..9e6a313 100644
 +        use procraft_engine::psd::PrintPress;
 +        use std::sync::Arc;
 +        let native = self.shared.lock().doc.press();
-+        let press = match native {
-+            Some(icc) => Arc::new(PrintPress::new(&icc.bytes)?),
-+            None => PrintPress::from_psd(&std::path::Path::new(&dir).join("photoshop-source.psd"))?,
++        let (press, source_dir) = match native {
++            Some(icc) => (Arc::new(PrintPress::new(&icc.bytes)?), None),
++            None => (PrintPress::from_psd(&std::path::Path::new(&dir).join("photoshop-source.psd"))?, Some(dir.into())),
 +        };
-+        Some(Arc::new(OverlayPress { press }))
++        Some(Arc::new(OverlayPress { press, source_dir, original: Default::default() }))
++    }
++
++    /// An already-opened v805 artwork may still hold only the RGB cache. Return native inks only
++    /// when the current layer's saved RGB actually matches its source record's old preview.
++    pub fn original_overlay_ink(&self, press: std::sync::Arc<OverlayPress>, id: u64) -> Option<Vec<f64>> {
++        let rgb = self.shared.lock().doc.layer(LayerId(id))?.color_overlay.as_ref()?.rgb;
++        let dir = press.source_dir.as_deref()?;
++        let records = press.original.get_or_init(|| crate::project::original_overlay_inks(dir));
++        let (old, ink) = records.get(&id)?;
++        (*old == rgb).then(|| ink.to_vec())
 +    }
 +    pub fn color_overlay(&self, id: u64) -> Option<OverlaySettings> {
 +        let st = self.shared.lock();
 +        let layer = st.doc.layer(LayerId(id))?;
 +        can_edit_overlay(&st.doc, layer).then(|| layer.color_overlay.as_ref().map_or(
-+            OverlaySettings { srgb: 0, percent: 100., enabled: false }, |s| overlay_settings(&st.doc, s)))
++            OverlaySettings { srgb: 0, percent: 100., enabled: false, ink_percent: None, display_p3: None },
++            |s| overlay_settings(&st.doc, s)))
 +    }
 +    pub fn set_color_overlay(&self, id: u64, srgb: u32, percent: f64, enabled: bool) -> bool {
 +        let id = LayerId(id);
@@ -466,6 +489,22 @@ index c0d9c44..9e6a313 100644
 +        canvas.preview_overlay(id, style);
 +        self.shared.frame(&mut st);
 +        true
++    }
++
++    /// A print edit supplies actual separations, independently of any sRGB picker approximation.
++    pub fn preview_print_overlay(&self, id: u64, press: std::sync::Arc<OverlayPress>,
++        ink_percent: Vec<f64>, percent: f64, enabled: bool) -> Option<OverlaySettings> {
++        let inks: [f64; 4] = ink_percent.try_into().ok()?;
++        if !inks.into_iter().all(|v| (0.0..=100.0).contains(&v)) || !(0.0..=100.0).contains(&percent) { return None; }
++        let id = LayerId(id);
++        let mut st = self.shared.lock();
++        if !can_edit_overlay(&st.doc, st.doc.layer(id)?) { return None; }
++        let rgb = Profile::DisplayP3.convert_rgb(press.press.proof_p3(inks), st.doc.profile);
++        let style = ColorOverlay { rgb, ink_percent: Some(inks), percent, enabled };
++        let appearance = overlay_settings(&st.doc, &style);
++        st.canvas.as_mut()?.preview_overlay(id, style);
++        self.shared.frame(&mut st);
++        Some(appearance)
 +    }
 +
 +    pub fn finish_color_overlay(&self, id: u64, commit: bool) -> bool {
@@ -492,7 +531,7 @@ index c0d9c44..9e6a313 100644
  #[derive(Clone, Debug, PartialEq, uniffi::Record)]
  pub struct LayerInfo {
      pub id: u64,
-@@ -17,6 +115,12 @@ pub struct LayerInfo {
+@@ -17,6 +154,12 @@ pub struct LayerInfo {
      pub blend: u32,
      pub alpha_lock: bool,
      pub clipped: bool,
@@ -505,7 +544,7 @@ index c0d9c44..9e6a313 100644
      pub locked: bool,
      pub current: bool,
      /// Picked to act on together with the current layer.
-@@ -497,7 +601,7 @@ impl CanvasSession {
+@@ -497,7 +640,7 @@ impl CanvasSession {
          let all = |of: &dyn Fn(&Document) -> usize| count(docs.iter().map(|d| of(d)).sum());
          let kind = |k: LayerKind| all(&|d| d.layers().iter().filter(|l| l.kind == k).count());
          LayerStats {
@@ -514,7 +553,7 @@ index c0d9c44..9e6a313 100644
              used: all(&|d| d.pixel_layer_ids().count()),
              assisted: all(&|d| d.layers().iter().filter(|l| l.assisted).count()),
              clipping: all(&|d| d.layers().iter().filter(|l| l.clipped).count()),
-@@ -534,6 +638,9 @@ impl CanvasSession {
+@@ -534,6 +677,9 @@ impl CanvasSession {
                  blend: l.blend.id(),
                  alpha_lock: l.alpha_lock,
                  clipped: l.clipped,
@@ -524,7 +563,7 @@ index c0d9c44..9e6a313 100644
                  // a plugin's layer its plugin can't take strokes on (off, say) shows locked
                  locked: st.doc.is_locked(l.id) || st.plugin_layer_off(l.id),
                  current: l.id == current,
-@@ -596,10 +703,7 @@ impl CanvasSession {
+@@ -596,10 +742,7 @@ impl CanvasSession {
      /// "Frame N" ("Page N") by the frames there are with it. With a layer inside a group current,
      /// it goes above that group's frame, at the top level, not into the group.
      pub fn add_frame(&self) -> u64 {
@@ -536,7 +575,7 @@ index c0d9c44..9e6a313 100644
              let pages = d.animation.as_ref().is_some_and(|a| a.pages);
              // the frame the current layer is drawn in: its outermost group, or itself
              let mut frame = d.current();
-@@ -681,7 +785,7 @@ impl CanvasSession {
+@@ -681,7 +824,7 @@ impl CanvasSession {
          let before = st.doc.clone();
          let mut trial = st.doc.clone();
          let Some(pairs) = trial.duplicate_chosen() else { return false };
@@ -545,7 +584,7 @@ index c0d9c44..9e6a313 100644
              return false;
          }
          st.doc = trial;
-@@ -755,8 +859,7 @@ impl CanvasSession {
+@@ -755,8 +898,7 @@ impl CanvasSession {
  
      /// Gives paint layer `id` a mask (white: showing all of it), made current; returns its id.
      pub fn add_mask(&self, id: u64) -> Option<u64> {
@@ -555,7 +594,7 @@ index c0d9c44..9e6a313 100644
          let mut guard = self.shared.lock();
          let st = &mut *guard;
          let white = vec![255u8; st.doc.width() as usize * st.doc.height() as usize * 4];
-@@ -1408,7 +1511,7 @@ impl CanvasSession {
+@@ -1408,7 +1550,7 @@ impl CanvasSession {
                  })
                  .count()
          });
@@ -564,7 +603,7 @@ index c0d9c44..9e6a313 100644
              return None;
          }
          let (copy, pairs) = st.doc.duplicate(LayerId(id))?;
-@@ -1546,10 +1649,17 @@ impl CanvasSession {
+@@ -1546,10 +1688,17 @@ impl CanvasSession {
      /// An undoable change to the document, called `name` by undo and redo; `f` returns `Some`
      /// when it changed something (and must leave the document alone otherwise).
      pub(crate) fn change<T>(&self, name: &str, f: impl FnOnce(&mut Document) -> Option<T>) -> Option<T> {
@@ -582,7 +621,7 @@ index c0d9c44..9e6a313 100644
          let before = st.doc.clone();
          let out = f(&mut st.doc)?;
          if let Some(canvas) = st.canvas.as_mut() {
-@@ -1602,6 +1712,21 @@ impl CanvasSession {
+@@ -1602,6 +1751,21 @@ impl CanvasSession {
  }
  
  impl crate::State {
@@ -604,7 +643,7 @@ index c0d9c44..9e6a313 100644
      /// The layers an edit of what is chosen works on (a transform, Liquify): with several chosen
      /// or a group current, every paint layer chosen or in a chosen group; else the current layer.
      /// Only those that can change: unlocked, shown, and not drawn from data (`also` lets one of
-@@ -1758,7 +1883,7 @@ impl CanvasSession {
+@@ -1758,7 +1922,7 @@ impl CanvasSession {
      /// plugin: for the core's own work that makes one (a picture of a model, a selection copied to a
      /// layer, a plugin's own).
      pub(crate) fn add_layer_quietly(&self) -> u64 {
@@ -921,18 +960,19 @@ index 0fd0e13..371380b 100644
              .unwrap_or(0);
          if id != 0 {
 diff --git a/crates/core/src/project.rs b/crates/core/src/project.rs
-index 1e26bae..dbd24f7 100644
+index 1e26bae..da9bb7d 100644
 --- a/crates/core/src/project.rs
 +++ b/crates/core/src/project.rs
-@@ -19,6 +19,7 @@ use procraft_engine::document::{BlendMode, Document, LayerId, LayerKind};
+@@ -19,6 +19,8 @@ use procraft_engine::document::{BlendMode, Document, LayerId, LayerKind};
  use procraft_engine::formats::{self, PsdKind, PsdLayer};
  
  use crate::{CanvasSession, MobileError};
 +mod preserved_psd;
++pub(crate) use preserved_psd::original_overlay_inks;
  
  /// The gallery thumbnail's longest side, pixels.
  pub const THUMBNAIL_SIDE: u32 = 512;
-@@ -3226,6 +3227,8 @@ pub fn import_pages(
+@@ -3226,6 +3228,8 @@ pub fn import_pages(
              assisted: false,
              plugin: None,
              filter: None,
@@ -941,7 +981,7 @@ index 1e26bae..dbd24f7 100644
              marks: Default::default(),
          });
      }
-@@ -3332,14 +3335,25 @@ const PACKAGE_PREVIEW: &str = "QuickLook/Thumbnail.png";
+@@ -3332,14 +3336,25 @@ const PACKAGE_PREVIEW: &str = "QuickLook/Thumbnail.png";
  #[uniffi::export]
  pub fn import_psd(path: String, dir: String, name: String) -> PsdOutcome {
      use procraft_engine::psd::{self, FileSource, PsdError};
@@ -969,7 +1009,7 @@ index 1e26bae..dbd24f7 100644
          Ok(a) => a,
          Err(PsdError::TooManyLayers(most)) => {
              return PsdOutcome::TooManyLayers { most: u32::try_from(most).unwrap_or(u32::MAX) };
-@@ -3361,7 +3375,6 @@ pub fn import_psd(path: String, dir: String, name: String) -> PsdOutcome {
+@@ -3361,7 +3376,6 @@ pub fn import_psd(path: String, dir: String, name: String) -> PsdOutcome {
          art.document.layers().len()
      );
      // the folder isn't an artwork until it is whole (taken away if the app stops meanwhile)
@@ -977,7 +1017,7 @@ index 1e26bae..dbd24f7 100644
      match write_psd_artwork(&art, Path::new(&dir), name) {
          Ok(()) => {
              importing.done();
-@@ -3410,6 +3423,7 @@ fn write_psd_artwork<S: procraft_engine::psd::Source + ?Sized>(
+@@ -3410,6 +3424,7 @@ fn write_psd_artwork<S: procraft_engine::psd::Source + ?Sized>(
      // the document last, its layers the files just written
      let name = if name.trim().is_empty() { "Untitled Artwork".to_owned() } else { name };
      let session = CanvasSession::with_document(art.document.clone(), name, Vec::new());
@@ -987,10 +1027,10 @@ index 1e26bae..dbd24f7 100644
  }
 diff --git a/crates/core/src/project/preserved_psd.rs b/crates/core/src/project/preserved_psd.rs
 new file mode 100644
-index 0000000..13ede71
+index 0000000..ae1dfbd
 --- /dev/null
 +++ b/crates/core/src/project/preserved_psd.rs
-@@ -0,0 +1,170 @@
+@@ -0,0 +1,182 @@
 +use super::*;
 +use procraft_engine::psd::{FileSource, PsdArtwork, Source, preserve};
 +use std::collections::{BTreeMap, BTreeSet};
@@ -1007,6 +1047,18 @@ index 0000000..13ede71
 +    records: BTreeMap<u64, Option<usize>>,
 +    present: BTreeSet<u64>,
 +    salvaged: bool,
++}
++
++pub(crate) fn original_overlay_inks(dir: &Path) -> BTreeMap<u64, (u32, [f64; 4])> {
++    // Only the index map is needed here, not the baseline document and its other layer data.
++    #[derive(serde::Deserialize)]
++    struct Index { records: BTreeMap<u64, Option<usize>> }
++    let index = fs::File::open(dir.join(BASE).join("index.json")).ok()
++        .and_then(|file| serde_json::from_reader::<_, Index>(std::io::BufReader::new(file)).ok());
++    let Some(index) = index else { return BTreeMap::new() };
++    let Some(by_record) = procraft_engine::psd::PrintPress::source_overlay_inks(&dir.join("photoshop-source.psd"))
++        else { return BTreeMap::new() };
++    index.records.into_iter().filter_map(|(id, record)| Some((id, *by_record.get(&record?)?))).collect()
 +}
 +
 +pub(super) fn remember<S: Source + ?Sized>(art: &PsdArtwork<'_, S>, dir: &Path) -> Result<(), MobileError> {
@@ -1594,6 +1646,66 @@ index 0000000..9758633
 +    drop(reopened);
 +    fs::remove_dir_all(project).unwrap();
 +}
+diff --git a/crates/core/tests/print_editor_return.rs b/crates/core/tests/print_editor_return.rs
+new file mode 100644
+index 0000000..78b62f2
+--- /dev/null
++++ b/crates/core/tests/print_editor_return.rs
+@@ -0,0 +1,54 @@
++//! Local Photoshop interoperability fixture, fit to the size of the original canvas.
++use procraft_core::{CanvasSession, PenSample, PointerKind, PsdOutcome, import_psd, keep_device, set_layer_budget, set_resident_budget};
++use procraft_gpu::Gpu;
++use std::{env, fs, path::PathBuf};
++
++#[test]
++#[ignore = "requires a local 8-bit print document and a GPU"]
++fn print_brushstroke_and_live_overlay_survive_reopening() {
++    let source = env::var("PROCRAFT_PSB_SOURCE").unwrap();
++    let target_name = env::var("PROCRAFT_PSB_LAYER").unwrap();
++    let x: f32 = env::var("PROCRAFT_PSB_X").unwrap().parse().unwrap();
++    let y: f32 = env::var("PROCRAFT_PSB_Y").unwrap().parse().unwrap();
++    let dest = PathBuf::from(env::var_os("PROCRAFT_EDITOR_RUN").unwrap());
++    fs::create_dir(&dest).unwrap(); // never overwrite a previous test or an existing project
++    let project = dest.join("project").to_str().unwrap().to_owned();
++    let gpu = Gpu::headless().unwrap();
++    keep_device(&gpu);
++    set_layer_budget(8 << 30);
++    set_resident_budget(768 << 20);
++    eprintln!("Importing the local test copy");
++    assert_eq!(import_psd(source, project.clone(), "Local Photoshop return test".into()), PsdOutcome::Imported);
++    let session = CanvasSession::open(project.clone()).unwrap();
++    session.use_gpu(gpu.clone());
++    assert!(session.canvas_made());
++    let target = session.layers().into_iter().find(|l| l.name == target_name).unwrap();
++    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(dest.join("project/artwork.json")).unwrap()).unwrap();
++    let doc = &manifest["document"];
++    session.resize_window(doc["width"].as_u64().unwrap() as u32, doc["height"].as_u64().unwrap() as u32);
++    session.fit_view();
++    assert!(session.select_layer(target.id));
++    eprintln!("Painting on the original raster layer through stylus input");
++    session.set_color(0.2, 0.42, 0.82);
++    session.set_brush_size(0.06);
++    session.set_brush_opacity(1.0);
++    let sample = |delta: f32| PenSample { x: x + delta, y, pressure: 1.0, tilt: 0., orientation: 0., time_ms: 500. + f64::from(delta), roll: 0. };
++    session.stroke_begin(PointerKind::Stylus, vec![sample(0.)]);
++    session.stroke_add(vec![sample(7.), sample(14.)]);
++    session.stroke_end(vec![sample(21.)]);
++    let press = session.overlay_press(project.clone()).unwrap();
++    let inks = press.percentages(0xb36a92);
++    let shown = session.preview_print_overlay(target.id, press, inks.clone(), 57., true).unwrap();
++    assert!(session.finish_color_overlay(target.id, true));
++    session.save(project.clone()).unwrap();
++    drop(session);
++    eprintln!("Reopening saved project, rendering its proof and writing Photoshop's records");
++    let session = CanvasSession::open(project.clone()).unwrap();
++    session.use_gpu(gpu);
++    assert!(session.canvas_made());
++    let reopened = session.color_overlay(target.id).unwrap();
++    assert_eq!(reopened, shown);
++    session.export_png(dest.join("procraft-render.png").to_str().unwrap().to_owned()).unwrap();
++    session.export_original_psd(project, dest.join("editor-return.psb").to_str().unwrap().to_owned()).unwrap();
++    eprintln!("Saved native overlay shown={shown:?}, inks={inks:?}");
++}
 diff --git a/crates/core/tests/sparse_editing.rs b/crates/core/tests/sparse_editing.rs
 new file mode 100644
 index 0000000..220d397
@@ -1662,10 +1774,10 @@ index f0dd594..9b6f805 100644
  serde_json = { workspace = true }
  miniz_oxide = { workspace = true }
 diff --git a/crates/engine/src/document.rs b/crates/engine/src/document.rs
-index 41a2aa3..4aa9e18 100644
+index 41a2aa3..1fa26cf 100644
 --- a/crates/engine/src/document.rs
 +++ b/crates/engine/src/document.rs
-@@ -393,6 +393,14 @@ impl LayerText {
+@@ -393,6 +393,18 @@ impl LayerText {
      }
  }
  
@@ -1673,6 +1785,10 @@ index 41a2aa3..4aa9e18 100644
 +pub struct ColorOverlay {
 +    /// RGB in the canvas profile; opacity is independent of the layer's own opacity.
 +    pub rgb: u32,
++    /// Original or explicitly chosen Photoshop CMYC percentages. Different ink recipes can
++    /// produce the same display colour; the preview RGB cannot reconstruct these values.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub ink_percent: Option<[f64; 4]>,
 +    pub percent: f64,
 +    pub enabled: bool,
 +}
@@ -1680,7 +1796,7 @@ index 41a2aa3..4aa9e18 100644
  #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
  pub struct Layer {
      pub id: LayerId,
-@@ -436,6 +444,10 @@ pub struct Layer {
+@@ -436,6 +448,10 @@ pub struct Layer {
      /// a plugin's filter.
      #[serde(default, skip_serializing_if = "Option::is_none")]
      pub filter: Option<LayerFilter>,
@@ -1691,7 +1807,7 @@ index 41a2aa3..4aa9e18 100644
      /// Numbers plugins keep with the layer, each by the plugin's id (a colour label's, say): saved
      /// and undone with it, gone with it, and kept as they are while their plugin is off or gone.
      #[serde(default, deserialize_with = "or_default", skip_serializing_if = "BTreeMap::is_empty")]
-@@ -556,6 +568,8 @@ impl Layer {
+@@ -556,6 +572,8 @@ impl Layer {
              assisted: false,
              plugin: None,
              filter: None,
@@ -1700,7 +1816,7 @@ index 41a2aa3..4aa9e18 100644
              marks: BTreeMap::new(),
          }
      }
-@@ -624,6 +638,12 @@ static BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
+@@ -624,6 +642,12 @@ static BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
  /// layers list and each save grow slow for little use.
  pub const MOST_LAYERS: usize = 1000;
  
@@ -1713,7 +1829,7 @@ index 41a2aa3..4aa9e18 100644
  /// Layers' worth of the budget kept back for the canvas's own work (the composite, a stroke, a
  /// layer being changed), as the original keeps four.
  const LAYERS_KEPT_BACK: u64 = 4;
-@@ -1067,6 +1087,14 @@ impl Document {
+@@ -1067,6 +1091,14 @@ impl Document {
          self.layers.iter().find(|l| l.id == id)
      }
  
@@ -1819,7 +1935,7 @@ index e49fb26..cbdb9eb 100644
                  });
                  if let Some(m) = mask.string("UUID") {
 diff --git a/crates/engine/src/psd.rs b/crates/engine/src/psd.rs
-index c7166a4..ff752a4 100644
+index c7166a4..224d178 100644
 --- a/crates/engine/src/psd.rs
 +++ b/crates/engine/src/psd.rs
 @@ -15,6 +15,10 @@
@@ -2005,6 +2121,18 @@ index c7166a4..ff752a4 100644
              b"luni" if b.data.remaining() <= MOST_NAME => {
                  let data = b.data.bytes(b.data.remaining()).unwrap_or_default();
                  let mut d = Reader::new(&data);
+@@ -762,9 +835,9 @@ fn next_block<'s, S: Source + ?Sized>(c: &mut Cursor<'s, S>, big: bool) -> Optio
+     }
+     let key = c.array::<4>()?;
+     // in a PSB these keep eight-byte lengths
+-    const LONG: [&[u8; 4]; 13] = [
++    const LONG: &[&[u8; 4]] = &[
+         b"LMsk", b"Lr16", b"Lr32", b"Layr", b"Mt16", b"Mt32", b"Mtrn", b"Alph", b"FMsk", b"lnk2", b"FEid", b"FXid",
+-        b"PxSD",
++        b"PxSD", b"lnk3", b"lnkE", b"FELS", b"pths", b"extd", b"extn", b"cinf", b"artd",
+     ];
+     let n = if big && LONG.contains(&&key) { c.u64()? } else { u64::from(c.u32()?) };
+     let data = c.sub(n)?;
 @@ -790,15 +863,23 @@ impl<S: Source + ?Sized> Parsed<'_, S> {
          let (w, h) = f.canvas();
          let mut out = vec![0u8; w * h * 4];
@@ -2139,16 +2267,17 @@ index c7166a4..ff752a4 100644
          if on_canvas {
 diff --git a/crates/engine/src/psd/overlay.rs b/crates/engine/src/psd/overlay.rs
 new file mode 100644
-index 0000000..cecc23e
+index 0000000..7820edf
 --- /dev/null
 +++ b/crates/engine/src/psd/overlay.rs
-@@ -0,0 +1,268 @@
+@@ -0,0 +1,381 @@
 +//! Touch only the selected solid-fill descriptor. Sibling layer effects remain byte-for-byte original.
 +use super::{Format, Reader, text};
 +use crate::document::ColorOverlay;
 +use std::ops::Range;
 +
 +struct Field<'a> {
++    start: usize,
 +    key: &'a [u8],
 +    kind: &'a [u8],
 +    data: Range<usize>,
@@ -2174,11 +2303,12 @@ index 0000000..cecc23e
 +    let count = r.u32()?;
 +    let mut fields = Vec::new();
 +    for _ in 0..count {
++        let start = r.at;
 +        let key = text::id(&mut r)?;
 +        let kind = r.take(4)?;
-+        let start = r.at;
++        let value = r.at;
 +        text::skip_value(&mut r, kind)?;
-+        fields.push(Field { key, kind, data: start..r.at });
++        fields.push(Field { start, key, kind, data: value..r.at });
 +    }
 +    Some(Object { class, count_at, end: r.at, fields })
 +}
@@ -2220,24 +2350,25 @@ index 0000000..cecc23e
 +fn pack(rgb: [u8; 3]) -> u32 {
 +    u32::from_be_bytes([0, rgb[0], rgb[1], rgb[2]])
 +}
-+fn color(bytes: &[u8], obj: &Object<'_>, f: &Format) -> Option<u32> {
++const CMYK: [&[u8]; 4] = [b"Cyn ", b"Mgnt", b"Ylw ", b"Blck"];
++const RGB: [&[u8]; 3] = [b"Rd  ", b"Grn ", b"Bl  "];
++
++fn color(bytes: &[u8], obj: &Object<'_>, f: &Format) -> Option<(u32, Option<[f64; 4]>)> {
 +    let n = |key: &[u8]| number(bytes, obj.field(key)?);
 +    match obj.class {
 +        b"RGBC" => {
 +            let rgb = [n(b"Rd  ")?, n(b"Grn ")?, n(b"Bl  ")?].map(|v| v.round().clamp(0.0, 255.0) as u8);
 +            let c = pack(rgb);
-+            Some(if f.press.is_some() {
++            Some((if f.press.is_some() {
 +                crate::profile::Profile::Srgb.convert_rgb(c, crate::profile::Profile::DisplayP3)
 +            } else {
 +                c
-+            })
++            }, None))
 +        }
 +        b"CMYC" => {
-+            let inks = [n(b"Cyn ")?, n(b"Mgnt")?, n(b"Ylw ")?, n(b"Blck")?]
-+                .map(|v| 255 - (v.clamp(0., 100.) * 2.55).round() as u8);
-+            let mut out = [[0; 3]];
-+            f.press.as_ref()?.display(&[inks], &mut out);
-+            Some(pack(out[0]))
++            let inks = [n(CMYK[0])?, n(CMYK[1])?, n(CMYK[2])?, n(CMYK[3])?];
++            if inks.iter().any(|v| !(0.0..=100.0).contains(v)) { return None; }
++            Some((f.press.as_ref()?.proof_p3(inks), Some(inks)))
 +        }
 +        _ => None,
 +    }
@@ -2267,8 +2398,9 @@ index 0000000..cecc23e
 +    if !(0.0..=100.0).contains(&percent) {
 +        return None;
 +    }
++    let (rgb, ink_percent) = color(bytes, &object(bytes, clr.data.start)?, f)?;
 +    Some(Some(ColorOverlay {
-+        rgb: color(bytes, &object(bytes, clr.data.start)?, f)?,
++        rgb, ink_percent,
 +        percent,
 +        enabled: *bytes.get(enabled.data.start)? != 0,
 +    }))
@@ -2290,23 +2422,61 @@ index 0000000..cecc23e
 +    }
 +    out
 +}
-+fn clr(f: &Format, rgb: u32) -> Vec<u8> {
-+    let [_, r, g, b] = rgb.to_be_bytes();
-+    let (class, values): (&[u8], Vec<(&[u8], f64)>) = if let Some(press) = &f.press {
-+        let mut inks = [[0; 4]];
-+        press.separate(&[[r, g, b]], &mut inks);
-+        (
-+            b"CMYC",
-+            [b"Cyn ", b"Mgnt", b"Ylw ", b"Blck"]
-+                .into_iter()
-+                .zip(inks[0])
-+                .map(|(k, v)| (k.as_slice(), f64::from(255 - v) * 100. / 255.))
-+                .collect(),
-+        )
++fn channels(style: &ColorOverlay, f: &Format) -> (&'static [u8], Vec<(&'static [u8], f64)>) {
++    let [_, r, g, b] = style.rgb.to_be_bytes();
++    if let Some(press) = &f.press {
++        let inks = style.ink_percent.unwrap_or_else(|| {
++            // Legacy artworks whose edited style held only P3 use the original v805 separation.
++            let mut inks = [[0; 4]];
++            press.separate(&[[r, g, b]], &mut inks);
++            inks[0].map(|v| f64::from(255 - v) * 100. / 255.)
++        });
++        (b"CMYC", CMYK.into_iter().zip(inks).collect())
 +    } else {
-+        (b"RGBC", vec![(b"Rd  ", r.into()), (b"Grn ", g.into()), (b"Bl  ", b.into())])
-+    };
++        (b"RGBC", RGB.into_iter().zip([r, g, b].map(f64::from)).collect())
++    }
++}
++
++fn clr(f: &Format, style: &ColorOverlay) -> Vec<u8> {
++    let (class, values) = channels(style, f);
 +    obj(class, values.into_iter().map(|(k, v)| (k, b"doub".as_slice(), v.to_be_bytes().to_vec())).collect())
++}
++
++/// Retain descriptor names, unknown fields, numeric types and field order whenever possible.
++fn change_color(bytes: &[u8], style: &ColorOverlay, f: &Format) -> Option<Vec<u8>> {
++    let old = object(bytes, 0)?;
++    let (class, channels) = channels(style, f);
++    if old.class == class {
++        let mut result = bytes.to_vec();
++        for (key, value) in channels {
++            let field = old.field(key)?;
++            number(bytes, field)?;
++            result[field.data.end - 8..field.data.end].copy_from_slice(&value.to_be_bytes());
++        }
++        return Some(result);
++    }
++    let old_keys = if old.class == b"RGBC" { RGB.as_slice() } else { CMYK.as_slice() };
++    let kept: Vec<_> = old.fields.iter().filter(|field| !old_keys.contains(&field.key)).collect();
++    let mut result = bytes.get(..old.count_at)?.to_vec();
++    let class_at = result.len().checked_sub(4)?;
++    result[class_at..].copy_from_slice(class);
++    result.extend(((kept.len() + channels.len()) as u32).to_be_bytes());
++    for (key, value) in channels {
++        id(&mut result, key);
++        result.extend(b"doub");
++        result.extend(value.to_be_bytes());
++    }
++    for field in kept { result.extend(&bytes[field.start..field.data.end]); }
++    result.extend(&bytes[old.end..]);
++    Some(result)
++}
++
++/// Pre-807 projects only retained the colour from the original byte-channel display transform.
++pub(super) fn legacy_preview(press: &super::PrintPress, values: [f64; 4]) -> u32 {
++    let inks = values.map(|v| 255 - (v * 2.55).round() as u8);
++    let mut out = [[0; 3]];
++    press.display(&[inks], &mut out);
++    pack(out[0])
 +}
 +fn pc(n: f64) -> Vec<u8> {
 +    [b"#Prc".as_slice(), &n.to_be_bytes()].concat()
@@ -2323,7 +2493,7 @@ index 0000000..cecc23e
 +            (b"showInDialog", b"bool", vec![1]),
 +            (b"Md  ", b"enum", mode),
 +            (b"Opct", b"UntF", pc(style.percent)),
-+            (b"Clr ", b"Objc", clr(f, style.rgb)),
++            (b"Clr ", b"Objc", clr(f, style)),
 +        ],
 +    )
 +}
@@ -2349,8 +2519,16 @@ index 0000000..cecc23e
 +    if let Some(fx) = solid(bytes, &root)? {
 +        let original = read(bytes, f)??;
 +        let mut changes = Vec::new();
-+        if original.rgb != style.rgb {
-+            changes.push((fx.field(b"Clr ")?.data.clone(), clr(f, style.rgb)));
++        let color_changed = if style.ink_percent.is_some() {
++            original.ink_percent != style.ink_percent
++        } else {
++            original.rgb != style.rgb && !original.ink_percent.zip(f.press.as_deref())
++                .is_some_and(|(inks, press)| legacy_preview(press, inks) == style.rgb)
++        };
++        if color_changed {
++            let range = fx.field(b"Clr ")?.data.clone();
++            let next = change_color(bytes.get(range.clone())?, style, f)?;
++            changes.push((range, next));
 +        }
 +        if original.percent != style.percent {
 +            let p = fx.field(b"Opct")?;
@@ -2378,6 +2556,69 @@ index 0000000..cecc23e
 +mod tests {
 +    use super::*;
 +    #[test]
++    #[ignore = "uses a generated CMYK PSD embedding the test press profile"]
++    fn exact_print_overlay_and_opacity_only_roundtrip() {
++        use std::collections::{BTreeMap, BTreeSet};
++        use crate::profile::Profile;
++        let path = std::env::var("PRINT_807_PSD").unwrap();
++        let data = std::fs::read(path).unwrap();
++        let art = super::super::open(data.as_slice()).unwrap();
++        let target = art.document.layers().iter().find(|l| l.color_overlay.is_some()).unwrap();
++        let index = art.source_record(target.id).unwrap();
++        let f = &art.psd.format;
++        let press = f.press.as_ref().unwrap();
++        let saturated = 0x00ff00;
++        let saturated_inks = press.ink_percent(saturated);
++        assert_ne!(press.srgb_from_percent(saturated_inks), saturated, "an out-of-gamut sRGB green must be proofed");
++        let composite = art.flattened().unwrap();
++        for (name, inks) in [("black", [0., 0., 0., 100.]),
++            ("fractional", [1.2345, 12.3456, 23.4567, 34.5678]), ("green", saturated_inks)] {
++            let p3 = press.proof_p3(inks);
++            let style = ColorOverlay { rgb: p3, ink_percent: Some(inks), percent: 100., enabled: true };
++            let mut out = std::io::Cursor::new(Vec::new());
++            super::super::preserve::write(data.as_slice(), &mut out, &BTreeSet::new(), &BTreeMap::from([(index, style.clone())]),
++                &BTreeMap::new(), |_| panic!("unexpected pixel edit"), &composite).unwrap();
++            let bytes = out.into_inner();
++            let read = super::super::open(bytes.as_slice()).unwrap();
++            assert_eq!(read.document.layer(target.id).unwrap().color_overlay.as_ref(), Some(&style));
++            let shown = Profile::DisplayP3.convert_rgb(p3, Profile::Srgb);
++            eprintln!("{name} {inks:?} proof P3 #{p3:06x} sRGB #{shown:06x}");
++            if let Some(dir) = std::env::var_os("PRINT_807_OUTPUT_DIR") {
++                std::fs::write(std::path::Path::new(&dir).join(format!("807-{name}.psd")), bytes).unwrap();
++            }
++        }
++        let inks = [0., 0., 0., 45.4321];
++        let style = ColorOverlay { rgb: press.proof_p3(inks), ink_percent: Some(inks), percent: 31., enabled: true };
++        let mut descriptor = update(None, &style, f).unwrap();
++        // A future private colour field must survive editing individual known components.
++        let root_info = root(&descriptor).unwrap();
++        let fx = solid(&descriptor, &root_info).unwrap().unwrap();
++        let clr_at = fx.field(b"Clr ").unwrap().data.start;
++        let clr_info = object(&descriptor, clr_at).unwrap();
++        let (count_at, end) = (clr_info.count_at, clr_info.end);
++        descriptor[count_at..count_at + 4].copy_from_slice(&5u32.to_be_bytes());
++        let private = b"\0\0\0\0privlong\0\0\0\x61";
++        descriptor.splice(end..end, private.iter().copied());
++        let original = descriptor.clone();
++        let existing = read(&original, f).unwrap().unwrap();
++        assert_eq!(existing, style);
++        let alpha_only = ColorOverlay { percent: 57., ..existing.clone() };
++        let edited = update(Some(&original), &alpha_only, f).unwrap();
++        let amt = solid(&original, &root(&original).unwrap()).unwrap().unwrap().field(b"Opct").unwrap().data.end;
++        let mut want = original.clone();
++        want[amt-8..amt].copy_from_slice(&57f64.to_be_bytes());
++        assert_eq!(edited, want);
++        let legacy_alpha = ColorOverlay { rgb: legacy_preview(press, inks), ink_percent: None, ..alpha_only };
++        assert_eq!(update(Some(&original), &legacy_alpha, f).unwrap(), want);
++        // Two ink recipes below a display code value apart still edit the original doubles.
++        let almost = [0., 0., 0., 45.43211];
++        assert_eq!(press.proof_p3(inks), press.proof_p3(almost));
++        let similar = ColorOverlay { ink_percent: Some(almost), ..style };
++        let edited = update(Some(&original), &similar, f).unwrap();
++        assert_eq!(read(&edited, f).unwrap().unwrap(), similar);
++        assert!(edited.windows(private.len()).any(|w| w == private));
++    }
++    #[test]
 +    fn photoshop_resaved_normal_overlay_preserves_a_second_effect() {
 +        let f = super::super::Format {
 +            width: 1,
@@ -2388,7 +2629,7 @@ index 0000000..cecc23e
 +            big: false,
 +            press: None,
 +        };
-+        let initial = ColorOverlay { rgb: 0xa63355, percent: 31.0, enabled: true };
++        let initial = ColorOverlay { rgb: 0xa63355, ink_percent: None, percent: 31.0, enabled: true };
 +        let mut effect = fresh(&initial, &f);
 +        let at = effect.windows(8).position(|b| b == b"\0\0\0\0Nrml").unwrap();
 +        let mut string_id = vec![];
@@ -2413,10 +2654,10 @@ index 0000000..cecc23e
 +}
 diff --git a/crates/engine/src/psd/preserve.rs b/crates/engine/src/psd/preserve.rs
 new file mode 100644
-index 0000000..0b134bd
+index 0000000..6f4ac68
 --- /dev/null
 +++ b/crates/engine/src/psd/preserve.rs
-@@ -0,0 +1,619 @@
+@@ -0,0 +1,650 @@
 +//! Save pixel edits into a copy of the original Photoshop layer records.
 +use super::*;
 +use std::collections::{BTreeMap, BTreeSet};
@@ -2451,6 +2692,25 @@ index 0000000..0b134bd
 +fn set_u32(out: &mut (impl Write + Seek), at: u64, value: u64) -> io::Result<()> {
 +    out.seek(SeekFrom::Start(at))?;
 +    out.write_all(&u32::try_from(value).map_err(|_| invalid("PSD section exceeds 4 GiB"))?.to_be_bytes())
++}
++
++fn set_length(out: &mut (impl Write + Seek), at: u64, value: u64, big: bool) -> io::Result<()> {
++    if !big { return set_u32(out, at, value); }
++    out.seek(SeekFrom::Start(at))?;
++    out.write_all(&value.to_be_bytes())
++}
++
++fn channel_length_position(record: u64, index: usize, big: bool) -> u64 {
++    record + 20 + index as u64 * if big { 10 } else { 6 }
++}
++
++fn append_row_length(table: &mut Vec<u8>, n: usize, big: bool) -> io::Result<()> {
++    if big {
++        table.extend_from_slice(&u32::try_from(n).map_err(|_| invalid("PSB row too wide"))?.to_be_bytes());
++    } else {
++        table.extend_from_slice(&u16::try_from(n).map_err(|_| invalid("PSD row too wide"))?.to_be_bytes());
++    }
++    Ok(())
 +}
 +
 +impl<S: Source + ?Sized> PsdArtwork<'_, S> {
@@ -2503,16 +2763,17 @@ index 0000000..0b134bd
 +    }
 +    let head = head(src).map_err(|_| invalid("PSD header"))?;
 +    let f = &head.format;
-+    if f.big || !(f.colour == Colour::Rgb || f.press.is_some()) || f.sample != 1 {
++    if !(f.colour == Colour::Rgb || f.press.is_some()) || f.sample != 1 {
 +        return Err(invalid("当前支持 8 位 RGB 或嵌有印刷 ICC 的 8 位 CMYK PSD。"));
 +    }
 +    let (start, end) = head.section;
-+    if end != head.flat || start < 4 {
++    let section_length_width = if f.big { 8 } else { 4 };
++    if end != head.flat || start < section_length_width {
 +        return Err(invalid("PSD layer section"));
 +    }
 +    let mut section = Cursor::new(src, start, end);
-+    let size = section.u32().ok_or_else(|| invalid("PSD layer info"))?;
-+    let mut info = section.sub(u64::from(size)).ok_or_else(|| invalid("PSD layer info size"))?;
++    let size = section.len(f.big).ok_or_else(|| invalid("PSD layer info"))?;
++    let mut info = section.sub(size).ok_or_else(|| invalid("PSD layer info size"))?;
 +    let count = info.i16().ok_or_else(|| invalid("PSD layer count"))?;
 +    info.at -= 2;
 +    let info_end = info.end;
@@ -2534,17 +2795,18 @@ index 0000000..0b134bd
 +        let global = section.u32().ok_or_else(|| invalid("PSD global mask"))?;
 +        section.skip(global.into()).ok_or_else(|| invalid("PSD global mask bounds"))?;
 +        while section.remaining() > 3 {
-+            let block = next_block(&mut section, false).ok_or_else(|| invalid("PSD global tagged block"))?;
++            let block = next_block(&mut section, f.big).ok_or_else(|| invalid("PSD global tagged block"))?;
 +            if matches!(&block.key, b"Layr" | b"Lr16" | b"Lr32") {
 +                return Err(invalid("PSD has alternate layer data"));
 +            }
 +        }
 +    }
 +    let data_at = records.iter().flat_map(|r| &r.channels).next().ok_or_else(|| invalid("PSD channels"))?.at;
-+    if picture_changed { write_resources(src, out, start - 4)?; } else { copy_range(src, out, 0, start - 4)?; }
++    let resources_end = start - section_length_width;
++    if picture_changed { write_resources(src, out, resources_end)?; } else { copy_range(src, out, 0, resources_end)?; }
 +    let new_section_size_at = out.stream_position()?;
-+    copy_range(src, out, start - 4, records[0].start)?;
-+    let new_start = new_section_size_at + 4;
++    copy_range(src, out, resources_end, records[0].start)?;
++    let new_start = new_section_size_at + section_length_width;
 +    let mut record_positions = Vec::with_capacity(records.len());
 +    for (i,record) in records.iter().enumerate() {
 +        record_positions.push(out.stream_position()?);
@@ -2561,15 +2823,27 @@ index 0000000..0b134bd
 +    let mut old_end = data_at;
 +    let mut dirty = vec![false; if picture_changed && f.press.is_some() { f.width as usize * f.height as usize } else { 0 }];
 +    for (index, record) in records.iter().enumerate() {
-+        if styles.contains_key(&index) && !dirty.is_empty() {
-+            if let Some(win)=record.rect.on_canvas(f) {
-+                for y in win.y0..win.y1 {dirty[y*f.width as usize+win.x0..y*f.width as usize+win.x1].fill(true);}
++        if styles.contains_key(&index) && !dirty.is_empty() && !record.hidden && record.opacity != 0 {
++            if let Some(win) = record.rect.on_canvas(f) {
++                // A colour overlay cannot affect a transparent part of a layer's bounding box.
++                // Keep the original merged ink values there, including artwork from other layers.
++                let alpha = record.channel(-1).map(|ch| channel_window(src, ch, record.rect, win, f, false, 255));
++                for y in win.y0..win.y1 {
++                    let start = y * f.width as usize + win.x0;
++                    let row = &mut dirty[start..start + win.width()];
++                    if let Some(alpha) = &alpha {
++                        let offset = (y - win.y0) * win.width();
++                        for (d, a) in row.iter_mut().zip(&alpha[offset..offset + win.width()]) { *d |= *a != 0; }
++                    } else {
++                        row.fill(true);
++                    }
++                }
 +            }
 +        }
 +        for (n, ch) in record.channels.iter().enumerate() {
-+            let mut declared = [0u8; 4];
-+            if !src.read_at(record.start + 20 + 6 * n as u64, &mut declared)
-+                || ch.len != u64::from(u32::from_be_bytes(declared))
++            let length_at = channel_length_position(record.start, n, f.big);
++            let mut fields = Cursor::new(src, length_at, data_at);
++            if fields.len(f.big) != Some(ch.len)
 +                || ch.at != old_end
 +                || ch.len < 2
 +            {
@@ -2591,15 +2865,15 @@ index 0000000..0b134bd
 +    if old_end > info_end || info_end - old_end > 3 {
 +        return Err(invalid("Unexpected PSD layer padding"));
 +    }
-+    let mut new_info = out.stream_position()? - (new_start + 4);
++    let mut new_info = out.stream_position()? - (new_start + section_length_width);
 +    if new_info % 2 == 1 {
 +        out.write_all(&[0])?;
 +        new_info += 1;
 +    }
 +    copy_range(src, out, info_end, end)?;
 +    let merged_at = out.stream_position()?;
-+    set_u32(out, new_section_size_at, merged_at - new_start)?;
-+    set_u32(out, new_start, new_info)?;
++    set_length(out, new_section_size_at, merged_at - new_start, f.big)?;
++    set_length(out, new_start, new_info, f.big)?;
 +    out.seek(SeekFrom::Start(merged_at))?;
 +    if !picture_changed {
 +        copy_range(src, out, head.flat, src.size())
@@ -2619,7 +2893,7 @@ index 0000000..0b134bd
 +) -> io::Result<()> {
 +    let bad = || invalid("PSD 图层的附加记录不完整，无法写回。");
 +    let mut c = Cursor::new(src, record.start, end);
-+    let prefix = 18 + 6 * record.channels.len() as u64 + 12;
++    let prefix = 18 + (if f.big { 10 } else { 6 }) * record.channels.len() as u64 + 12;
 +    c.skip(prefix).ok_or_else(bad)?;
 +    let size = c.u32().ok_or_else(bad)?;
 +    let mut extra = c.sub(size.into()).ok_or_else(bad)?;
@@ -2643,7 +2917,7 @@ index 0000000..0b134bd
 +    let mut copied = extra.at;
 +    let mut named = false;
 +    let mut styled = false;
-+    while let Some(mut block) = next_block(&mut extra, false) {
++    while let Some(mut block) = next_block(&mut extra, f.big) {
 +        let data_at = block.data.at;
 +        let n = block.data.remaining();
 +        let replace = match (&block.key, &encoded, style) {
@@ -2790,7 +3064,7 @@ index 0000000..0b134bd
 +    let mut old_planes = Vec::new();
 +    for id in [0, 1, 2, -1] {
 +        old_planes.push(match record.channel(id) {
-+            Some(ch) => decode(src, ch, original.width(), original.height())?,
++            Some(ch) => decode(src, ch, original.width(), original.height(), f.big)?,
 +            None => vec![255; original.width() * original.height()],
 +        });
 +    }
@@ -2839,7 +3113,7 @@ index 0000000..0b134bd
 +            out.write_all(&miniz_oxide::deflate::compress_to_vec_zlib(&plane, 3))?;
 +        }
 +        end = out.stream_position()?;
-+        set_u32(out, at + 20 + 6 * n as u64, end - start)?;
++        set_length(out, channel_length_position(at, n, f.big), end - start, f.big)?;
 +        out.seek(SeekFrom::Start(end))?;
 +    }
 +    Ok(())
@@ -2854,7 +3128,7 @@ index 0000000..0b134bd
 +    let mut planes = Vec::new();
 +    for id in [0, 1, 2, 3, -1] {
 +        planes.push(match record.channel(id) {
-+            Some(ch) => decode(src, ch, old.width(), old.height())?,
++            Some(ch) => decode(src, ch, old.width(), old.height(), f.big)?,
 +            None if id == -1 => vec![255; n],
 +            None => return Err(invalid("缺少原始四色通道。")),
 +        });
@@ -2909,7 +3183,7 @@ index 0000000..0b134bd
 +            }
 +        }
 +        end = out.stream_position()?;
-+        set_u32(out,at+20+6*i as u64,end-begin)?;
++        set_length(out, channel_length_position(at, i, f.big), end-begin, f.big)?;
 +        out.seek(SeekFrom::Start(end))?;
 +    }
 +    Ok(())
@@ -2921,11 +3195,10 @@ index 0000000..0b134bd
 +) -> io::Result<()> {
 +    let (w,h) = head.format.canvas();
 +    let count = usize::from(head.channels);
-+    let mut lengths = vec![0u16;h*count];
++    let mut lengths = vec![0usize;h*count];
 +    let mut packed = vec![Vec::new();count];
 +    let mut inks = vec![[255;4];w];
 +    let mut colors = vec![[0;3];w];
-+    let mut valid = true;
 +    let all = merged_samples(src,head.flat,&head.format,head.channels,true,|y,_,original| {
 +        let changed = &dirty[y*w..(y+1)*w];
 +        let row = rgba[y*w*4..(y+1)*w*4].as_chunks::<4>().0;
@@ -2939,20 +3212,20 @@ index 0000000..0b134bd
 +                if d { samples[i] = if c==4 { row[i][3] } else { inks[i][c] }; }
 +            }
 +            let bytes = crate::formats::packbits(&samples);
-+            if let Ok(len)=u16::try_from(bytes.len()) {
-+                lengths[c*h+y] = len;
-+                packed[c].extend_from_slice(&bytes);
-+            } else { valid=false; }
++            lengths[c*h+y] = bytes.len();
++            packed[c].extend_from_slice(&bytes);
 +        }
 +    });
-+    if !all || !valid { return Err(invalid("无法完整读取原稿的四色合成预览。")); }
++    if !all { return Err(invalid("无法完整读取原稿的四色合成预览。")); }
 +    out.write_all(&1u16.to_be_bytes())?;
-+    for len in lengths { out.write_all(&len.to_be_bytes())?; }
++    let mut table = Vec::with_capacity(lengths.len() * if head.format.big { 4 } else { 2 });
++    for len in lengths { append_row_length(&mut table, len, head.format.big)?; }
++    out.write_all(&table)?;
 +    for plane in packed { out.write_all(&plane)?; }
 +    Ok(())
 +}
 +
-+fn decode(src: &(impl Source + ?Sized), ch: &Channel, w: usize, h: usize) -> io::Result<Vec<u8>> {
++fn decode(src: &(impl Source + ?Sized), ch: &Channel, w: usize, h: usize, big: bool) -> io::Result<Vec<u8>> {
 +    let mut c = Cursor::new(src, ch.at, ch.at + ch.len);
 +    let n = w * h;
 +    let compression = c.u16().ok_or_else(|| invalid("PSD compression"))?;
@@ -2960,11 +3233,11 @@ index 0000000..0b134bd
 +    match compression {
 +        0 if c.remaining() == n as u64 => c.bytes(n as u64).ok_or_else(bad),
 +        1 => {
-+            let sizes: Vec<_> = (0..h).map(|_| c.u16().ok_or_else(bad)).collect::<io::Result<_>>()?;
++            let sizes: Vec<_> = (0..h).map(|_| next_count(&mut c, big).ok_or_else(bad)).collect::<io::Result<_>>()?;
 +            let mut out = Vec::with_capacity(n);
 +            for size in sizes {
 +                let end = out.len() + w;
-+                let data = c.slice(size.into()).ok_or_else(bad)?;
++                let data = c.slice(usize::try_from(size).map_err(|_| bad())?).ok_or_else(bad)?;
 +                let mut i = 0;
 +                while i < data.len() {
 +                    let code = data[i] as i8;
@@ -3018,15 +3291,14 @@ index 0000000..0b134bd
 +    let (w, h) = f.canvas();
 +    out.write_all(&1u16.to_be_bytes())?;
 +    let at = out.stream_position()?;
-+    let mut sizes = Vec::with_capacity(h * usize::from(channels) * 2);
-+    out.write_all(&vec![0; h * usize::from(channels) * 2])?;
++    let table_size = h * usize::from(channels) * if f.big { 4 } else { 2 };
++    let mut sizes = Vec::with_capacity(table_size);
++    out.write_all(&vec![0; table_size])?;
 +    for channel in 0..usize::from(channels) {
 +        for row in rgba.chunks_exact(w * 4) {
 +            let samples: Vec<_> = row.chunks_exact(4).map(|p| p[channel]).collect();
 +            let packed = crate::formats::packbits(&samples);
-+            sizes.extend_from_slice(
-+                &u16::try_from(packed.len()).map_err(|_| invalid("PSD row too wide"))?.to_be_bytes(),
-+            );
++            append_row_length(&mut sizes, packed.len(), f.big)?;
 +            out.write_all(&packed)?;
 +        }
 +    }
@@ -3038,10 +3310,10 @@ index 0000000..0b134bd
 +}
 diff --git a/crates/engine/src/psd/press.rs b/crates/engine/src/psd/press.rs
 new file mode 100644
-index 0000000..facad04
+index 0000000..0e144b1
 --- /dev/null
 +++ b/crates/engine/src/psd/press.rs
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,81 @@
 +use lcms2::{DisallowCache, Flags, Intent, PixelFormat, Profile, ThreadContext, Transform};
 +use std::sync::Mutex;
 +
@@ -3049,6 +3321,8 @@ index 0000000..facad04
 +pub struct Press {
 +    display: Transform<[u8; 4], [u8; 3], ThreadContext, DisallowCache>,
 +    separate: Transform<[u8; 3], [u8; 4], ThreadContext, DisallowCache>,
++    proof_solid: Transform<[f64; 4], [u8; 3], ThreadContext, DisallowCache>,
++    separate_solid: Transform<[u8; 3], [f64; 4], ThreadContext, DisallowCache>,
 +    // The LCMS allocator that owns both transforms must outlive them.
 +    _context: Mutex<ThreadContext>,
 +}
@@ -3069,7 +3343,11 @@ index 0000000..facad04
 +        let separate =
 +            Transform::new_flags_context(&ctx, &p3, PixelFormat::RGB_8, &inks, PixelFormat::CMYK_8_REV, intent, flags)
 +                .ok()?;
-+        Some(Self { display, separate, _context: Mutex::new(ctx) })
++        let proof_solid =
++            Transform::new_flags_context(&ctx, &inks, PixelFormat::CMYK_DBL, &p3, PixelFormat::RGB_8, intent, flags).ok()?;
++        let separate_solid =
++            Transform::new_flags_context(&ctx, &p3, PixelFormat::RGB_8, &inks, PixelFormat::CMYK_DBL, intent, flags).ok()?;
++        Some(Self { display, separate, proof_solid, separate_solid, _context: Mutex::new(ctx) })
 +    }
 +
 +    pub(super) fn display(&self, input: &[[u8; 4]], out: &mut [[u8; 3]]) {
@@ -3085,25 +3363,40 @@ index 0000000..facad04
 +        super::head(&src).ok()?.format.press
 +    }
 +
-+    pub fn ink_percent(&self, srgb: u32) -> Vec<f64> {
++    /// Legacy artwork caches only held the 8-bit preview. Recover an original ink recipe by
++    /// PSD record without decoding any artwork pixels.
++    pub fn source_overlay_inks(path: &std::path::Path) -> Option<std::collections::BTreeMap<usize, (u32, [f64; 4])>> {
++        let source = super::FileSource::open(path).ok()?;
++        let parsed = super::parse(&source).ok()?;
++        let press = parsed.format.press.as_deref()?;
++        Some(parsed.records.iter().enumerate().filter_map(|(index, record)| {
++            let ink = record.overlay.as_ref()?.ink_percent?;
++            Some((index, (super::overlay::legacy_preview(press, ink), ink)))
++        }).collect())
++    }
++
++    pub fn ink_percent(&self, srgb: u32) -> [f64; 4] {
 +        use crate::profile::Profile;
 +        let [_, r, g, b] = Profile::Srgb.convert_rgb(srgb, Profile::DisplayP3).to_be_bytes();
-+        let mut row = [[0; 4]];
-+        self.separate(&[[r, g, b]], &mut row);
-+        row[0].iter().map(|&v| f64::from(255 - v) * 100. / 255.).collect()
++        let mut row = [[0.; 4]];
++        self.separate_solid.transform_pixels(&[[r, g, b]], &mut row);
++        row[0].map(|v| v.clamp(0., 100.))
++    }
++
++    pub fn proof_p3(&self, values: [f64; 4]) -> u32 {
++        let mut row = [[0; 3]];
++        self.proof_solid.transform_pixels(&[values], &mut row);
++        let [r, g, b] = row[0];
++        u32::from_be_bytes([0, r, g, b])
 +    }
 +
 +    pub fn srgb_from_percent(&self, values: [f64; 4]) -> u32 {
 +        use crate::profile::Profile;
-+        let inks = values.map(|v| 255 - (v.clamp(0., 100.) * 255. / 100.).round() as u8);
-+        let mut row = [[0; 3]];
-+        self.display(&[inks], &mut row);
-+        let [r, g, b] = row[0];
-+        Profile::DisplayP3.convert_rgb(u32::from_be_bytes([0, r, g, b]), Profile::Srgb)
++        Profile::DisplayP3.convert_rgb(self.proof_p3(values), Profile::Srgb)
 +    }
 +}
 diff --git a/crates/engine/src/psd/tests.rs b/crates/engine/src/psd/tests.rs
-index 1c22fd2..35c8f50 100644
+index 1c22fd2..aca09d4 100644
 --- a/crates/engine/src/psd/tests.rs
 +++ b/crates/engine/src/psd/tests.rs
 @@ -1,6 +1,70 @@
@@ -3155,8 +3448,8 @@ index 1c22fd2..35c8f50 100644
 +    let clip=art.source_record(target.id).unwrap();
 +    let base=art.source_record(new_fx.id).unwrap();
 +    let initial=target.color_overlay.clone().unwrap();
-+    let edit=crate::document::ColorOverlay{percent:62.,rgb:0x5386b1,..initial};
-+    let new=crate::document::ColorOverlay{enabled:true,percent:27.,rgb:0xb35890};
++    let edit=crate::document::ColorOverlay{percent:62.,rgb:0x5386b1,ink_percent:None,..initial};
++    let new=crate::document::ColorOverlay{enabled:true,percent:27.,rgb:0xb35890,ink_percent:None};
 +    let mut px=art.pixels(target.id).unwrap();
 +    let point=((260+9*600+50)*7087+200+15*407+55)*4;
 +    px[point..point+4].copy_from_slice(&[130,160,160,255]);
@@ -3289,6 +3582,50 @@ index 8a2ee9b..46e0fca 100644
      let n = r.u32()? as usize;
      r.take(if n == 0 { 4 } else { n })
  }
+diff --git a/crates/engine/tests/large_document_return.rs b/crates/engine/tests/large_document_return.rs
+new file mode 100644
+index 0000000..d942d0d
+--- /dev/null
++++ b/crates/engine/tests/large_document_return.rs
+@@ -0,0 +1,38 @@
++//! Exercise the preserving writer on an external, layered 8-bit PSB without checking artwork in.
++use procraft_engine::{document::{ColorOverlay, set_layer_budget}, profile::Profile, psd::{self, FileSource, preserve}};
++use std::{collections::{BTreeMap, BTreeSet}, env, fs::File, io::Read, path::Path};
++
++#[test]
++#[ignore = "takes a local color-managed Photoshop large document and a named test layer"]
++fn native_overlay_and_one_pixel_in_a_psb() {
++    let path = env::var("PROCRAFT_PSB_SOURCE").unwrap();
++    let target = env::var("PROCRAFT_PSB_LAYER").unwrap();
++    let x: usize = env::var("PROCRAFT_PSB_X").unwrap().parse().unwrap();
++    let y: usize = env::var("PROCRAFT_PSB_Y").unwrap().parse().unwrap();
++    let dest = env::var("PROCRAFT_PSB_RETURN").unwrap();
++    let mut header = [0; 6];
++    File::open(&path).unwrap().read_exact(&mut header).unwrap();
++    assert_eq!(&header, b"8BPS\x00\x02");
++    let source = FileSource::open(Path::new(&path)).unwrap();
++    set_layer_budget(8 << 30);
++    let art = psd::open_with_layer_cache(&source, 768 << 20).unwrap();
++    assert!(!art.salvaged);
++    let target = art.document.layers().iter().find(|l| l.name == target).unwrap();
++    let ix = art.source_record(target.id).unwrap();
++    let mut px = art.pixels(target.id).unwrap();
++    let w = art.document.width() as usize;
++    let i = (y * w + x) * 4;
++    assert_eq!(px[i + 3], 255);
++    let stroke = [24, 98, 164, 255];
++    assert_ne!(&px[i..i + 4], stroke);
++    px[i..i + 4].copy_from_slice(&stroke);
++    let mut merged = art.flattened().unwrap();
++    merged[i..i + 4].copy_from_slice(&stroke);
++    let style = ColorOverlay {
++        rgb: Profile::Srgb.convert_rgb(0xb36a92, art.document.profile),
++        ink_percent: None, percent: 57.0, enabled: true
++    };
++    let out = File::create_new(dest).unwrap();
++    preserve::write(&source, &mut std::io::BufWriter::new(out), &BTreeSet::from([ix]),
++                    &BTreeMap::from([(ix, style)]), &BTreeMap::new(), |_| Ok(std::mem::take(&mut px)), &merged).unwrap();
++}
 diff --git a/crates/gpu/src/canvas.rs b/crates/gpu/src/canvas.rs
 index 4efaa63..ea9584b 100644
 --- a/crates/gpu/src/canvas.rs
@@ -3483,10 +3820,10 @@ index a10eb34..704ef69 100644
          // screen, premultiplied: black leaves the layer as it is
          c = vec4<f32>(mix(c.rgb, c.rgb + lu.tint.rgb * (vec3<f32>(c.a) - c.rgb), lu.tint.a), c.a);
 diff --git a/crates/gpu/tests/canvas.rs b/crates/gpu/tests/canvas.rs
-index 8ebde6b..129cbec 100644
+index 8ebde6b..9b74edc 100644
 --- a/crates/gpu/tests/canvas.rs
 +++ b/crates/gpu/tests/canvas.rs
-@@ -7068,6 +7068,38 @@ fn within(a: [u8; 4], b: [u8; 4], by: u8) -> bool {
+@@ -7068,6 +7068,74 @@ fn within(a: [u8; 4], b: [u8; 4], by: u8) -> bool {
      a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= by)
  }
  
@@ -3512,7 +3849,7 @@ index 8ebde6b..129cbec 100644
 +    };
 +    assert_eq!(shown(&mut canvas, &mut doc), [255, 0, 0, 255]);
 +    for (color, expected) in [(0x00ff00, [0, 255, 0, 255]), (0x0000ff, [0, 0, 255, 255])] {
-+        canvas.preview_overlay(layer, ColorOverlay { rgb: color, percent: 100., enabled: true });
++        canvas.preview_overlay(layer, ColorOverlay { rgb: color, ink_percent: None, percent: 100., enabled: true });
 +        assert_eq!(shown(&mut canvas, &mut doc), expected);
 +        canvas.render_finished(&gpu, &mut doc);
 +        assert_eq!(pixel(&canvas.read_composite(&gpu).unwrap(), side, 16, 16), [255, 0, 0, 255]);
@@ -3520,6 +3857,42 @@ index 8ebde6b..129cbec 100644
 +    }
 +    assert!(canvas.finish_overlay_preview(layer).is_some());
 +    assert_eq!(shown(&mut canvas, &mut doc), [255, 0, 0, 255]);
++}
++
++/// Record the actual GPU preview at six opaque patch centres for desktop Photoshop colour checks.
++#[test]
++#[ignore = "requires the synthetic tagged 600px CMYK swatch document and a GPU"]
++fn print_overlay_gpu_swatch_samples() {
++    use procraft_engine::psd::{FileSource, open};
++    let path = std::env::var("PRINT_807_GPU_PSD").unwrap();
++    let source = FileSource::open(std::path::Path::new(&path)).unwrap();
++    let art = open(&source).unwrap();
++    let mut doc = art.document.clone();
++    let layer = doc.layers().iter().find(|l| l.color_overlay.is_some()).unwrap().id;
++    assert_eq!(doc.width(), 600);
++    let original = doc.layer(layer).unwrap().color_overlay.clone().unwrap();
++    let gpu = Gpu::headless().expect("actual GPU required for this check");
++    let _check = NoErrors(&gpu);
++    let mut canvas = Canvas::new(&gpu, &doc).unwrap();
++    for id in art.layers_with_pixels() { canvas.upload_layer(&gpu, id, &art.pixels(id).unwrap()).unwrap(); }
++    let size = (doc.width(), doc.height());
++    let format = wgpu::TextureFormat::Rgba8Unorm;
++    let (target, view) = window_target(&gpu, size, format);
++    let to_screen = View::fit(size, size).to_screen();
++    for percent in [100., 57.] {
++        canvas.preview_overlay(layer, procraft_engine::document::ColorOverlay { percent, ..original.clone() });
++        canvas.render(&gpu, &mut doc, Some(shown_on(&view, format, size, to_screen, None)));
++        let pixels = read(&gpu, &target, size.0, size.1);
++        let mut samples = Vec::new();
++        for i in 0..6 {
++            let [r, g, b, a] = pixel(&pixels, size.0, 50 + 100*i, 60);
++            assert_eq!(a, 255);
++            let p3 = u32::from_be_bytes([0,r,g,b]);
++            if percent == 100. { assert_eq!(p3, original.rgb, "opaque effect on opaque swatch"); }
++            samples.push(format!("#{:06x}", Profile::DisplayP3.convert_rgb(p3, Profile::Srgb)));
++        }
++        eprintln!("GPU sRGB preview at {percent}%: {}", samples.join(", "));
++    }
 +}
 +
  /// Traced, the screen shows the layers but the current one faded toward the background by the
@@ -3968,7 +4341,7 @@ index b8952bf..7e22afd 100644
          return GlassMenu(overPanel: true) {
              // the Recent set holds no brushes of its own to add one to
 diff --git a/ios/ProCraft/CanvasActions.swift b/ios/ProCraft/CanvasActions.swift
-index 63f39eb..676b8db 100644
+index 63f39eb..2ff3fcf 100644
 --- a/ios/ProCraft/CanvasActions.swift
 +++ b/ios/ProCraft/CanvasActions.swift
 @@ -7,7 +7,7 @@ import UniformTypeIdentifiers
@@ -3988,18 +4361,22 @@ index 63f39eb..676b8db 100644
          exporting(failed: tr("The artwork couldn't be exported.")) { session in
              let dir = Sharing.exportsDir
              let base = exportFileName(name: session.name(), package: false)
-@@ -191,6 +192,10 @@ extension CanvasModel {
+@@ -191,6 +192,14 @@ extension CanvasModel {
              }
              do {
                  switch kind {
 +                case .originalPsd:
-+                    let url = file("-edited.psd")
++                    let source = URL(fileURLWithPath: artworkDir).appendingPathComponent("photoshop-source.psd")
++                    let handle = try FileHandle(forReadingFrom: source)
++                    defer { try? handle.close() }
++                    let header = try handle.read(upToCount: 6)
++                    let url = file(header == Data([0x38, 0x42, 0x50, 0x53, 0, 2]) ? "-edited.psb" : "-edited.psd")
 +                    try session.exportOriginalPsd(dir: artworkDir, path: url.path)
 +                    return [url]
                  case .psd:
                      try session.exportPsd(path: file(".psd").path)
                      return [file(".psd")]
-@@ -221,6 +226,9 @@ extension CanvasModel {
+@@ -221,6 +230,9 @@ extension CanvasModel {
              } catch {
                  // (the core's own line says the stage it got to)
                  AppLog.warn("ProCraft", "exporting \(kind): \(error)")
@@ -4010,10 +4387,10 @@ index 63f39eb..676b8db 100644
              }
          }
 diff --git a/ios/ProCraft/CanvasModel.swift b/ios/ProCraft/CanvasModel.swift
-index 68a4edb..b120361 100644
+index 68a4edb..b92ae31 100644
 --- a/ios/ProCraft/CanvasModel.swift
 +++ b/ios/ProCraft/CanvasModel.swift
-@@ -59,6 +59,36 @@ final class CanvasModel {
+@@ -59,6 +59,52 @@ final class CanvasModel {
      let session: CanvasSession
      /// The artwork's folder in the gallery.
      let dir: String
@@ -4028,9 +4405,25 @@ index 68a4edb..b120361 100644
 +        printPickerPress?.srgb(percentages: inkPercent)
 +    }
 +
-+    func previewColorOverlay(id: UInt64, srgb: UInt32, percent: Double, enabled: Bool) {
++    func originalOverlayInks(id: UInt64) -> [Double]? {
++        guard let press = printPickerPress else { return nil }
++        return session.originalOverlayInk(press: press, id: id)
++    }
++
++    func overlayP3(inkPercent: [Double]) -> UInt32? {
++        printPickerPress?.displayP3(percentages: inkPercent)
++    }
++
++    func previewColorOverlay(id: UInt64, srgb: UInt32, percent: Double, enabled: Bool,
++                             inkPercent: [Double]?) {
++        if let inkPercent, let press = printPickerPress {
++            guard let actual = session.previewPrintOverlay(id: id, press: press, inkPercent: inkPercent,
++                                                          percent: percent, enabled: enabled) else { return }
++            previewOverlay = (id, actual)
++            return
++        }
 +        guard session.previewColorOverlay(id: id, srgb: srgb, percent: percent, enabled: enabled) else { return }
-+        previewOverlay = (id, OverlaySettings(srgb: srgb, percent: percent, enabled: enabled))
++        previewOverlay = (id, OverlaySettings(srgb: srgb, percent: percent, enabled: enabled, inkPercent: nil, displayP3: nil))
 +    }
 +
 +    func finishColorOverlay(id: UInt64, commit: Bool) {
@@ -4042,15 +4435,15 @@ index 68a4edb..b120361 100644
 +    func thumbnailOverlay(_ layer: LayerInfo) -> (color: Color, opacity: Double)? {
 +        let style = previewOverlay?.id == layer.id ? previewOverlay?.appearance : layer.overlayAppearance
 +        guard let style, style.enabled, style.percent > 0 else { return nil }
-+        let v = style.srgb
-+        return (Color(.sRGB, red: Double(v >> 16 & 255) / 255,
++        let v = style.displayP3 ?? style.srgb
++        return (Color(style.displayP3 == nil ? .sRGB : .displayP3, red: Double(v >> 16 & 255) / 255,
 +                      green: Double(v >> 8 & 255) / 255, blue: Double(v & 255) / 255),
 +                style.percent / 100)
 +    }
      /// Back to the gallery, the artwork kept.
      @ObservationIgnored var onClose: () -> Void = {}
      /// What follows leaving the artwork (a file brought in), once it is left: dropped if it stays.
-@@ -312,6 +342,8 @@ final class CanvasModel {
+@@ -312,6 +358,8 @@ final class CanvasModel {
      private(set) var thumbnails: [UInt64: UIImage] = [:]
      /// The pixels' version each thumbnail was read at: read again only once its layer's is new.
      @ObservationIgnored private var thumbnailVersions: [UInt64: UInt64] = [:]
@@ -4059,7 +4452,7 @@ index 68a4edb..b120361 100644
      /// The blend modes, for the letters on the layers' rows.
      @ObservationIgnored let blendModeList = blendModes()
  
-@@ -1213,13 +1245,17 @@ final class CanvasModel {
+@@ -1213,13 +1261,17 @@ final class CanvasModel {
  
      /// A picture the core made (premultiplied RGBA rows).
      static func image(_ t: ThumbnailImage) -> UIImage? {
@@ -4078,7 +4471,7 @@ index 68a4edb..b120361 100644
                    bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
                    provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
                ) else { return nil }
-@@ -2191,20 +2227,48 @@ final class CanvasModel {
+@@ -2191,20 +2243,48 @@ final class CanvasModel {
      /// Reads again the thumbnails of the layers whose pixels changed since theirs was read (or have
      /// none), off the main thread.
      func refreshThumbnails() {
@@ -5877,20 +6270,21 @@ index 2a414a2..a94e02c 100644
                  Menu(layout == chosen ? "\u{2713} \(layout)" : layout) {
 diff --git a/ios/ProCraft/PrintOverlayEditor.swift b/ios/ProCraft/PrintOverlayEditor.swift
 new file mode 100644
-index 0000000..879b340
+index 0000000..bf89d58
 --- /dev/null
 +++ b/ios/ProCraft/PrintOverlayEditor.swift
-@@ -0,0 +1,363 @@
+@@ -0,0 +1,387 @@
 +import SwiftUI
 +
-+/// An effect colour is stored in sRGB. Print percentages are an alternate input through the
-+/// document's own press profile; the swatches and the hex field always describe the effect.
++/// The saturation picker and hex entry use sRGB. In a print document the swatch and canvas
++/// show the colour of the actual ink recipe, which is retained separately from the picker.
 +struct PrintOverlayEditor: View {
 +    let model: CanvasModel
 +    let layer: UInt64
 +    @Environment(\.dismiss) private var dismiss
 +    @FocusState private var focused: String?
 +    @State private var original: UInt32
++    let originalP3: UInt32?
 +    @State private var draft: OverlayDraft
 +    @State private var hsb: OverlayHSB
 +    @State private var enableOnFirstEdit: Bool
@@ -5906,7 +6300,9 @@ index 0000000..879b340
 +        self.model = model
 +        self.layer = layer
 +        _original = State(initialValue: settings.srgb)
-+        _draft = State(initialValue: OverlayDraft(rgb: settings.srgb, percent: settings.percent, enabled: settings.enabled))
++        originalP3 = settings.displayP3
++        _draft = State(initialValue: OverlayDraft(rgb: settings.srgb, percent: settings.percent,
++                                                enabled: settings.enabled, inkPercent: settings.inkPercent))
 +        _hsb = State(initialValue: OverlayHSB(rgb: settings.srgb))
 +        let isNew = model.layers.first(where: { $0.id == layer })?.hasColorOverlay == false
 +        _enableOnFirstEdit = State(initialValue: isNew)
@@ -5952,8 +6348,9 @@ index 0000000..879b340
 +                        .frame(width: 34)
 +                        Spacer(minLength: 0)
 +                        VStack(spacing: 10) {
-+                            swatch("当前", draft.rgb)
-+                            swatch("原色", original)
++                            let proof = draft.inkPercent.flatMap { model.overlayP3(inkPercent: $0) }
++                            swatch("当前", draft.rgb, p3: proof ?? (draft.rgb == original ? originalP3 : nil))
++                            swatch("原色", original, p3: originalP3)
 +                        }
 +                        .frame(width: 56)
 +                    }
@@ -5967,7 +6364,7 @@ index 0000000..879b340
 +                    .onChange(of: channels) { _, mode in
 +                        finishInput()
 +                        focused = nil
-+                        if mode == .cmyk { inks = model.overlayInkValues(srgb: draft.rgb) }
++                        if mode == .cmyk { inks = draft.inkPercent ?? model.overlayInkValues(srgb: draft.rgb) }
 +                    }
 +                    channelInputs
 +                    HStack(spacing: 12) {
@@ -6019,8 +6416,12 @@ index 0000000..879b340
 +            if let old, inputStart?.field == old { finishInput() }
 +        }
 +        .onAppear {
-+            inks = model.overlayInkValues(srgb: draft.rgb)
-+            hasPress = inks?.count == 4
++            let separated = model.overlayInkValues(srgb: draft.rgb)
++            hasPress = separated?.count == 4
++            if hasPress, draft.inkPercent == nil, !enableOnFirstEdit {
++                draft.inkPercent = model.originalOverlayInks(id: layer)
++            }
++            inks = draft.inkPercent ?? separated
 +        }
 +        .onDisappear {
 +            if !closed {
@@ -6030,10 +6431,13 @@ index 0000000..879b340
 +        }
 +    }
 +
-+    private func swatch(_ name: String, _ value: UInt32) -> some View {
-+        VStack(spacing: 3) {
++    private func swatch(_ name: String, _ value: UInt32, p3: UInt32?) -> some View {
++        let c = p3 ?? value
++        let color = Color(p3 == nil ? .sRGB : .displayP3, red: Double(c >> 16 & 255) / 255,
++                          green: Double(c >> 8 & 255) / 255, blue: Double(c & 255) / 255)
++        return VStack(spacing: 3) {
 +            Text(verbatim: name).font(.caption)
-+            RoundedRectangle(cornerRadius: 8).fill(Color(argb: 0xFF00_0000 | value))
++            RoundedRectangle(cornerRadius: 8).fill(color)
 +                .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(Pc.swatchEdge, lineWidth: 1) }
 +                .frame(height: 45)
 +        }
@@ -6158,9 +6562,14 @@ index 0000000..879b340
 +    }
 +
 +    private func setEffectColor(_ value: UInt32, keepingInks: [Double]?) {
-+        if channels == .cmyk { inks = keepingInks ?? model.overlayInkValues(srgb: value) }
 +        var next = draft
 +        next.rgb = value
++        if let keepingInks {
++            next.inkPercent = keepingInks
++        } else if hasPress, value != draft.rgb {
++            next.inkPercent = model.overlayInkValues(srgb: value)
++        }
++        if channels == .cmyk { inks = next.inkPercent ?? model.overlayInkValues(srgb: value) }
 +        previewEdit(next)
 +    }
 +
@@ -6174,10 +6583,17 @@ index 0000000..879b340
 +    }
 +
 +    private func preview(_ next: OverlayDraft) {
-+        guard !closed, draft != next else { return }
-+        draft = next
++        var value = next
++        // A newly enabled style starts with the press's separation of the initial picker colour.
++        if value.inkPercent == nil, hasPress,
++           model.layers.first(where: { $0.id == layer })?.hasColorOverlay == false {
++            value.inkPercent = model.overlayInkValues(srgb: value.rgb)
++        }
++        guard !closed, draft != value else { return }
++        draft = value
 +        hasPreview = true
-+        model.previewColorOverlay(id: layer, srgb: next.rgb, percent: next.percent, enabled: next.enabled)
++        model.previewColorOverlay(id: layer, srgb: value.rgb, percent: value.percent, enabled: value.enabled,
++                                  inkPercent: value.inkPercent)
 +    }
 +
 +    private func finish(commit: Bool) {
@@ -6195,6 +6611,7 @@ index 0000000..879b340
 +    var rgb: UInt32
 +    var percent: Double
 +    var enabled: Bool
++    var inkPercent: [Double]?
 +}
 +
 +private struct OverlayInputStart {
