@@ -1376,145 +1376,277 @@ index c7166a4..3e156a4 100644
          if on_canvas {
 diff --git a/crates/engine/src/psd/overlay.rs b/crates/engine/src/psd/overlay.rs
 new file mode 100644
-index 0000000..eec0287
+index 0000000..cecc23e
 --- /dev/null
 +++ b/crates/engine/src/psd/overlay.rs
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,268 @@
 +//! Touch only the selected solid-fill descriptor. Sibling layer effects remain byte-for-byte original.
 +use super::{Format, Reader, text};
 +use crate::document::ColorOverlay;
 +use std::ops::Range;
 +
-+struct Field<'a> { key: &'a [u8], kind: &'a [u8], data: Range<usize> }
-+struct Object<'a> { class: &'a [u8], count_at: usize, end: usize, fields: Vec<Field<'a>> }
++struct Field<'a> {
++    key: &'a [u8],
++    kind: &'a [u8],
++    data: Range<usize>,
++}
++struct Object<'a> {
++    class: &'a [u8],
++    count_at: usize,
++    end: usize,
++    fields: Vec<Field<'a>>,
++}
 +impl<'a> Object<'a> {
-+    fn field(&self, key: &[u8]) -> Option<&Field<'a>> { self.fields.iter().find(|f| f.key==key) }
++    fn field(&self, key: &[u8]) -> Option<&Field<'a>> {
++        self.fields.iter().find(|f| f.key == key)
++    }
 +}
 +
 +fn object(bytes: &[u8], at: usize) -> Option<Object<'_>> {
-+    let mut r=Reader {bytes,at};
-+    let len=r.u32()? as usize;
++    let mut r = Reader { bytes, at };
++    let len = r.u32()? as usize;
 +    r.take(len.checked_mul(2)?)?;
-+    let class=text::id(&mut r)?;
-+    let count_at=r.at;
-+    let count=r.u32()?;
-+    let mut fields=Vec::new();
++    let class = text::id(&mut r)?;
++    let count_at = r.at;
++    let count = r.u32()?;
++    let mut fields = Vec::new();
 +    for _ in 0..count {
-+        let key=text::id(&mut r)?;
-+        let kind=r.take(4)?;
-+        let start=r.at;
-+        text::skip_value(&mut r,kind)?;
-+        fields.push(Field{key,kind,data:start..r.at});
++        let key = text::id(&mut r)?;
++        let kind = r.take(4)?;
++        let start = r.at;
++        text::skip_value(&mut r, kind)?;
++        fields.push(Field { key, kind, data: start..r.at });
 +    }
-+    Some(Object{class,count_at,end:r.at,fields})
++    Some(Object { class, count_at, end: r.at, fields })
 +}
 +
-+fn root(bytes:&[u8]) -> Option<Object<'_>> {
-+    if bytes.get(..8)? != [0,0,0,0,0,0,0,16] { return None; }
-+    let root=object(bytes,8)?;
-+    if root.field(b"masterFXSwitch").is_some_and(|f| bytes.get(f.data.start)==Some(&0)) { return None; }
++fn root(bytes: &[u8]) -> Option<Object<'_>> {
++    if bytes.get(..8)? != [0, 0, 0, 0, 0, 0, 0, 16] {
++        return None;
++    }
++    let root = object(bytes, 8)?;
++    if root.field(b"masterFXSwitch").is_some_and(|f| bytes.get(f.data.start) == Some(&0)) {
++        return None;
++    }
 +    Some(root)
 +}
 +
-+fn solid<'a>(bytes:&'a [u8], root:&Object<'a>) -> Option<Option<Object<'a>>> {
++fn solid<'a>(bytes: &'a [u8], root: &Object<'a>) -> Option<Option<Object<'a>>> {
 +    match (root.field(b"SoFi"), root.field(b"solidFillMulti")) {
-+        (Some(f),None) if f.kind==b"Objc" => Some(Some(object(bytes,f.data.start)?)),
-+        (None,Some(f)) if f.kind==b"VlLs" && bytes.get(f.data.start..f.data.start+8)?==b"\0\0\0\x01Objc" =>
-+            Some(Some(object(bytes,f.data.start+8)?)),
-+        (None,None) => Some(None),
++        (Some(f), None) if f.kind == b"Objc" => Some(Some(object(bytes, f.data.start)?)),
++        (None, Some(f)) if f.kind == b"VlLs" && bytes.get(f.data.start..f.data.start + 8)? == b"\0\0\0\x01Objc" => {
++            Some(Some(object(bytes, f.data.start + 8)?))
++        }
++        (None, None) => Some(None),
 +        _ => None,
 +    }
 +}
 +
-+fn number(bytes:&[u8], f:&Field<'_>)->Option<f64> {
-+    let slice=bytes.get(f.data.clone())?;
-+    let data=if f.kind==b"doub" {slice} else if f.kind==b"UntF" && slice.get(..4)?==b"#Prc" {slice.get(4..)?} else {return None};
-+    let v=f64::from_be_bytes(data.try_into().ok()?);
++fn number(bytes: &[u8], f: &Field<'_>) -> Option<f64> {
++    let slice = bytes.get(f.data.clone())?;
++    let data = if f.kind == b"doub" {
++        slice
++    } else if f.kind == b"UntF" && slice.get(..4)? == b"#Prc" {
++        slice.get(4..)?
++    } else {
++        return None;
++    };
++    let v = f64::from_be_bytes(data.try_into().ok()?);
 +    v.is_finite().then_some(v)
 +}
-+fn pack(rgb:[u8;3])->u32 { u32::from_be_bytes([0,rgb[0],rgb[1],rgb[2]]) }
-+fn color(bytes:&[u8],obj:&Object<'_>,f:&Format)->Option<u32> {
-+    let n=|key:&[u8]| number(bytes,obj.field(key)?);
++fn pack(rgb: [u8; 3]) -> u32 {
++    u32::from_be_bytes([0, rgb[0], rgb[1], rgb[2]])
++}
++fn color(bytes: &[u8], obj: &Object<'_>, f: &Format) -> Option<u32> {
++    let n = |key: &[u8]| number(bytes, obj.field(key)?);
 +    match obj.class {
 +        b"RGBC" => {
-+            let rgb=[n(b"Rd  ")?,n(b"Grn ")?,n(b"Bl  ")?].map(|v| v.round().clamp(0.0,255.0) as u8);
-+            let c=pack(rgb);
-+            Some(if f.press.is_some(){crate::profile::Profile::Srgb.convert_rgb(c,crate::profile::Profile::DisplayP3)} else {c})
++            let rgb = [n(b"Rd  ")?, n(b"Grn ")?, n(b"Bl  ")?].map(|v| v.round().clamp(0.0, 255.0) as u8);
++            let c = pack(rgb);
++            Some(if f.press.is_some() {
++                crate::profile::Profile::Srgb.convert_rgb(c, crate::profile::Profile::DisplayP3)
++            } else {
++                c
++            })
 +        }
 +        b"CMYC" => {
-+            let inks=[n(b"Cyn ")?,n(b"Mgnt")?,n(b"Ylw ")?,n(b"Blck")?].map(|v|255-(v.clamp(0.,100.)*2.55).round() as u8);
-+            let mut out=[[0;3]];
-+            f.press.as_ref()?.display(&[inks],&mut out);
++            let inks = [n(b"Cyn ")?, n(b"Mgnt")?, n(b"Ylw ")?, n(b"Blck")?]
++                .map(|v| 255 - (v.clamp(0., 100.) * 2.55).round() as u8);
++            let mut out = [[0; 3]];
++            f.press.as_ref()?.display(&[inks], &mut out);
 +            Some(pack(out[0]))
 +        }
-+        _=>None,
++        _ => None,
 +    }
 +}
 +
-+pub(super) fn read(bytes:&[u8],f:&Format)->Option<Option<ColorOverlay>> {
-+    let root=root(bytes)?;
-+    let Some(fx)=solid(bytes,&root)? else {return Some(None)};
-+    let mode=fx.field(b"Md  ")?;
-+    let mut r=Reader::new(bytes.get(mode.data.clone())?);
-+    if mode.kind!=b"enum" || text::id(&mut r)?!=b"BlnM" || text::id(&mut r)?!=b"Nrml" {return None}
-+    let clr=fx.field(b"Clr ")?;
-+    if clr.kind!=b"Objc" {return None}
-+    let enabled=fx.field(b"enab")?;
-+    if enabled.kind!=b"bool" {return None}
-+    let percent=number(bytes,fx.field(b"Opct")?)?;
-+    if !(0.0..=100.0).contains(&percent) {return None}
-+    Some(Some(ColorOverlay {rgb:color(bytes,&object(bytes,clr.data.start)?,f)?,percent,enabled:*bytes.get(enabled.data.start)?!=0}))
++pub(super) fn read(bytes: &[u8], f: &Format) -> Option<Option<ColorOverlay>> {
++    let root = root(bytes)?;
++    let Some(fx) = solid(bytes, &root)? else { return Some(None) };
++    let mode = fx.field(b"Md  ")?;
++    let mut r = Reader::new(bytes.get(mode.data.clone())?);
++    if mode.kind != b"enum" || text::id(&mut r)? != b"BlnM" {
++        return None;
++    }
++    // Photoshop may use a string ID on re-save, even for the same Normal blend.
++    if !matches!(text::id(&mut r)?, b"Nrml" | b"normal") {
++        return None;
++    }
++    let clr = fx.field(b"Clr ")?;
++    if clr.kind != b"Objc" {
++        return None;
++    }
++    let enabled = fx.field(b"enab")?;
++    if enabled.kind != b"bool" {
++        return None;
++    }
++    let percent = number(bytes, fx.field(b"Opct")?)?;
++    if !(0.0..=100.0).contains(&percent) {
++        return None;
++    }
++    Some(Some(ColorOverlay {
++        rgb: color(bytes, &object(bytes, clr.data.start)?, f)?,
++        percent,
++        enabled: *bytes.get(enabled.data.start)? != 0,
++    }))
 +}
 +
-+fn id(out:&mut Vec<u8>, key:&[u8]) {
-+    let n=if key.len()==4 {0} else {key.len() as u32};
-+    out.extend(n.to_be_bytes());out.extend(key);
++fn id(out: &mut Vec<u8>, key: &[u8]) {
++    let n = if key.len() == 4 { 0 } else { key.len() as u32 };
++    out.extend(n.to_be_bytes());
++    out.extend(key);
 +}
-+fn obj(class:&[u8], fields:Vec<(&[u8],&[u8],Vec<u8>)>)->Vec<u8> {
-+    let mut out=vec![0;4]; id(&mut out,class); out.extend((fields.len() as u32).to_be_bytes());
-+    for (key,kind,val) in fields {id(&mut out,key);out.extend(kind);out.extend(val);}
++fn obj(class: &[u8], fields: Vec<(&[u8], &[u8], Vec<u8>)>) -> Vec<u8> {
++    let mut out = vec![0; 4];
++    id(&mut out, class);
++    out.extend((fields.len() as u32).to_be_bytes());
++    for (key, kind, val) in fields {
++        id(&mut out, key);
++        out.extend(kind);
++        out.extend(val);
++    }
 +    out
 +}
-+fn clr(f:&Format,rgb:u32)->Vec<u8>{
-+    let [_,r,g,b]=rgb.to_be_bytes();
-+    let (class,values):(&[u8],Vec<(&[u8],f64)>)=if let Some(press)=&f.press {
-+        let mut inks=[[0;4]];press.separate(&[[r,g,b]],&mut inks);
-+        (b"CMYC",[b"Cyn ",b"Mgnt",b"Ylw ",b"Blck"].into_iter().zip(inks[0]).map(|(k,v)|(k.as_slice(),f64::from(255-v)*100./255.)).collect())
++fn clr(f: &Format, rgb: u32) -> Vec<u8> {
++    let [_, r, g, b] = rgb.to_be_bytes();
++    let (class, values): (&[u8], Vec<(&[u8], f64)>) = if let Some(press) = &f.press {
++        let mut inks = [[0; 4]];
++        press.separate(&[[r, g, b]], &mut inks);
++        (
++            b"CMYC",
++            [b"Cyn ", b"Mgnt", b"Ylw ", b"Blck"]
++                .into_iter()
++                .zip(inks[0])
++                .map(|(k, v)| (k.as_slice(), f64::from(255 - v) * 100. / 255.))
++                .collect(),
++        )
 +    } else {
-+        (b"RGBC",vec![(b"Rd  ",r.into()),(b"Grn ",g.into()),(b"Bl  ",b.into())])
++        (b"RGBC", vec![(b"Rd  ", r.into()), (b"Grn ", g.into()), (b"Bl  ", b.into())])
 +    };
-+    obj(class,values.into_iter().map(|(k,v)|(k,b"doub".as_slice(),v.to_be_bytes().to_vec())).collect())
++    obj(class, values.into_iter().map(|(k, v)| (k, b"doub".as_slice(), v.to_be_bytes().to_vec())).collect())
 +}
-+fn pc(n:f64)->Vec<u8> { [b"#Prc".as_slice(),&n.to_be_bytes()].concat() }
-+fn fresh(style:&ColorOverlay,f:&Format)->Vec<u8>{
-+    let mut mode=vec![];id(&mut mode,b"BlnM");id(&mut mode,b"Nrml");
-+    obj(b"SoFi",vec![(b"enab",b"bool",vec![style.enabled as u8]),(b"present",b"bool",vec![1]),
-+        (b"showInDialog",b"bool",vec![1]),(b"Md  ",b"enum",mode),(b"Opct",b"UntF",pc(style.percent)),
-+        (b"Clr ",b"Objc",clr(f,style.rgb))])
++fn pc(n: f64) -> Vec<u8> {
++    [b"#Prc".as_slice(), &n.to_be_bytes()].concat()
 +}
-+pub(super) fn update(old:Option<&[u8]>, style:&ColorOverlay,f:&Format)->Option<Vec<u8>> {
-+    let Some(bytes)=old else {
-+        return Some([vec![0,0,0,0,0,0,0,16],obj(b"Lefx",vec![(b"masterFXSwitch",b"bool",vec![1]),
-+            (b"Scl ",b"UntF",pc(100.)),(b"SoFi",b"Objc",fresh(style,f))])].concat());
++fn fresh(style: &ColorOverlay, f: &Format) -> Vec<u8> {
++    let mut mode = vec![];
++    id(&mut mode, b"BlnM");
++    id(&mut mode, b"Nrml");
++    obj(
++        b"SoFi",
++        vec![
++            (b"enab", b"bool", vec![style.enabled as u8]),
++            (b"present", b"bool", vec![1]),
++            (b"showInDialog", b"bool", vec![1]),
++            (b"Md  ", b"enum", mode),
++            (b"Opct", b"UntF", pc(style.percent)),
++            (b"Clr ", b"Objc", clr(f, style.rgb)),
++        ],
++    )
++}
++pub(super) fn update(old: Option<&[u8]>, style: &ColorOverlay, f: &Format) -> Option<Vec<u8>> {
++    let Some(bytes) = old else {
++        return Some(
++            [
++                vec![0, 0, 0, 0, 0, 0, 0, 16],
++                obj(
++                    b"Lefx",
++                    vec![
++                        (b"masterFXSwitch", b"bool", vec![1]),
++                        (b"Scl ", b"UntF", pc(100.)),
++                        (b"SoFi", b"Objc", fresh(style, f)),
++                    ],
++                ),
++            ]
++            .concat(),
++        );
 +    };
-+    let root=root(bytes)?;
-+    let mut out=bytes.to_vec();
-+    if let Some(fx)=solid(bytes,&root)? {
-+        let original=read(bytes,f)??;
-+        let mut changes=Vec::new();
-+        if original.rgb!=style.rgb {changes.push((fx.field(b"Clr ")?.data.clone(),clr(f,style.rgb)));}
-+        if original.percent!=style.percent {
-+            let p=fx.field(b"Opct")?;changes.push((p.data.end-8..p.data.end,style.percent.to_be_bytes().to_vec()));
++    let root = root(bytes)?;
++    let mut out = bytes.to_vec();
++    if let Some(fx) = solid(bytes, &root)? {
++        let original = read(bytes, f)??;
++        let mut changes = Vec::new();
++        if original.rgb != style.rgb {
++            changes.push((fx.field(b"Clr ")?.data.clone(), clr(f, style.rgb)));
 +        }
-+        if original.enabled!=style.enabled {changes.push((fx.field(b"enab")?.data.clone(),vec![style.enabled as u8]));}
-+        changes.sort_by_key(|(r,_)|std::cmp::Reverse(r.start));
-+        for (r, replacement) in changes {out.splice(r,replacement);}
++        if original.percent != style.percent {
++            let p = fx.field(b"Opct")?;
++            changes.push((p.data.end - 8..p.data.end, style.percent.to_be_bytes().to_vec()));
++        }
++        if original.enabled != style.enabled {
++            changes.push((fx.field(b"enab")?.data.clone(), vec![style.enabled as u8]));
++        }
++        changes.sort_by_key(|(r, _)| std::cmp::Reverse(r.start));
++        for (r, replacement) in changes {
++            out.splice(r, replacement);
++        }
 +    } else {
-+        let mut item=vec![];id(&mut item,b"SoFi");item.extend(b"Objc");item.extend(fresh(style,f));
-+        out.splice(root.end..root.end,item);
-+        out[root.count_at..root.count_at+4].copy_from_slice(&(root.fields.len() as u32+1).to_be_bytes());
++        let mut item = vec![];
++        id(&mut item, b"SoFi");
++        item.extend(b"Objc");
++        item.extend(fresh(style, f));
++        out.splice(root.end..root.end, item);
++        out[root.count_at..root.count_at + 4].copy_from_slice(&(root.fields.len() as u32 + 1).to_be_bytes());
 +    }
 +    Some(out)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn photoshop_resaved_normal_overlay_preserves_a_second_effect() {
++        let f = super::super::Format {
++            width: 1,
++            height: 1,
++            colour: super::super::Colour::Rgb,
++            sample: 1,
++            palette: [[0; 3]; 256],
++            big: false,
++            press: None,
++        };
++        let initial = ColorOverlay { rgb: 0xa63355, percent: 31.0, enabled: true };
++        let mut effect = fresh(&initial, &f);
++        let at = effect.windows(8).position(|b| b == b"\0\0\0\0Nrml").unwrap();
++        let mut string_id = vec![];
++        id(&mut string_id, b"normal");
++        effect.splice(at..at + 8, string_id);
++        let shadow = obj(b"DrSh", vec![(b"enab", b"bool", vec![1]), (b"Opct", b"UntF", pc(43.))]);
++        let mut group = 1u32.to_be_bytes().to_vec();
++        group.extend(b"Objc");
++        group.extend(&shadow);
++        let src = [
++            vec![0, 0, 0, 0, 0, 0, 0, 16],
++            obj(b"Lefx", vec![(b"dropShadowMulti", b"VlLs", group.clone()), (b"SoFi", b"Objc", effect)]),
++        ]
++        .concat();
++        assert_eq!(read(&src, &f).unwrap().unwrap(), initial);
++        let change = ColorOverlay { percent: 57., ..initial };
++        let saved = update(Some(&src), &change, &f).unwrap();
++        assert_eq!(read(&saved, &f).unwrap().unwrap(), change);
++        let desc = root(&saved).unwrap();
++        assert_eq!(&saved[desc.field(b"dropShadowMulti").unwrap().data.clone()], group);
++    }
 +}
 diff --git a/crates/engine/src/psd/preserve.rs b/crates/engine/src/psd/preserve.rs
 new file mode 100644
@@ -2066,10 +2198,10 @@ index 0000000..a69e64e
 +}
 diff --git a/crates/engine/src/psd/press.rs b/crates/engine/src/psd/press.rs
 new file mode 100644
-index 0000000..d38045e
+index 0000000..0799878
 --- /dev/null
 +++ b/crates/engine/src/psd/press.rs
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,38 @@
 +use lcms2::{DisallowCache, Flags, Intent, PixelFormat, Profile, ThreadContext, Transform};
 +use std::sync::Mutex;
 +
@@ -2083,14 +2215,20 @@ index 0000000..d38045e
 +
 +impl Press {
 +    pub(super) fn new(bytes: &[u8]) -> Option<Self> {
-+        if bytes.get(16..20)? != b"CMYK" { return None; }
++        if bytes.get(16..20)? != b"CMYK" {
++            return None;
++        }
 +        let ctx = ThreadContext::new();
 +        let inks = Profile::new_icc_context(&ctx, bytes).ok()?;
 +        let p3 = Profile::new_icc_context(&ctx, &crate::icc::icc(crate::profile::Profile::DisplayP3)).ok()?;
 +        let flags = Flags::BLACKPOINT_COMPENSATION | Flags::NO_CACHE;
 +        let intent = Intent::RelativeColorimetric;
-+        let display = Transform::new_flags_context(&ctx, &inks, PixelFormat::CMYK_8_REV, &p3, PixelFormat::RGB_8, intent, flags).ok()?;
-+        let separate = Transform::new_flags_context(&ctx, &p3, PixelFormat::RGB_8, &inks, PixelFormat::CMYK_8_REV, intent, flags).ok()?;
++        let display =
++            Transform::new_flags_context(&ctx, &inks, PixelFormat::CMYK_8_REV, &p3, PixelFormat::RGB_8, intent, flags)
++                .ok()?;
++        let separate =
++            Transform::new_flags_context(&ctx, &p3, PixelFormat::RGB_8, &inks, PixelFormat::CMYK_8_REV, intent, flags)
++                .ok()?;
 +        Some(Self { display, separate, _context: Mutex::new(ctx) })
 +    }
 +

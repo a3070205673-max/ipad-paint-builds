@@ -5,7 +5,7 @@
 | 应用 | 源码 | 本次构建的内容 |
 | --- | --- | --- |
 | LibrePaint | [v1.0.3](https://github.com/serika12345/librepaint/tree/4292db0e6fb0a1311d5f3e0caf33b03f451dc4c5) | 在原版 Qt 6.11.1 中应用 [Qt 官方 iOS 修复](https://github.com/qt/qtbase/commit/0142eda401bd63b641d992dd404ed472166eb2fd)，并将项目自带的简体中文词库打包 |
-| ProCraft | [中文翻译贡献版本](https://github.com/bearcraft-studios/procraft/pull/487) | 从固定的贡献分支提交构建，包含简繁中文及大幅面、小图案图层的 PSD 导入改动 |
+| ProCraft | [固定源码版本](https://github.com/lashmanRB/procraft/tree/9e49109786df5f56dc42aac869bf48be984460ed) | 简繁中文、大幅面稀疏图层、按原稿 ICC 显示 CMYK、四色通道保真回写、普通像素层的颜色叠加 |
 
 ## 从 Windows 发起构建
 
@@ -27,10 +27,10 @@ ProCraft 的源码提交记录在 `.github/workflows/ipad.yml` 的 `procraft` �
 
 ### 与桌面 Photoshop 交替编辑
 
-新版 ProCraft 会在导入 PSD 时保留原文件。重新导入后，在原有普通像素图层上绘画，打开「操作 → 分享 → PSD（保留原稿结构）」并另存一份。这个入口使用原稿的记录和图层顺序，只替换改过的像素通道。适用范围是 8 位 RGB PSD。改动分组、图层属性、画布或不支持的特殊层时，导出会提示具体原因。iPad 上的合成预览仍受导入器支持范围限制。请在桌面 Photoshop 里核对图层样式的显示。
+新版 ProCraft 在图库导入时保留原始 PSD，支持 8 位 RGB 和带嵌入式印刷 ICC 的 8 位 CMYK。较早版本导入的 CMYK 工程需要从原 PSD 重新导入，另行保留旧工程中的笔画。在已有普通像素层上绘画，点已选中的图层可进入「图层样式 · 颜色叠加」，修改单个「正常」模式叠加的颜色、启用状态和不透明度。「操作 → 分享 → PSD（保留原稿结构）」沿用原文件中的图层记录、印刷配置和未改像素的四个墨色值。不支持的结构更改会收到导出提示。
 
 工作流从固定程序生成 7087 × 7087 的测试稿，包含 320 个像素层、21 个组、160 对剪贴层。另外一份在被修改和未修改的图层上各含一个可编辑的颜色叠加效果。自动化在已有剪贴层上反相，保存、重新打开和导出，再独立比较原始图层记录与像素。普通 PSD 导出使用上游编码器。
 
-ProCraft 在 iPad 上预览图层时使用自己的渲染器。其 [PSD 导入器](https://github.com/lashmanRB/procraft/blob/9e49109786df5f56dc42aac869bf48be984460ed/crates/engine/src/psd.rs#L1-L15) 会略过部分 Photoshop 属性，其中包括图层效果、调整和填充不透明度。LibrePaint v1.0.3 的 [PSD 写入器](https://github.com/serika12345/librepaint/blob/4292db0e6fb0a1311d5f3e0caf33b03f451dc4c5/libs/psd/psd_layer_section.cpp#L695-L704) 将剪贴标志写为零。评估 PSD 往返时，请用副本在桌面 Photoshop 检查分组、剪贴关系、蒙版和可编辑属性。
+ProCraft 在 iPad 上使用自己的图层渲染器。当前单个「正常」颜色叠加有专用的显示和编辑支持。其他 Photoshop 样式、调整图层和填充不透明度在 iPad 上的外观取决于导入器支持范围。LibrePaint v1.0.3 的 [PSD 写入器](https://github.com/serika12345/librepaint/blob/4292db0e6fb0a1311d5f3e0caf33b03f451dc4c5/libs/psd/psd_layer_section.cpp#L695-L704) 将剪贴标志写为零。评估 PSD 往返时，请用副本在桌面 Photoshop 检查分组、剪贴关系、蒙版和可编辑属性。
 
 公开仓库可使用 GitHub 的标准 macOS 运行器。LibrePaint 初次编译会构建 Qt、KDE 组件和绘图程序，受运行器可用空间和单次执行时长限制。构建会校验安装包和中文资源，画笔与中文界面仍需在 iPad 上实际打开验证。

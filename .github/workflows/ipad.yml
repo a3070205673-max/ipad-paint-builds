@@ -174,10 +174,10 @@ jobs:
           rustup override set 1.99.0
           brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
       - name: Test sparse PSD import and the dense-layer limit
-        run: cargo test --locked -p procraft-engine --lib psd::tests
+        run: cargo test --locked -p procraft-engine --lib 'psd::'
       - name: Build and verify the Chinese resources
         run: |
-          BUILD=803 bash ios/build-ipa.sh
+          BUILD=804 bash ios/build-ipa.sh
           python3 - <<'PY'
           import glob, plistlib, zipfile
           [ipa] = glob.glob("dist/*-ipados-unsigned.ipa")
