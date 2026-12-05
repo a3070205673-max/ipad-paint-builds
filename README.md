@@ -23,6 +23,10 @@ ProCraft 的源码提交记录在 `.github/workflows/ipad.yml` 的 `procraft` �
 
 `procraft-sparse-psd.diff` 在启用 GPU 图层缓存时，根据 PSD 记录的绘制范围估算超出常规层数的画稿。估算为当前操作、缓存、预览和蒙版留出空间，全尺寸高占用文件仍可能被拒绝。编辑时，新建和复制图层采用当前画布上已移出 GPU 的图层实际节省的空间重新估算。导入测试逐层核对 32 个小图案的像素，并测试铺满画布的 27 层对照稿。编辑测试使用软件 Vulkan 运行导入、复制、新建、填色、保存和重新打开的流程。
 
-当图层超过显存预算时，ProCraft 会把可穿透的普通分组按成员分批合成。文档保留原有的分组和剪贴关系。图层面板从上到下分批显示缩略图。GPU 测试将分批合成的像素与完整渲染对照，并检查选中剪贴图层、切换组可见性和修改组透明度后的画面。
+当图层超过显存预算时，ProCraft 会把可穿透的普通分组按成员分批合成。这一步只调度渲染工作，应用内的图层树保留导入时的分组和剪贴关系。图层面板从上到下分批显示缩略图。GPU 测试将分批合成的像素与完整渲染对照，并检查选中剪贴图层、切换组可见性和修改组透明度后的画面。
+
+### 与桌面 Photoshop 交替编辑
+
+主稿需要保留 Photoshop 图层结构时，请用 Photoshop 保存主稿。ProCraft 的上述渲染改动针对应用内已经导入的图层树。其 [PSD 导入器](https://github.com/lashmanRB/procraft/blob/9e49109786df5f56dc42aac869bf48be984460ed/crates/engine/src/psd.rs#L1-L15) 会略过部分 Photoshop 属性，其中包括图层效果、调整和填充不透明度。LibrePaint v1.0.3 的 [PSD 写入器](https://github.com/serika12345/librepaint/blob/4292db0e6fb0a1311d5f3e0caf33b03f451dc4c5/libs/psd/psd_layer_section.cpp#L695-L704) 将剪贴标志写为零。评估 PSD 往返时，请用副本在桌面 Photoshop 检查分组、剪贴关系、蒙版和可编辑属性。
 
 公开仓库可使用 GitHub 的标准 macOS 运行器。LibrePaint 初次编译会构建 Qt、KDE 组件和绘图程序，受运行器可用空间和单次执行时长限制。构建会校验安装包和中文资源，画笔与中文界面仍需在 iPad 上实际打开验证。
