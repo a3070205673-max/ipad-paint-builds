@@ -1,0 +1,109 @@
+name: Build iPad painting apps
+
+on:
+  workflow_dispatch:
+    inputs:
+      app:
+        description: App to build
+        type: choice
+        default: both
+        options:
+          - both
+          - LibrePaint
+          - ProCraft
+
+permissions:
+  contents: read
+
+jobs:
+  librepaint:
+    if: inputs.app != 'ProCraft'
+    runs-on: macos-26
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: serika12345/librepaint
+          ref: 4292db0e6fb0a1311d5f3e0caf33b03f451dc4c5
+          path: librepaint
+          persist-credentials: false
+      - name: Check Apple's toolchain
+        working-directory: librepaint
+        run: |
+          test "$(uname -m)" = arm64
+          export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+          bash packaging/ios/scripts/check-host.sh --toolchain-only-strict
+      - name: Apply the upstream Qt fix and include the Simplified Chinese catalog
+        working-directory: librepaint
+        run: |
+          qt_patch=nix/ios/patches/qt-ios-accessibility.diff
+          curl --fail --location --retry 3 --silent --show-error \
+            https://github.com/qt/qtbase/commit/0142eda401bd63b641d992dd404ed472166eb2fd.diff -o "$qt_patch"
+          echo "a4a3b5a5394689b7f5c958f803ba6421eaf1862c05d3c8ab24609da5106445a5  $qt_patch" | shasum -a 256 -c -
+          git apply ../librepaint-ipad.diff
+          git add -- "$qt_patch"
+          git diff --check -- krita/main.cc nix/ios/krita.nix nix/ios/packages/qtbase.nix
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            sandbox = true
+            sandbox-fallback = false
+            extra-allowed-impure-host-deps = /Applications/Xcode.app
+      - name: Build and verify the unsigned IPA
+        working-directory: librepaint
+        run: |
+          nix build --no-update-lock-file -L .#librepaint-ios-ipa
+          ipa=result/LibrePaint-iOS-unsigned.ipa
+          unzip -tq "$ipa"
+          unzip -p "$ipa" Payload/LibrePaint.app/share/locale/zh_CN/LC_MESSAGES/krita.mo > "$RUNNER_TEMP/krita.mo"
+          python3 - "$RUNNER_TEMP/krita.mo" <<'PY'
+          import gettext, sys
+          with open(sys.argv[1], "rb") as data:
+              catalog = gettext.GNUTranslations(data)
+          assert any(isinstance(v, str) and "图层" in v for v in catalog._catalog.values())
+          PY
+          mkdir -p ../dist
+          cp "$ipa" ../dist/LibrePaint-1.0.3-qtfix-zh_CN-unsigned.ipa
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: LibrePaint-qtfix-zh_CN
+          path: dist/*.ipa
+          if-no-files-found: error
+
+  procraft:
+    if: inputs.app != 'LibrePaint'
+    runs-on: macos-15
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: lashmanRB/procraft
+          ref: 9e49109786df5f56dc42aac869bf48be984460ed
+          persist-credentials: false
+      - name: Prepare the build tools
+        run: |
+          rustup toolchain install 1.99.0 --profile minimal --target aarch64-apple-ios
+          rustup override set 1.99.0
+          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+      - name: Build and verify the Chinese resources
+        run: |
+          bash ios/build-ipa.sh
+          python3 - <<'PY'
+          import glob, plistlib, zipfile
+          [ipa] = glob.glob("dist/*-ipados-unsigned.ipa")
+          with zipfile.ZipFile(ipa) as z:
+              assert z.testzip() is None
+              info = plistlib.loads(z.read("Payload/ProCraft.app/Info.plist"))
+              for language in ("zh-Hans", "zh-Hant"):
+                  assert language in info["CFBundleLocalizations"], language
+                  assert any(n.endswith("/" + language + ".lproj/Root.strings") for n in z.namelist()), language
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ProCraft-Chinese
+          path: dist/*.ipa
+          if-no-files-found: error

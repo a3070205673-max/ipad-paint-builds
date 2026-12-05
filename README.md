@@ -1,0 +1,24 @@
+# iPad 绘画应用构建
+
+这个仓库在 GitHub 的 macOS 运行器上生成两个未签名的 iPad 安装包。
+
+| 应用 | 源码 | 本次构建的内容 |
+| --- | --- | --- |
+| LibrePaint | [v1.0.3](https://github.com/serika12345/librepaint/tree/4292db0e6fb0a1311d5f3e0caf33b03f451dc4c5) | 在原版 Qt 6.11.1 中应用 [Qt 官方 iOS 修复](https://github.com/qt/qtbase/commit/0142eda401bd63b641d992dd404ed472166eb2fd)，并将项目自带的简体中文词库打包 |
+| ProCraft | [中文翻译贡献版本](https://github.com/bearcraft-studios/procraft/pull/487) | 从固定的贡献分支提交构建，包含简体和繁体中文 |
+
+## 从 Windows 发起构建
+
+1. 把本仓库的文件按原目录结构放在 GitHub 仓库的默认分支上。
+2. 打开 **Actions → Build iPad painting apps → Run workflow**。选择一个应用，或选择 **both**。
+3. 打开该次运行，构建成功后从 **Artifacts** 下载相应的 ZIP。在 Windows 上解压，可以看到里面的 IPA。
+4. 用数据线连接 iPad，在 Sideloadly 中选中这个 IPA 和自己的 iPad，用原签名账户安装。已有画稿时先在应用中导出一份。
+5. 打开应用并新建空白画布，试画一笔，保存，再重新打开。ProCraft 中文测试版会读取 iPad 的首选语言。
+
+## 修改后重建
+
+LibrePaint 的三个源码改动在 `librepaint-ipad.diff` 中。Qt 的补丁在构建时从 Qt 项目的固定提交取得并校验。要调整翻译，可在工作流的构建步骤前修改源码内的 `po/zh_CN/krita.po`。
+
+ProCraft 的源码提交记录在 `.github/workflows/ipad.yml` 的 `procraft` 作业中。要持续改界面和翻译，可以 fork 对应源码，保留翻译提交，将工作流中的 `repository` 和 `ref` 改为自己的仓库和提交号，再运行一次。
+
+公开仓库可使用 GitHub 的标准 macOS 运行器。LibrePaint 初次编译会构建 Qt、KDE 组件和绘图程序，受运行器可用空间和单次执行时长限制。构建会校验安装包和中文资源，画笔与中文界面仍需在 iPad 上实际打开验证。

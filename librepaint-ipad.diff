@@ -1,0 +1,35 @@
+--- a/nix/ios/packages/qtbase.nix
++++ b/nix/ios/packages/qtbase.nix
+@@ -178,6 +178,7 @@
+   pname = "qtbase-ios";
+   inherit (packageSpec) version;
+   src = qtbase.src;
++  patches = [ ../patches/qt-ios-accessibility.diff ];
+ 
+   targetDependencies = [
+     zlib-ios
+--- a/nix/ios/krita.nix
++++ b/nix/ios/krita.nix
+@@ -294,6 +294,10 @@
+     # runtime share tree is copied into the application bundle.
+     rm -rf -- "$out/share/applications"
+ 
++    locale_dir="$out/share/locale/zh_CN/LC_MESSAGES"
++    mkdir -p "$locale_dir"
++    msgfmt -o "$locale_dir/krita.mo" "${kritaSource}/po/zh_CN/krita.po"
++
+     cp -R bin/LibrePaint.app "$out/LibrePaint.app"
+     cp -R "$out/share" "$out/LibrePaint.app/share"
+     rm -rf "$out/share"
+--- a/krita/main.cc
++++ b/krita/main.cc
+@@ -981,6 +981,9 @@
+     KLocalizedString::addDomainLocaleDir("krita", QDir(root + "share/locale").absolutePath());
+ #endif
+ 
++#ifdef Q_OS_IOS
++    KLocalizedString::addDomainLocaleDir("krita", QCoreApplication::applicationDirPath() + QStringLiteral("/share/locale"));
++#endif
+     KLocalizedString::setApplicationDomain("krita");
+ 
+     dbgLocale << "Available translations" << KLocalizedString::availableApplicationTranslations();
