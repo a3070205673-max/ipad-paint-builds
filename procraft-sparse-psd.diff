@@ -401,10 +401,10 @@ index 2a583da..bc302ad 100644
          }
          let fit = Fit::new(&bundle, st.doc.width(), st.doc.height());
 diff --git a/crates/core/src/layers.rs b/crates/core/src/layers.rs
-index c0d9c44..ec46235 100644
+index c0d9c44..5ef1c98 100644
 --- a/crates/core/src/layers.rs
 +++ b/crates/core/src/layers.rs
-@@ -1,12 +1,238 @@
+@@ -1,12 +1,242 @@
  //! Layers: the list the layers panel shows and every change to it, each one undoable. A slider
  //! drag (opacity, background colour) is one undo step from where it began to `done`.
  
@@ -585,6 +585,10 @@ index c0d9c44..ec46235 100644
 +            OverlaySettings { srgb: 0, percent: 100., enabled: false, ink_percent: None, display_p3: None },
 +            |s| overlay_settings(&st.doc, s)))
 +    }
++    pub fn convert_to_smart_object(&self, id: u64, asset_id: String, instance_id: String) -> bool {
++        self.change("转换为智能对象", |doc| doc.embed_layer(LayerId(id), asset_id, instance_id).then_some(())).is_some()
++    }
++
 +    pub fn set_color_overlay(&self, id: u64, srgb: u32, percent: f64, enabled: bool) -> bool {
 +        let id = LayerId(id);
 +        self.change("Color Overlay", |doc| {
@@ -644,12 +648,14 @@ index c0d9c44..ec46235 100644
  #[derive(Clone, Debug, PartialEq, uniffi::Record)]
  pub struct LayerInfo {
      pub id: u64,
-@@ -17,6 +243,12 @@ pub struct LayerInfo {
+@@ -17,6 +247,14 @@ pub struct LayerInfo {
      pub blend: u32,
      pub alpha_lock: bool,
      pub clipped: bool,
 +    #[uniffi(default = false)]
 +    pub can_edit_color_overlay: bool,
++    pub smart_object: bool,
++    pub can_embed: bool,
 +    #[uniffi(default = false)]
 +    pub has_color_overlay: bool,
 +    #[uniffi(default = None)]
@@ -657,7 +663,7 @@ index c0d9c44..ec46235 100644
      pub locked: bool,
      pub current: bool,
      /// Picked to act on together with the current layer.
-@@ -262,10 +494,59 @@ fn lock_name(d: &Document, id: LayerId, on: bool) -> &'static str {
+@@ -262,10 +500,61 @@ fn lock_name(d: &Document, id: LayerId, on: bool) -> &'static str {
      }
  }
  
@@ -675,6 +681,8 @@ index c0d9c44..ec46235 100644
 +        blend: l.blend.id(),
 +        alpha_lock: l.alpha_lock,
 +        clipped: l.clipped,
++        smart_object: l.smart_object.is_some(),
++        can_embed: l.can_embed() && !st.doc.is_locked(l.id),
 +        can_edit_color_overlay: can_edit_overlay(&st.doc, l),
 +        has_color_overlay: l.color_overlay.is_some(),
 +        overlay_appearance: l.color_overlay.as_ref().map(|s| overlay_settings(&st.doc, s)),
@@ -721,7 +729,25 @@ index c0d9c44..ec46235 100644
  fn layer_options(l: &LayerInfo, masked: bool, guided: bool) -> Vec<LayerOptionRow> {
      use LayerOption as O;
      let unlocked = !l.locked;
-@@ -497,7 +778,7 @@ impl CanvasSession {
+@@ -308,7 +597,7 @@ fn layer_options(l: &LayerInfo, masked: bool, guided: bool) -> Vec<LayerOptionRo
+             row(O::Copy, crate::message!("Copy"), None);
+             // a text layer's pixels come from its text, a plugin's layer's from its items: nothing to
+             // fill, clear, lock or invert
+-            let drawn_from_data = l.text || l.plugin_kind.is_some();
++            let drawn_from_data = l.smart_object || l.text || l.plugin_kind.is_some();
+             if !drawn_from_data && unlocked {
+                 row(O::Fill, crate::message!("Fill Layer"), None);
+                 row(O::Clear, crate::message!("Clear"), None);
+@@ -337,7 +626,7 @@ fn layer_options(l: &LayerInfo, masked: bool, guided: bool) -> Vec<LayerOptionRo
+                     row(O::ApplyBrush, crate::message!("Apply Brush"), None);
+                     row(O::Rasterize, crate::message!("Rasterize"), None);
+                 }
+-            } else {
++            } else if !l.smart_object {
+                 // offered once the canvas's drawing guide has been on (on or off since), or while
+                 // the layer has it
+                 if guided || l.assisted {
+@@ -497,7 +786,7 @@ impl CanvasSession {
          let all = |of: &dyn Fn(&Document) -> usize| count(docs.iter().map(|d| of(d)).sum());
          let kind = |k: LayerKind| all(&|d| d.layers().iter().filter(|l| l.kind == k).count());
          LayerStats {
@@ -730,7 +756,7 @@ index c0d9c44..ec46235 100644
              used: all(&|d| d.pixel_layer_ids().count()),
              assisted: all(&|d| d.layers().iter().filter(|l| l.assisted).count()),
              clipping: all(&|d| d.layers().iter().filter(|l| l.clipped).count()),
-@@ -508,70 +789,17 @@ impl CanvasSession {
+@@ -508,70 +797,17 @@ impl CanvasSession {
  
      /// The rows of layer `id`'s options menu; none if there is no such layer.
      pub fn layer_options(&self, id: u64) -> Vec<LayerOptionRow> {
@@ -807,7 +833,7 @@ index c0d9c44..ec46235 100644
      }
  
      pub fn background(&self) -> BackgroundInfo {
-@@ -596,10 +824,7 @@ impl CanvasSession {
+@@ -596,10 +832,7 @@ impl CanvasSession {
      /// "Frame N" ("Page N") by the frames there are with it. With a layer inside a group current,
      /// it goes above that group's frame, at the top level, not into the group.
      pub fn add_frame(&self) -> u64 {
@@ -819,7 +845,7 @@ index c0d9c44..ec46235 100644
              let pages = d.animation.as_ref().is_some_and(|a| a.pages);
              // the frame the current layer is drawn in: its outermost group, or itself
              let mut frame = d.current();
-@@ -637,6 +862,9 @@ impl CanvasSession {
+@@ -637,6 +870,9 @@ impl CanvasSession {
          // the onion skins follow the current frame
          let mut guard = self.shared.lock();
          let st = &mut *guard;
@@ -829,7 +855,7 @@ index c0d9c44..ec46235 100644
          if ok
              && st.doc.animation.is_some()
              && let Some(c) = st.canvas.as_mut()
-@@ -681,7 +909,7 @@ impl CanvasSession {
+@@ -681,7 +917,7 @@ impl CanvasSession {
          let before = st.doc.clone();
          let mut trial = st.doc.clone();
          let Some(pairs) = trial.duplicate_chosen() else { return false };
@@ -838,7 +864,7 @@ index c0d9c44..ec46235 100644
              return false;
          }
          st.doc = trial;
-@@ -755,8 +983,7 @@ impl CanvasSession {
+@@ -755,8 +991,7 @@ impl CanvasSession {
  
      /// Gives paint layer `id` a mask (white: showing all of it), made current; returns its id.
      pub fn add_mask(&self, id: u64) -> Option<u64> {
@@ -848,7 +874,7 @@ index c0d9c44..ec46235 100644
          let mut guard = self.shared.lock();
          let st = &mut *guard;
          let white = vec![255u8; st.doc.width() as usize * st.doc.height() as usize * 4];
-@@ -1408,7 +1635,7 @@ impl CanvasSession {
+@@ -1408,7 +1643,7 @@ impl CanvasSession {
                  })
                  .count()
          });
@@ -857,7 +883,7 @@ index c0d9c44..ec46235 100644
              return None;
          }
          let (copy, pairs) = st.doc.duplicate(LayerId(id))?;
-@@ -1546,10 +1773,17 @@ impl CanvasSession {
+@@ -1546,10 +1781,17 @@ impl CanvasSession {
      /// An undoable change to the document, called `name` by undo and redo; `f` returns `Some`
      /// when it changed something (and must leave the document alone otherwise).
      pub(crate) fn change<T>(&self, name: &str, f: impl FnOnce(&mut Document) -> Option<T>) -> Option<T> {
@@ -875,7 +901,7 @@ index c0d9c44..ec46235 100644
          let before = st.doc.clone();
          let out = f(&mut st.doc)?;
          if let Some(canvas) = st.canvas.as_mut() {
-@@ -1602,6 +1836,21 @@ impl CanvasSession {
+@@ -1602,6 +1844,21 @@ impl CanvasSession {
  }
  
  impl crate::State {
@@ -897,7 +923,7 @@ index c0d9c44..ec46235 100644
      /// The layers an edit of what is chosen works on (a transform, Liquify): with several chosen
      /// or a group current, every paint layer chosen or in a chosen group; else the current layer.
      /// Only those that can change: unlocked, shown, and not drawn from data (`also` lets one of
-@@ -1758,7 +2007,7 @@ impl CanvasSession {
+@@ -1758,7 +2015,7 @@ impl CanvasSession {
      /// plugin: for the core's own work that makes one (a picture of a model, a selection copied to a
      /// layer, a plugin's own).
      pub(crate) fn add_layer_quietly(&self) -> u64 {
@@ -1195,7 +1221,7 @@ index 09f70d6..05c8dc9 100644
      fn a_window_against_a_side_collapses_into_it_and_gives_its_room_back() {
          let layout = laid_out(COLLAPSING);
 diff --git a/crates/core/src/lib.rs b/crates/core/src/lib.rs
-index b44e162..fe944e9 100644
+index b44e162..19e19b5 100644
 --- a/crates/core/src/lib.rs
 +++ b/crates/core/src/lib.rs
 @@ -1554,7 +1554,7 @@ impl State {
@@ -1304,6 +1330,15 @@ index b44e162..fe944e9 100644
                  edits_saved: std::sync::atomic::AtomicU64::new(project::NOT_SAVED),
                  export_progress: std::sync::atomic::AtomicU32::new(0),
                  exports: export_run::Exports::default(),
+@@ -3044,7 +3072,7 @@ impl CanvasSession {
+             || st.plugin_layer_off(current)
+             || st.doc.unseen(current).is_some()
+             || st.doc.layer(current).is_none_or(|l| {
+-                l.kind == procraft_engine::document::LayerKind::Group || l.text.is_some() || l.filter.is_some()
++                l.kind == procraft_engine::document::LayerKind::Group || l.smart_object.is_some() || l.text.is_some() || l.filter.is_some()
+             })
+         {
+             return;
 @@ -3716,6 +3744,14 @@ impl CanvasSession {
          self.shared.lock().canvas.is_some()
      }
@@ -1339,7 +1374,7 @@ index 0fd0e13..371380b 100644
              .unwrap_or(0);
          if id != 0 {
 diff --git a/crates/core/src/project.rs b/crates/core/src/project.rs
-index 1e26bae..aee4e84 100644
+index 1e26bae..c27dc83 100644
 --- a/crates/core/src/project.rs
 +++ b/crates/core/src/project.rs
 @@ -19,6 +19,8 @@ use procraft_engine::document::{BlendMode, Document, LayerId, LayerKind};
@@ -1375,7 +1410,58 @@ index 1e26bae..aee4e84 100644
          let dir = Path::new(dir);
          let known = saved.known(dir);
          let mut ahead = LayersAhead::default();
-@@ -2839,6 +2849,54 @@ pub(crate) enum Opened {
+@@ -1427,6 +1437,7 @@ impl CanvasSession {
+         // the quarter turn it is kept at (before its parts are taken)
+         let turns = file.kept_turns();
+         let mut doc = file.document.repaired();
++        preserved_psd::recognize_legacy(&dir, &mut doc);
+         // plugins' layers' data, as it is (an empty file: none yet). One whose file is gone or can't
+         // be read takes no strokes, which would draw it again without what its pixels show, and
+         // its file is left as it is
+@@ -1991,7 +2002,14 @@ impl CanvasSession {
+             Ok(pixels)
+         };
+         run.stage("writing the file", "")?;
+-        write_file_atomically(Path::new(path), |out| {
++        if p.doc.layers().iter().any(|l| matches!(l.smart_object, Some(procraft_engine::document::SmartObject::Photoshop))) {
++            return Err(file_error("PSD", "请从原 PSD 工程使用保真导出，以保留嵌入或链接的内容。"));
++        }
++        let placements = from.iter().rev().enumerate().filter_map(|(index,source)| {
++            let PsdFrom::Layer(id,_) = source else { return None };
++            Some((index, smart_placement(p.doc.layer(*id)?, true)?))
++        }).collect();
++        write_smart_psd(Path::new(path), &placements, |out| {
+             formats::write_psd(out, w, h, p.doc.dpi, &icc, &layers, &mut read, &p.composite, inks.as_ref())
+         })?;
+         self.exported(1.0);
+@@ -2494,6 +2512,26 @@ impl From<MobileError> for std::io::Error {
+ 
+ /// Writes `path` with `write`, given the file (buffered) to write into, as [`write_atomically`]
+ /// does: a file that couldn't be written whole is never left there.
++fn smart_placement(layer: &procraft_engine::document::Layer, fresh: bool) -> Option<procraft_engine::psd::smart::Placement> {
++    let procraft_engine::document::SmartObject::Embedded { asset_id, instance_id } = layer.smart_object.as_ref()? else { return None };
++    Some(procraft_engine::psd::smart::Placement {
++        asset: asset_id.clone(), instance: instance_id.clone(),
++        style: if fresh { layer.color_overlay.clone() } else { None },
++    })
++}
++
++fn write_smart_psd(path: &Path, placements: &std::collections::BTreeMap<usize, procraft_engine::psd::smart::Placement>,
++        base: impl FnOnce(&mut std::io::BufWriter<crate::storage::File>) -> std::io::Result<()>) -> Result<(), MobileError> {
++    if placements.is_empty() { return write_file_atomically(path, base); }
++    let stage = stage_beside(path, |p| write_file_atomically(p,base))?;
++    let result = write_file_atomically(path, |out| {
++        let source = procraft_engine::psd::FileSource::open(&stage)?;
++        procraft_engine::psd::smart::write(&source,out,placements)
++    });
++    let _ = fs::remove_file(stage);
++    result
++}
++
+ fn write_file_atomically(
+     path: &Path,
+     write: impl FnOnce(&mut std::io::BufWriter<crate::storage::File>) -> std::io::Result<()>,
+@@ -2839,6 +2877,54 @@ pub(crate) enum Opened {
      Png(Vec<u8>),
  }
  
@@ -1430,16 +1516,17 @@ index 1e26bae..aee4e84 100644
  impl Opened {
      /// The pixels, `width` × `height`: a layer's file of another size (one a crop's save left as
      /// it was) comes in from its top left corner, cut or with clear pixels to fill, rather than
-@@ -3226,6 +3284,8 @@ pub fn import_pages(
+@@ -3226,6 +3312,9 @@ pub fn import_pages(
              assisted: false,
              plugin: None,
              filter: None,
 +            color_overlay: None,
++            smart_object: None,
 +            overlay_read_only: false,
              marks: Default::default(),
          });
      }
-@@ -3332,14 +3392,25 @@ const PACKAGE_PREVIEW: &str = "QuickLook/Thumbnail.png";
+@@ -3332,14 +3421,25 @@ const PACKAGE_PREVIEW: &str = "QuickLook/Thumbnail.png";
  #[uniffi::export]
  pub fn import_psd(path: String, dir: String, name: String) -> PsdOutcome {
      use procraft_engine::psd::{self, FileSource, PsdError};
@@ -1467,7 +1554,7 @@ index 1e26bae..aee4e84 100644
          Ok(a) => a,
          Err(PsdError::TooManyLayers(most)) => {
              return PsdOutcome::TooManyLayers { most: u32::try_from(most).unwrap_or(u32::MAX) };
-@@ -3361,7 +3432,6 @@ pub fn import_psd(path: String, dir: String, name: String) -> PsdOutcome {
+@@ -3361,7 +3461,6 @@ pub fn import_psd(path: String, dir: String, name: String) -> PsdOutcome {
          art.document.layers().len()
      );
      // the folder isn't an artwork until it is whole (taken away if the app stops meanwhile)
@@ -1475,7 +1562,7 @@ index 1e26bae..aee4e84 100644
      match write_psd_artwork(&art, Path::new(&dir), name) {
          Ok(()) => {
              importing.done();
-@@ -3386,10 +3456,21 @@ fn write_psd_artwork<S: procraft_engine::psd::Source + ?Sized>(
+@@ -3386,10 +3485,21 @@ fn write_psd_artwork<S: procraft_engine::psd::Source + ?Sized>(
      let (w, h) = (art.document.width(), art.document.height());
      fs::create_dir_all(dir.join("layers")).map_err(|e| file_error(crate::message!("making the folder"), e))?;
      let ids = art.layers_with_pixels();
@@ -1498,7 +1585,7 @@ index 1e26bae..aee4e84 100644
          Ok(true)
      });
      let mut files = Vec::with_capacity(ids.len());
-@@ -3400,16 +3481,10 @@ fn write_psd_artwork<S: procraft_engine::psd::Source + ?Sized>(
+@@ -3400,16 +3510,10 @@ fn write_psd_artwork<S: procraft_engine::psd::Source + ?Sized>(
              Err(e) => return Err(e),
          }
      }
@@ -1516,7 +1603,7 @@ index 1e26bae..aee4e84 100644
      session.shared.lock().pending_pixels = files;
      session.save(dir.to_string_lossy().into_owned())
  }
-@@ -3477,6 +3552,35 @@ fn thumbnail_row(rgba: &[u8], width: u32, height: u32, tw: u32, th: u32, ty: u32
+@@ -3477,6 +3581,35 @@ fn thumbnail_row(rgba: &[u8], width: u32, height: u32, tw: u32, th: u32, ty: u32
  mod signature_tests {
      use super::*;
  
@@ -1554,10 +1641,10 @@ index 1e26bae..aee4e84 100644
          let root = std::env::temp_dir().join(format!("procraft-package-preview-{}", std::process::id()));
 diff --git a/crates/core/src/project/preserved_psd.rs b/crates/core/src/project/preserved_psd.rs
 new file mode 100644
-index 0000000..a552909
+index 0000000..4166daf
 --- /dev/null
 +++ b/crates/core/src/project/preserved_psd.rs
-@@ -0,0 +1,247 @@
+@@ -0,0 +1,276 @@
 +use super::*;
 +use procraft_engine::psd::{FileSource, PsdArtwork, Source, preserve};
 +use std::collections::{BTreeMap, BTreeSet};
@@ -1631,6 +1718,27 @@ index 0000000..a552909
 +    write_atomically(&base.join("index.json"), |p| crate::storage::write(p, &bytes).map_err(problem))
 +}
 +
++/// Old galleries still reference the import's native record numbers. Upgrade layer identity
++/// from the immutable PSD, caching the small index separately from autosaved artwork.
++pub(super) fn recognize_legacy(dir: &Path, doc: &mut Document) {
++    if !doc.layers().iter().any(|l| l.overlay_read_only && l.smart_object.is_none()) { return; }
++    let base = dir.join(BASE);
++    let path = base.join("smart-objects-v1.json");
++    let records: BTreeMap<u64,bool> = if let Some(index) = fs::read(&path).ok().and_then(|v|serde_json::from_slice(&v).ok()) {
++        index
++    } else {
++        let Ok(source) = FileSource::open(&dir.join("photoshop-source.psd")) else { return };
++        let Ok(metadata) = procraft_engine::psd::smart::imported(&source) else { return };
++        let index: BTreeMap<u64,bool> = source_layer_records(dir).into_iter()
++            .filter_map(|(id,i)| Some((id,*metadata.get(&i)?))).collect();
++        if let Ok(bytes) = serde_json::to_vec(&index) {
++            let _ = write_atomically(&path, |tmp| crate::storage::write(tmp, &bytes).map_err(problem));
++        }
++        index
++    };
++    for (id,blocked) in records { doc.recognize_smart_object(LayerId(id),blocked); }
++}
++
 +fn problem(e: impl std::fmt::Display) -> MobileError {
 +    file_error("PSD", e)
 +}
@@ -1677,6 +1785,9 @@ index 0000000..a552909
 +            old.collapsed = new.collapsed; // opening a group in the panel only changes its disclosure
 +            old.name.clone_from(&new.name);
 +            old.color_overlay = new.color_overlay.clone();
++            if old.can_embed() && matches!(new.smart_object, Some(procraft_engine::document::SmartObject::Embedded { .. })) {
++                old.smart_object.clone_from(&new.smart_object);
++            }
 +            if old.kind != LayerKind::Mask {
 +                old.visible = new.visible;
 +                old.clipped = new.clipped;
@@ -1726,7 +1837,8 @@ index 0000000..a552909
 +            let base = dir.join(BASE);
 +            let bytes = fs::read(base.join("index.json"))
 +                .map_err(|_| problem("请在此版本中重新导入原 PSD，再使用保真导出。"))?;
-+            let original: Baseline = serde_json::from_slice(&bytes).map_err(problem)?;
++            let mut original: Baseline = serde_json::from_slice(&bytes).map_err(problem)?;
++            recognize_legacy(dir, &mut original.document);
 +            if original.salvaged {
 +                return Err(problem("原 PSD 的图层记录不完整。"));
 +            }
@@ -1756,10 +1868,14 @@ index 0000000..a552909
 +            let _saving = self.shared.saving.lock().unwrap_or_else(|e| e.into_inner());
 +            let mut changed = BTreeMap::new();
 +            let mut styles = BTreeMap::new();
++            let mut placements = BTreeMap::new();
 +            for (&id, record) in &original.records {
 +                run.check()?;
 +                let before=original.document.layer(LayerId(id)).ok_or_else(|| problem("缺少原图层"))?;
 +                let after=image.doc.layer(LayerId(id)).ok_or_else(|| problem("缺少图层"))?;
++                if let Some(p) = smart_placement(after, false) {
++                    placements.insert(record.ok_or_else(||problem("智能对象没有对应的原始记录"))?, p);
++                }
 +                if before.color_overlay!=after.color_overlay {
 +                    let style=after.color_overlay.clone().ok_or_else(||problem("请在样式面板停用颜色叠加"))?;
 +                    styles.insert(record.ok_or_else(||problem("此图层无法保存颜色叠加"))?,style);
@@ -1780,7 +1896,7 @@ index 0000000..a552909
 +            }
 +            let indices = changed.keys().copied().collect();
 +            run.stage("writing the file", "")?;
-+            write_file_atomically(Path::new(&path), |out| {
++            write_smart_psd(Path::new(&path), &placements, |out| {
 +                preserve::write_with_records(
 +                    &source,
 +                    out,
@@ -2559,7 +2675,7 @@ index 4389efe..fc2703f 100644
  /// would come out longer than `limit`.
  fn blocks(data: &[u8], limit: usize) -> Option<(Vec<Block<'_>>, usize)> {
 diff --git a/crates/engine/src/document.rs b/crates/engine/src/document.rs
-index 41a2aa3..1fa26cf 100644
+index 41a2aa3..a432547 100644
 --- a/crates/engine/src/document.rs
 +++ b/crates/engine/src/document.rs
 @@ -393,6 +393,18 @@ impl LayerText {
@@ -2581,7 +2697,7 @@ index 41a2aa3..1fa26cf 100644
  #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
  pub struct Layer {
      pub id: LayerId,
-@@ -436,6 +448,10 @@ pub struct Layer {
+@@ -436,12 +448,45 @@ pub struct Layer {
      /// a plugin's filter.
      #[serde(default, skip_serializing_if = "Option::is_none")]
      pub filter: Option<LayerFilter>,
@@ -2589,19 +2705,64 @@ index 41a2aa3..1fa26cf 100644
 +    pub color_overlay: Option<ColorOverlay>,
 +    #[serde(default)]
 +    pub overlay_read_only: bool,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub smart_object: Option<SmartObject>,
      /// Numbers plugins keep with the layer, each by the plugin's id (a colour label's, say): saved
      /// and undone with it, gone with it, and kept as they are while their plugin is off or gone.
      #[serde(default, deserialize_with = "or_default", skip_serializing_if = "BTreeMap::is_empty")]
-@@ -556,6 +572,8 @@ impl Layer {
+     pub marks: BTreeMap<String, i64>,
+ }
+ 
++/// Existing objects retain their native Photoshop link. Converted layers acquire independent
++/// document and placement identifiers once, so saves and undo/redo keep the same identity.
++#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub enum SmartObject {
++    Photoshop,
++    Embedded { asset_id: String, instance_id: String },
++}
++
++impl Layer {
++    fn copy_for_layer(&self, id: LayerId) -> Self {
++        let mut copy = self.clone();
++        copy.id = id;
++        // A duplicate is a new placement of the same embedded document. The high bits come
++        // from the original random placement UUID, the suffix is the new gallery layer ID.
++        if let Some(SmartObject::Embedded { instance_id, .. }) = &mut copy.smart_object {
++            if instance_id.len() == 36 && instance_id.is_ascii() {
++                instance_id.replace_range(24.., &format!("{:012x}", id.0 & 0xffff_ffff_ffff));
++            }
++        }
++        copy
++    }
++
++    pub fn can_embed(&self) -> bool {
++        self.kind == LayerKind::Paint && !self.locked && !self.overlay_read_only && !self.drawn_from_data()
++    }
++}
++
+ /// What makes a layer a filter layer: the filter it runs over what is below it, as
+ /// `<plugin id>.<key>`, and the filter's values, each by its control's key. The layer's own pixels
+ /// stay empty; its mask, opacity, blend mode and clipping say where and how much the filtered
+@@ -556,6 +601,9 @@ impl Layer {
              assisted: false,
              plugin: None,
              filter: None,
 +            color_overlay: None,
++            smart_object: None,
 +            overlay_read_only: false,
              marks: BTreeMap::new(),
          }
      }
-@@ -624,6 +642,12 @@ static BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
+@@ -569,7 +617,7 @@ impl Layer {
+     /// or it has none (a filter layer): only that changes them, so edits to its pixels alone (a
+     /// fill, an adjustment, a transform) wait until it is rasterized.
+     pub fn drawn_from_data(&self) -> bool {
+-        self.text.is_some() || self.plugin.is_some() || self.filter.is_some()
++        self.smart_object.is_some() || self.text.is_some() || self.plugin.is_some() || self.filter.is_some()
+     }
+ 
+     /// A group as groups are made (normal, fully opaque): its members blend with what is below
+@@ -624,23 +672,29 @@ static BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
  /// layers list and each save grow slow for little use.
  pub const MOST_LAYERS: usize = 1000;
  
@@ -2614,10 +2775,74 @@ index 41a2aa3..1fa26cf 100644
  /// Layers' worth of the budget kept back for the canvas's own work (the composite, a stroke, a
  /// layer being changed), as the original keeps four.
  const LAYERS_KEPT_BACK: u64 = 4;
-@@ -1067,6 +1091,14 @@ impl Document {
+ 
+-/// How many layers with pixels a canvas `width` × `height` holds on this device: what the budget
++/// How many layers with pixels a canvas `width` 脳 `height` holds on this device: what the budget
+ /// holds once four layers' worth are kept back, at most [`MOST_LAYERS`], one at least.
+ pub fn layer_cap_for(width: u32, height: u32) -> usize {
+     layer_cap_within(BUDGET.load(std::sync::atomic::Ordering::Relaxed), width, height)
+ }
+ 
+-/// How many layers with pixels a canvas `width` × `height` holds when they may take `budget`
++/// How many layers with pixels a canvas `width` 脳 `height` holds when they may take `budget`
+ /// bytes: [`layer_room_within`], at most [`MOST_LAYERS`], one at least.
+ pub fn layer_cap_within(budget: u64, width: u32, height: u32) -> usize {
+     layer_room_within(budget, width, height).clamp(1, MOST_LAYERS)
+ }
+ 
+-/// The layers of a canvas `width` × `height` that `budget` bytes hold once four layers' worth are
++/// The layers of a canvas `width` 脳 `height` that `budget` bytes hold once four layers' worth are
+ /// kept back for the canvas's own work: none when it can't hold even those, so that a canvas this
+ /// size can't be worked on with the memory there is.
+ pub fn layer_room_within(budget: u64, width: u32, height: u32) -> usize {
+@@ -802,7 +856,7 @@ fn default_dpi() -> f32 {
+ }
+ 
+ impl Document {
+-    /// A canvas of `width` × `height` pixels (each clamped to 1..=[`MAX_CANVAS_EDGE`]) with a white
++    /// A canvas of `width` 脳 `height` pixels (each clamped to 1..=[`MAX_CANVAS_EDGE`]) with a white
+     /// background and one empty layer.
+     pub fn new(width: u32, height: u32) -> Document {
+         let mut doc = Document {
+@@ -827,7 +881,7 @@ impl Document {
+         doc
+     }
+ 
+-    /// A canvas of `width` × `height` pixels holding `layers` (bottom first), `current` chosen if
++    /// A canvas of `width` 脳 `height` pixels holding `layers` (bottom first), `current` chosen if
+     /// it is one of them; what doesn't fit the rules (masks away from their layers, parents that
+     /// aren't groups...) is put right as [`Document::repaired`] does. With no layers it has one.
+     pub fn from_layers(width: u32, height: u32, layers: Vec<Layer>, current: LayerId) -> Document {
+@@ -867,7 +921,7 @@ impl Document {
+         self.pixel_layer_ids().count() + more <= self.layer_cap()
+     }
+ 
+-    /// The same document on a canvas of `width` × `height` (each clamped to
++    /// The same document on a canvas of `width` 脳 `height` (each clamped to
+     /// 1..=[`MAX_CANVAS_EDGE`]); the drawing guide is centred on it again.
+     pub fn resized(&self, width: u32, height: u32) -> Document {
+         let mut d = self.clone();
+@@ -1067,6 +1121,31 @@ impl Document {
          self.layers.iter().find(|l| l.id == id)
      }
  
++    pub fn recognize_smart_object(&mut self, id: LayerId, style_read_only: bool) {
++        if let Some(layer) = self.layer_mut(id) {
++            if layer.smart_object.is_none() { layer.smart_object = Some(SmartObject::Photoshop); }
++            layer.overlay_read_only = style_read_only;
++        }
++    }
++
++    pub fn embed_layer(&mut self, id: LayerId, asset_id: String, instance_id: String) -> bool {
++        let uuid = |s: &str| s.len() == 36 && s.bytes().enumerate().all(|(i, b)| match i {
++            8 | 13 | 18 | 23 => b == b'-', _ => b.is_ascii_hexdigit(),
++        });
++        if self.is_locked(id) || !uuid(&asset_id) || !uuid(&instance_id) || asset_id == instance_id { return false; }
++        let Some(layer) = self.layer_mut(id).filter(|l| l.can_embed()) else { return false };
++        layer.smart_object = Some(SmartObject::Embedded { asset_id, instance_id });
++        true
++    }
++
 +    pub fn set_color_overlay(&mut self, id: LayerId, style: ColorOverlay) -> bool {
 +        let Some(layer) = self.layer_mut(id) else { return false };
 +        if layer.locked || layer.overlay_read_only || layer.kind != LayerKind::Paint
@@ -2629,6 +2854,36 @@ index 41a2aa3..1fa26cf 100644
      fn layer_mut(&mut self, id: LayerId) -> Option<&mut Layer> {
          self.layers.iter_mut().find(|l| l.id == id)
      }
+@@ -1230,8 +1309,7 @@ impl Document {
+             }
+             let renamed = |old: LayerId| made.get(&old).copied().unwrap_or(old);
+             for l in &originals {
+-                let mut c = l.clone();
+-                c.id = renamed(l.id);
++                let mut c = l.copy_for_layer(renamed(l.id));
+                 c.reference = false;
+                 c.parent = if l.id == *id { parent } else { l.parent.map(renamed) };
+                 if l.kind != LayerKind::Group {
+@@ -1319,8 +1397,7 @@ impl Document {
+         let copies: Vec<Layer> = layers
+             .iter()
+             .map(|l| {
+-                let mut c = l.clone();
+-                c.id = renamed(l.id);
++                let mut c = l.copy_for_layer(renamed(l.id));
+                 c.reference = false;
+                 c.parent = if is_item(l) {
+                     items.push(c.id);
+@@ -1916,8 +1993,7 @@ impl Document {
+         let copies: Vec<Layer> = originals
+             .iter()
+             .map(|l| {
+-                let mut c = l.clone();
+-                c.id = renamed(l.id);
++                let mut c = l.copy_for_layer(renamed(l.id));
+                 c.reference = false;
+                 if l.id != id {
+                     c.parent = l.parent.map(renamed);
 diff --git a/crates/engine/src/formats.rs b/crates/engine/src/formats.rs
 index 8ee9775..2c6af53 100644
 --- a/crates/engine/src/formats.rs
@@ -2689,41 +2944,44 @@ index 8ee9775..2c6af53 100644
      let mut i = 0;
      while i < row.len() {
 diff --git a/crates/engine/src/native.rs b/crates/engine/src/native.rs
-index e49fb26..cbdb9eb 100644
+index e49fb26..d976b83 100644
 --- a/crates/engine/src/native.rs
 +++ b/crates/engine/src/native.rs
-@@ -652,6 +652,8 @@ fn add_item(
+@@ -652,6 +652,9 @@ fn add_item(
                  assisted: false,
                  plugin: None,
                  filter: None,
 +                color_overlay: None,
++                smart_object: None,
 +                overlay_read_only: false,
                  marks: Default::default(),
              });
          }
-@@ -686,6 +688,8 @@ fn add_item(
+@@ -686,6 +689,9 @@ fn add_item(
                  assisted: item.bool("perspectiveAssisted").unwrap_or(false),
                  plugin: None,
                  filter: None,
 +                color_overlay: None,
++                smart_object: None,
 +                overlay_read_only: false,
                  marks: Default::default(),
              });
              if !uuid.is_empty() {
-@@ -712,6 +716,8 @@ fn add_item(
+@@ -712,6 +718,9 @@ fn add_item(
                      assisted: false,
                      plugin: None,
                      filter: None,
 +                    color_overlay: None,
++                    smart_object: None,
 +                    overlay_read_only: false,
                      marks: Default::default(),
                  });
                  if let Some(m) = mask.string("UUID") {
 diff --git a/crates/engine/src/psd.rs b/crates/engine/src/psd.rs
-index c7166a4..ce6f193 100644
+index c7166a4..402dd96 100644
 --- a/crates/engine/src/psd.rs
 +++ b/crates/engine/src/psd.rs
-@@ -15,6 +15,12 @@
+@@ -15,6 +15,13 @@
  //! short, or that doesn't unpack, comes in as far as it reads.
  
  mod text;
@@ -2733,10 +2991,11 @@ index c7166a4..ce6f193 100644
 +pub use print_source::PrintLayerSource;
 +mod overlay;
 +pub mod preserve;
++pub mod smart;
  
  #[cfg(test)]
  mod tests;
-@@ -137,7 +143,7 @@ impl Source for FileSource {
+@@ -137,7 +144,7 @@ impl Source for FileSource {
  }
  
  /// What a file is, as far as reading its pixels goes.
@@ -2745,7 +3004,7 @@ index c7166a4..ce6f193 100644
  struct Format {
      width: u32,
      height: u32,
-@@ -146,6 +152,7 @@ struct Format {
+@@ -146,6 +153,7 @@ struct Format {
      colour: Colour,
      /// An indexed file's colours (its colour mode data).
      palette: [[u8; 3]; 256],
@@ -2753,7 +3012,7 @@ index c7166a4..ce6f193 100644
      /// PSB: some lengths take eight bytes.
      big: bool,
  }
-@@ -279,6 +286,12 @@ impl<S: Source + ?Sized> PsdArtwork<'_, S> {
+@@ -279,6 +287,12 @@ impl<S: Source + ?Sized> PsdArtwork<'_, S> {
  
  /// Opens a PSD or PSB from `src`: its document, its layers' pixels read as they are asked for.
  pub fn open<S: Source + ?Sized>(src: &S) -> Result<PsdArtwork<'_, S>, PsdError> {
@@ -2766,7 +3025,7 @@ index c7166a4..ce6f193 100644
      let psd = parse(src)?;
      let (w, h) = (psd.format.width, psd.format.height);
      // a canvas this device can't hold (its sides, or not one layer's worth of memory for it) is
-@@ -287,22 +300,53 @@ pub fn open<S: Source + ?Sized>(src: &S) -> Result<PsdArtwork<'_, S>, PsdError>
+@@ -287,22 +301,53 @@ pub fn open<S: Source + ?Sized>(src: &S) -> Result<PsdArtwork<'_, S>, PsdError>
      if w > most || h > most || layer_room_for(w, h) == 0 {
          return Err(PsdError::TooLarge);
      }
@@ -2828,7 +3087,7 @@ index c7166a4..ce6f193 100644
          return Err(PsdError::TooManyLayers(cap));
      }
      // nothing to bring, or the records unread: the flattened picture
-@@ -325,7 +369,9 @@ fn open_within<S: Source + ?Sized>(psd: Parsed<'_, S>, cap: usize) -> Result<Psd
+@@ -325,7 +370,9 @@ fn open_within<S: Source + ?Sized>(psd: Parsed<'_, S>, cap: usize) -> Result<Psd
      if let Some(dpi) = psd.resources.dpi {
          document.dpi = dpi;
      }
@@ -2839,12 +3098,13 @@ index c7166a4..ce6f193 100644
          match Profile::from_name(&icc.name) {
              Some(builtin) => document.profile = builtin,
              None if icc.space == Space::Rgb => {
-@@ -470,6 +516,12 @@ impl Window {
+@@ -470,6 +517,13 @@ impl Window {
  
  /// A layer as the file has it.
  struct Record {
 +    start: u64,
 +    pixel_editable: bool,
++    smart: bool,
 +    overlay: Option<crate::document::ColorOverlay>,
 +    style_blocked: bool,
 +    legacy_fx: bool,
@@ -2852,7 +3112,7 @@ index c7166a4..ce6f193 100644
      rect: Rect,
      /// Each channel (0.. colours, -1 alpha, -2 mask) and where its data is.
      channels: Vec<Channel>,
-@@ -586,9 +638,14 @@ fn head<S: Source + ?Sized>(src: &S) -> Result<Head, PsdError> {
+@@ -586,9 +640,14 @@ fn head<S: Source + ?Sized>(src: &S) -> Result<Head, PsdError> {
      let mut data = c.sub(n).ok_or(damaged("colour data"))?;
      let table = if mode == 2 { data.bytes(n.min(768)).unwrap_or_default() } else { Vec::new() };
      let (colour, sample, palette) = format_of(mode, depth, &table)?;
@@ -2868,7 +3128,7 @@ index c7166a4..ce6f193 100644
      // the layers' section; cut short, what of it there is (and no flattened picture after it)
      let n = c.len(big).ok_or(damaged("layers"))?;
      let from = c.at;
-@@ -636,6 +693,7 @@ fn layer_info<S: Source + ?Sized>(mut c: Cursor<'_, S>, f: &Format) -> Result<Ve
+@@ -636,6 +695,7 @@ fn layer_info<S: Source + ?Sized>(mut c: Cursor<'_, S>, f: &Format) -> Result<Ve
      let count = usize::from(c.i16().ok_or(damaged("layers"))?.unsigned_abs());
      let mut records = Vec::with_capacity(count.min(1024));
      for _ in 0..count {
@@ -2876,17 +3136,18 @@ index c7166a4..ce6f193 100644
          let (top, left, bottom, right) = (c.i32(), c.i32(), c.i32(), c.i32());
          let (Some(top), Some(left), Some(bottom), Some(right)) = (top, left, bottom, right) else {
              return Err(damaged("layer"));
-@@ -660,6 +718,9 @@ fn layer_info<S: Source + ?Sized>(mut c: Cursor<'_, S>, f: &Format) -> Result<Ve
+@@ -660,6 +720,10 @@ fn layer_info<S: Source + ?Sized>(mut c: Cursor<'_, S>, f: &Format) -> Result<Ve
          let extra = c.sub(extra).ok_or(damaged("layer"))?;
          let rect = Rect { top, left, bottom, right };
          let mut record = Record {
 +            start,
 +            pixel_editable: true,
++            smart: false,
 +            overlay: None, style_blocked: false, legacy_fx: false, modern_fx: false,
              rect,
              channels,
              blend,
-@@ -715,7 +776,21 @@ fn read_extra<S: Source + ?Sized>(mut x: Cursor<'_, S>, f: &Format, record: &mut
+@@ -715,7 +779,23 @@ fn read_extra<S: Source + ?Sized>(mut x: Cursor<'_, S>, f: &Format, record: &mut
      record.name = String::from_utf8_lossy(&pascal).replace('\u{FFFD}', "");
      let _ = x.skip(u64::from((4 - (u32::from(len) + 1) % 4) % 4));
      while let Some(mut b) = next_block(&mut x, f.big) {
@@ -2894,6 +3155,8 @@ index c7166a4..ce6f193 100644
 +        // Their records can travel verbatim but are not targets for raster write-back.
 +        record.pixel_editable &= matches!(&b.key, b"luni"|b"lyid"|b"lspf"|b"lclr"|b"fxrp"|b"lfx2"|b"lmfx"|b"lfxs"|b"lrFX"|b"iOpa"|b"knko"|b"clbl"|b"infx"|b"brst"|b"tsly"|b"lyvr"|b"shmd"|b"lmgm"|b"vmgm"|b"vmsk"|b"vsms"|b"lnsr"|b"lmos"|b"artb");
          match &b.key {
++            b"SoLd" | b"SoLE" => record.smart |= b.data.array::<4>() == Some(*b"soLD"),
++            b"PlLd" | b"plLd" => record.smart |= b.data.array::<4>() == Some(*b"plcL"),
 +            b"lrFX" => record.legacy_fx = true,
 +            b"lfx2" | b"lmfx" | b"lfxs" => {
 +                record.style_blocked |= record.modern_fx;
@@ -2908,7 +3171,7 @@ index c7166a4..ce6f193 100644
              b"luni" if b.data.remaining() <= MOST_NAME => {
                  let data = b.data.bytes(b.data.remaining()).unwrap_or_default();
                  let mut d = Reader::new(&data);
-@@ -762,9 +837,9 @@ fn next_block<'s, S: Source + ?Sized>(c: &mut Cursor<'s, S>, big: bool) -> Optio
+@@ -762,9 +842,9 @@ fn next_block<'s, S: Source + ?Sized>(c: &mut Cursor<'s, S>, big: bool) -> Optio
      }
      let key = c.array::<4>()?;
      // in a PSB these keep eight-byte lengths
@@ -2920,7 +3183,7 @@ index c7166a4..ce6f193 100644
      ];
      let n = if big && LONG.contains(&&key) { c.u64()? } else { u64::from(c.u32()?) };
      let data = c.sub(n)?;
-@@ -790,15 +865,23 @@ impl<S: Source + ?Sized> Parsed<'_, S> {
+@@ -790,15 +870,23 @@ impl<S: Source + ?Sized> Parsed<'_, S> {
          let (w, h) = f.canvas();
          let mut out = vec![0u8; w * h * 4];
          let ww = win.width();
@@ -2945,7 +3208,16 @@ index c7166a4..ce6f193 100644
                  *px = premultiply([r, g, b, a]);
              }
          }
-@@ -1112,6 +1195,13 @@ fn merged_rows<S: Source + ?Sized>(
+@@ -830,7 +918,7 @@ impl<S: Source + ?Sized> Parsed<'_, S> {
+     /// The colour of a layer that shows as one opaque colour over the whole canvas: a background.
+     fn uniform(&self, r: &Record) -> Option<[u8; 3]> {
+         let f = &self.format;
+-        let shown_as_is = !r.hidden && r.opacity == 255 && r.text.is_none() && r.section.is_none_or(|s| s == 0);
++        let shown_as_is = !r.smart && !r.hidden && r.opacity == 255 && r.text.is_none() && r.section.is_none_or(|s| s == 0);
+         let unmasked = r.mask().is_none_or(|m| m.hidden);
+         let win = r.window(f).filter(|w| w.whole(f) && shown_as_is && unmasked)?;
+         let alpha = r.channel(-1).map(|ch| channel_window(self.src, ch, r.rect, win, f, false, 0));
+@@ -1112,6 +1200,13 @@ fn merged_rows<S: Source + ?Sized>(
      f: &Format,
      channels: u16,
      mut row: impl FnMut(usize, &[u8]),
@@ -2959,7 +3231,7 @@ index c7166a4..ce6f193 100644
  ) -> bool {
      let (w, h) = f.canvas();
      let colours = f.colour.channels();
-@@ -1187,23 +1277,32 @@ fn merged_rows<S: Source + ?Sized>(
+@@ -1187,23 +1282,32 @@ fn merged_rows<S: Source + ?Sized>(
      let mut lines: Vec<Vec<u8>> = (0..wanted).map(|_| Vec::with_capacity(bytes)).collect();
      let mut samples: Vec<Vec<u8>> = (0..wanted).map(|_| vec![0u8; w]).collect();
      let mut rgba = vec![0u8; w * 4];
@@ -2995,7 +3267,7 @@ index c7166a4..ce6f193 100644
      }
      any
  }
-@@ -1257,6 +1356,11 @@ fn rgb(f: &Format, s: impl Fn(usize) -> u8) -> [u8; 3] {
+@@ -1257,6 +1361,11 @@ fn rgb(f: &Format, s: impl Fn(usize) -> u8) -> [u8; 3] {
          Colour::Lab => lab_to_srgb(s(0), s(1), s(2)),
          Colour::Rgb => [s(0), s(1), s(2)],
          Colour::Cmyk => {
@@ -3007,16 +3279,17 @@ index c7166a4..ce6f193 100644
              let k = u16::from(s(3));
              [0, 1, 2].map(|c| ((u16::from(s(c)) * k + 127) / 255) as u8)
          }
-@@ -1311,6 +1415,8 @@ fn paint_layer(id: LayerId, name: String, parent: Option<LayerId>) -> Layer {
+@@ -1311,6 +1420,9 @@ fn paint_layer(id: LayerId, name: String, parent: Option<LayerId>) -> Layer {
          assisted: false,
          plugin: None,
          filter: None,
 +        color_overlay: None,
++        smart_object: None,
 +        overlay_read_only: false,
          marks: Default::default(),
      }
  }
-@@ -1324,6 +1430,10 @@ struct Plan {
+@@ -1324,6 +1436,10 @@ struct Plan {
  
  /// The document's layers from the records; the bottom one left out if it is the `background`.
  fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
@@ -3027,7 +3300,7 @@ index c7166a4..ce6f193 100644
      let mut layers = Vec::new();
      let mut pixels = Vec::new();
      let mut next = 1u64;
-@@ -1346,6 +1456,7 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
+@@ -1346,6 +1462,7 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
              // opacity or clipping
              Some(1 | 2) => {
                  let id = open.pop().unwrap_or_else(&mut new_id);
@@ -3035,7 +3308,12 @@ index c7166a4..ce6f193 100644
                  layers.push(Layer {
                      kind: LayerKind::Group,
                      visible: !r.hidden,
-@@ -1367,6 +1478,7 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
+@@ -1363,10 +1480,11 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
+         }
+         // nothing on the canvas and no text: left out, its mask too
+         let on_canvas = r.window(f).is_some();
+-        if !on_canvas && r.text.is_none() {
++        if !on_canvas && r.text.is_none() && !r.smart {
              continue;
          }
          let id = new_id();
@@ -3043,18 +3321,19 @@ index c7166a4..ce6f193 100644
          layers.push(Layer {
              visible: !r.hidden,
              opacity: f32::from(r.opacity) / 255.0,
-@@ -1375,6 +1487,8 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
+@@ -1375,6 +1493,9 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
              locked: r.locked(),
              alpha_lock: r.alpha_locked(),
              text: r.text.clone(),
 +            color_overlay: r.overlay.clone(),
-+            overlay_read_only: r.style_blocked || (r.legacy_fx && !r.modern_fx) || !r.pixel_editable,
++            overlay_read_only: r.style_blocked || (r.legacy_fx && !r.modern_fx) || (!r.pixel_editable && !r.smart),
++            smart_object: r.smart.then_some(crate::document::SmartObject::Photoshop),
              ..paint_layer(id, name, open.last().copied())
          });
          if on_canvas {
 diff --git a/crates/engine/src/psd/overlay.rs b/crates/engine/src/psd/overlay.rs
 new file mode 100644
-index 0000000..7820edf
+index 0000000..2952bd4
 --- /dev/null
 +++ b/crates/engine/src/psd/overlay.rs
 @@ -0,0 +1,381 @@
@@ -3193,12 +3472,12 @@ index 0000000..7820edf
 +    }))
 +}
 +
-+fn id(out: &mut Vec<u8>, key: &[u8]) {
++pub(super) fn id(out: &mut Vec<u8>, key: &[u8]) {
 +    let n = if key.len() == 4 { 0 } else { key.len() as u32 };
 +    out.extend(n.to_be_bytes());
 +    out.extend(key);
 +}
-+fn obj(class: &[u8], fields: Vec<(&[u8], &[u8], Vec<u8>)>) -> Vec<u8> {
++pub(super) fn obj(class: &[u8], fields: Vec<(&[u8], &[u8], Vec<u8>)>) -> Vec<u8> {
 +    let mut out = vec![0; 4];
 +    id(&mut out, class);
 +    out.extend((fields.len() as u32).to_be_bytes());
@@ -3441,7 +3720,7 @@ index 0000000..7820edf
 +}
 diff --git a/crates/engine/src/psd/preserve.rs b/crates/engine/src/psd/preserve.rs
 new file mode 100644
-index 0000000..33288dc
+index 0000000..883c1d2
 --- /dev/null
 +++ b/crates/engine/src/psd/preserve.rs
 @@ -0,0 +1,696 @@
@@ -3459,7 +3738,7 @@ index 0000000..33288dc
 +    copy_range(src, out, 0, src.size())
 +}
 +
-+fn copy_range(src: &(impl Source + ?Sized), out: &mut impl Write, from: u64, end: u64) -> io::Result<()> {
++pub(super) fn copy_range(src: &(impl Source + ?Sized), out: &mut impl Write, from: u64, end: u64) -> io::Result<()> {
 +    if from > end || end > src.size() {
 +        return Err(invalid("PSD section bounds"));
 +    }
@@ -3476,12 +3755,12 @@ index 0000000..33288dc
 +    Ok(())
 +}
 +
-+fn set_u32(out: &mut (impl Write + Seek), at: u64, value: u64) -> io::Result<()> {
++pub(super) fn set_u32(out: &mut (impl Write + Seek), at: u64, value: u64) -> io::Result<()> {
 +    out.seek(SeekFrom::Start(at))?;
 +    out.write_all(&u32::try_from(value).map_err(|_| invalid("PSD section exceeds 4 GiB"))?.to_be_bytes())
 +}
 +
-+fn set_length(out: &mut (impl Write + Seek), at: u64, value: u64, big: bool) -> io::Result<()> {
++pub(super) fn set_length(out: &mut (impl Write + Seek), at: u64, value: u64, big: bool) -> io::Result<()> {
 +    if !big { return set_u32(out, at, value); }
 +    out.seek(SeekFrom::Start(at))?;
 +    out.write_all(&value.to_be_bytes())
@@ -3793,7 +4072,7 @@ index 0000000..33288dc
 +    Ok(())
 +}
 +
-+fn write_tag_data(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
++pub(super) fn write_tag_data(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
 +    out.write_all(&u32::try_from(bytes.len()).map_err(|_| invalid("PSD tag size"))?.to_be_bytes())?;
 +    out.write_all(bytes)?;
 +    if bytes.len() % 2 != 0 { out.write_all(&[0])?; }
@@ -4058,7 +4337,7 @@ index 0000000..33288dc
 +    Ok(())
 +}
 +
-+fn decode(src: &(impl Source + ?Sized), ch: &Channel, w: usize, h: usize, big: bool) -> io::Result<Vec<u8>> {
++pub(super) fn decode(src: &(impl Source + ?Sized), ch: &Channel, w: usize, h: usize, big: bool) -> io::Result<Vec<u8>> {
 +    let mut c = Cursor::new(src, ch.at, ch.at + ch.len);
 +    let n = w * h;
 +    let compression = c.u16().ok_or_else(|| invalid("PSD compression"))?;
@@ -4379,6 +4658,460 @@ index 0000000..561f5fd
 +                let row = decoder.next_row()?;
 +                if *predict { undo_prediction(row,width,1); }
 +                Some(row)
++            }
++        }
++    }
++}
+diff --git a/crates/engine/src/psd/smart.rs b/crates/engine/src/psd/smart.rs
+new file mode 100644
+index 0000000..ebed047
+--- /dev/null
++++ b/crates/engine/src/psd/smart.rs
+@@ -0,0 +1,448 @@
++//! Photoshop embedded raster documents. The parent retains its native mask, effects, channels
++//! and layer ID. Only its placement tags and the global embedded-file table are extended.
++use super::preserve::{copy_range, decode, set_length, write_tag_data};
++use super::*;
++use crate::document::ColorOverlay;
++use std::collections::BTreeMap;
++use std::io::{self, Seek, SeekFrom, Write};
++
++pub struct Placement {
++    pub asset: String,
++    pub instance: String,
++    /// A fresh ProCraft document has no native outer style record yet.
++    pub style: Option<ColorOverlay>,
++}
++
++fn bad() -> io::Error {
++    io::Error::other("智能对象的原生 PSD 记录不完整或格式暂不支持。")
++}
++
++pub fn imported(src: &(impl Source + ?Sized)) -> io::Result<BTreeMap<usize, bool>> {
++    let p = parse(src).map_err(|_| bad())?;
++    if p.records_damaged {
++        return Err(bad());
++    }
++    Ok(p.records
++        .iter()
++        .enumerate()
++        .filter(|(_, r)| r.smart)
++        .map(|(i, r)| (i, r.style_blocked || (r.legacy_fx && !r.modern_fx)))
++        .collect())
++}
++
++fn long(v: i32) -> Vec<u8> {
++    v.to_be_bytes().to_vec()
++}
++fn real(v: f64) -> Vec<u8> {
++    v.to_be_bytes().to_vec()
++}
++
++fn unicode(text: &str) -> Vec<u8> {
++    let mut out = ((text.encode_utf16().count() + 1) as u32).to_be_bytes().to_vec();
++    for unit in text.encode_utf16().chain(std::iter::once(0)) {
++        out.extend(unit.to_be_bytes());
++    }
++    out
++}
++
++fn enumeration(kind: &[u8], value: &[u8]) -> Vec<u8> {
++    let mut out = Vec::new();
++    overlay::id(&mut out, kind);
++    overlay::id(&mut out, value);
++    out
++}
++
++fn tags(rect: Rect, placement: &Placement, dpi: f32) -> (Vec<u8>, Vec<u8>) {
++    let obj = overlay::obj;
++    let [l, t, r, b] = [rect.left, rect.top, rect.right, rect.bottom].map(f64::from);
++    let corners = [l, t, r, t, r, b, l, b];
++    let bounds = obj(
++        b"classFloatRect",
++        vec![
++            (b"Top ", b"doub", real(t)),
++            (b"Left", b"doub", real(l)),
++            (b"Btom", b"doub", real(b)),
++            (b"Rght", b"doub", real(r)),
++        ],
++    );
++    let warp = obj(
++        b"warp",
++        vec![
++            (b"warpStyle", b"enum", enumeration(b"warpStyle", b"warpNone")),
++            (b"warpValue", b"doub", real(0.)),
++            (b"warpPerspective", b"doub", real(0.)),
++            (b"warpPerspectiveOther", b"doub", real(0.)),
++            (b"warpRotate", b"enum", enumeration(b"Ornt", b"Hrzn")),
++            (b"bounds", b"Objc", bounds),
++            (b"uOrder", b"long", long(4)),
++            (b"vOrder", b"long", long(4)),
++        ],
++    );
++    let mut legacy = b"plcL".to_vec();
++    legacy.extend(long(3));
++    legacy.push(placement.asset.len() as u8);
++    legacy.extend(placement.asset.as_bytes());
++    for x in [1, 1, 16, 2] {
++        legacy.extend(long(x));
++    }
++    let mut transform = long(8);
++    for v in corners {
++        legacy.extend(real(v));
++        transform.extend(b"doub");
++        transform.extend(real(v));
++    }
++    legacy.extend(long(0));
++    legacy.extend(long(16));
++    legacy.extend(&warp);
++    let size = obj(b"Pnt ", vec![(b"Wdth", b"doub", real(r - l)), (b"Hght", b"doub", real(b - t))]);
++    let time = obj(b"null", vec![(b"numerator", b"long", long(0)), (b"denominator", b"long", long(600))]);
++    let mut resolution = b"#Rsl".to_vec();
++    resolution.extend(real(f64::from(dpi)));
++    let comps = obj(b"null", vec![(b"compID", b"long", long(-1)), (b"originalCompID", b"long", long(-1))]);
++    let data = obj(
++        b"null",
++        vec![
++            (b"Idnt", b"TEXT", unicode(&placement.asset)),
++            (b"placed", b"TEXT", unicode(&placement.instance)),
++            (b"PgNm", b"long", long(1)),
++            (b"totalPages", b"long", long(1)),
++            (b"Crop", b"long", long(1)),
++            (b"frameStep", b"Objc", time.clone()),
++            (b"duration", b"Objc", time),
++            (b"frameCount", b"long", long(1)),
++            (b"Annt", b"long", long(16)),
++            (b"Type", b"long", long(2)),
++            (b"Trnf", b"VlLs", transform.clone()),
++            (b"nonAffineTransform", b"VlLs", transform),
++            (b"warp", b"Objc", warp),
++            (b"Sz  ", b"Objc", size),
++            (b"Rslt", b"UntF", resolution),
++            (b"comp", b"long", long(-1)),
++            (b"compInfo", b"Objc", comps),
++        ],
++    );
++    let mut modern = b"soLD".to_vec();
++    modern.extend(long(4));
++    modern.extend(long(16));
++    modern.extend(data);
++    (legacy, modern)
++}
++
++fn pad(out: &mut impl Write, size: u64, alignment: u64) -> io::Result<()> {
++    out.write_all(&[0; 3][..((alignment - size % alignment) % alignment) as usize])
++}
++
++fn length_block<W: Write + Seek>(
++    out: &mut W,
++    big: bool,
++    body: impl FnOnce(&mut W) -> io::Result<()>,
++) -> io::Result<()> {
++    let at = out.stream_position()?;
++    out.write_all(if big { &[0; 8] } else { &[0; 4] })?;
++    let start = out.stream_position()?;
++    body(out)?;
++    let end = out.stream_position()?;
++    set_length(out, at, end - start, big)?;
++    out.seek(SeekFrom::Start(end))?;
++    Ok(())
++}
++
++fn resource(out: &mut impl Write, id: u16, data: &[u8]) -> io::Result<()> {
++    out.write_all(b"8BIM")?;
++    out.write_all(&id.to_be_bytes())?;
++    out.write_all(&[0; 2])?;
++    write_tag_data(out, data)
++}
++
++fn child<W: Write + Seek>(src: &(impl Source + ?Sized), out: &mut W, h: &Head, r: &Record) -> io::Result<()> {
++    let f = &h.format;
++    let empty = r.rect.width() == 0 || r.rect.height() == 0;
++    let (w, height) = if empty { (1, 1) } else { (r.rect.width(), r.rect.height()) };
++    // Photoshop accepts a transparent one-pixel child for a layer without painted bounds.
++    let blank: Vec<Channel> =
++        (0..f.colour.channels() as i16).chain(std::iter::once(-1)).map(|id| Channel { id, at: 0, len: 3 }).collect();
++    let mut channels = if empty {
++        blank.iter().collect()
++    } else {
++        (0..f.colour.channels()).map(|i| r.channel(i as i16).ok_or_else(bad)).collect::<io::Result<Vec<_>>>()?
++    };
++    if !empty {
++        channels.extend(r.channel(-1));
++    }
++    let alpha = channels.iter().any(|c| c.id == -1);
++    out.write_all(b"8BPS")?;
++    out.write_all(&(if f.big { 2u16 } else { 1 }).to_be_bytes())?;
++    out.write_all(&[0; 6])?;
++    out.write_all(&(channels.len() as u16).to_be_bytes())?;
++    out.write_all(&(height as u32).to_be_bytes())?;
++    out.write_all(&(w as u32).to_be_bytes())?;
++    // Same depth, colour mode and ink profile as the outer file.
++    copy_range(src, out, 22, 26)?;
++    out.write_all(&[0; 4])?;
++    length_block(out, false, |out| {
++        if let Some(dpi) = h.resources.dpi {
++            let mut axis = ((dpi * 65536.).round() as u32).to_be_bytes().to_vec();
++            axis.extend([0, 1, 0, 1]);
++            resource(out, 1005, &[axis.as_slice(), axis.as_slice()].concat())?;
++        }
++        if let Some(icc) = &h.resources.icc {
++            resource(out, 1039, icc)?;
++        }
++        Ok(())
++    })?;
++    length_block(out, f.big, |out| {
++        length_block(out, f.big, |out| {
++            let start = out.stream_position()?;
++            out.write_all(&(if alpha { -1i16 } else { 1 }).to_be_bytes())?;
++            for v in [0, 0, height as u32, w as u32] {
++                out.write_all(&v.to_be_bytes())?;
++            }
++            out.write_all(&(channels.len() as u16).to_be_bytes())?;
++            for ch in &channels {
++                out.write_all(&ch.id.to_be_bytes())?;
++                if f.big {
++                    out.write_all(&ch.len.to_be_bytes())?;
++                } else {
++                    out.write_all(&u32::try_from(ch.len).map_err(|_| bad())?.to_be_bytes())?;
++                }
++            }
++            out.write_all(b"8BIMnorm")?;
++            out.write_all(&[255, 0, 8, 0])?;
++            length_block(out, false, |out| {
++                out.write_all(&[0; 8])?;
++                let (name, uni) = crate::formats::psd_layer_names(&r.name);
++                out.write_all(&name)?;
++                out.write_all(b"8BIMluni")?;
++                write_tag_data(out, &uni)
++            })?;
++            for ch in &channels {
++                if empty {
++                    out.write_all(&[0, 0, 0])?;
++                } else {
++                    copy_range(src, out, ch.at, ch.at + ch.len)?;
++                }
++            }
++            let size = out.stream_position()? - start;
++            pad(out, size, 2)
++        })?;
++        out.write_all(&[0; 4])
++    })?;
++    // Reuse the encoded channels' scanlines for an RLE composite. Other compressions are
++    // decoded one plane at a time. The editable layer above always retains the original bytes.
++    let table_size = height as u64 * if f.big { 4 } else { 2 };
++    let rle = !empty
++        && channels.iter().all(|ch| {
++            let mut compression = [0; 2];
++            ch.len >= 2 + table_size && src.read_at(ch.at, &mut compression) && compression == [0, 1]
++        });
++    out.write_all(&u16::from(rle).to_be_bytes())?;
++    if rle {
++        for ch in &channels {
++            copy_range(src, out, ch.at + 2, ch.at + 2 + table_size)?;
++        }
++        for ch in &channels {
++            copy_range(src, out, ch.at + 2 + table_size, ch.at + ch.len)?;
++        }
++    } else {
++        for ch in channels {
++            if empty {
++                out.write_all(&[0])?;
++            } else {
++                out.write_all(&decode(src, ch, w, height, f.big)?)?;
++            }
++        }
++    }
++    Ok(())
++}
++
++fn append_assets<W: Write + Seek>(
++    src: &(impl Source + ?Sized),
++    out: &mut W,
++    h: &Head,
++    records: &[Record],
++    placements: &BTreeMap<usize, Placement>,
++) -> io::Result<()> {
++    let mut stored = std::collections::BTreeSet::new();
++    for (idx, p) in placements {
++        if !stored.insert(&p.asset) {
++            continue;
++        }
++        let r = &records[*idx];
++        let start = out.stream_position()?;
++        length_block(out, true, |out| {
++            out.write_all(b"liFD")?;
++            out.write_all(&2u32.to_be_bytes())?;
++            out.write_all(&[p.asset.len() as u8])?;
++            out.write_all(p.asset.as_bytes())?;
++            let filename: String = r
++                .name
++                .chars()
++                .take(90)
++                .map(|c| if c.is_control() || "/\\:*?\"<>|".contains(c) { '_' } else { c })
++                .collect();
++            let extension = if h.format.big { "psb" } else { "psd" };
++            out.write_all(&unicode(&format!("{filename}.{extension}")))?;
++            out.write_all(if h.format.big { b"8BPB8BIM" } else { b"8BPS8BIM" })?;
++            let len_at = out.stream_position()?;
++            out.write_all(&[0; 9])?; // 64-bit payload length, followed by no open-file descriptor
++            let data = out.stream_position()?;
++            child(src, out, h, r)?;
++            let end = out.stream_position()?;
++            set_length(out, len_at, end - data, true)?;
++            out.seek(SeekFrom::Start(end))?;
++            Ok(())
++        })?;
++        let size = out.stream_position()? - start;
++        pad(out, size, 4)?;
++    }
++    Ok(())
++}
++
++pub fn write<W: Write + Seek>(
++    src: &(impl Source + ?Sized),
++    out: &mut W,
++    placements: &BTreeMap<usize, Placement>,
++) -> io::Result<()> {
++    let h = head(src).map_err(|_| bad())?;
++    let f = &h.format;
++    if f.sample != 1 || !matches!(f.colour, Colour::Rgb | Colour::Cmyk) {
++        return Err(bad());
++    }
++    let (start, end) = h.section;
++    let width = if f.big { 8 } else { 4 };
++    let mut section = Cursor::new(src, start, end);
++    let n = section.len(f.big).ok_or_else(bad)?;
++    let info = section.sub(n).ok_or_else(bad)?;
++    let records = layer_info(info, f).map_err(|_| bad())?;
++    let data = records.iter().flat_map(|r| &r.channels).next().ok_or_else(bad)?.at;
++    for i in placements.keys() {
++        if !records.get(*i).is_some_and(|r| r.pixel_editable && r.section.is_none() && !r.smart) {
++            return Err(bad());
++        }
++    }
++    copy_range(src, out, 0, start - width)?;
++    length_block(out, f.big, |out| {
++        length_block(out, f.big, |out| {
++            copy_range(src, out, start + width, records[0].start)?;
++            for (i, r) in records.iter().enumerate() {
++                let end = records.get(i + 1).map_or(data, |r| r.start);
++                let Some(p) = placements.get(&i) else {
++                    copy_range(src, out, r.start, end)?;
++                    continue;
++                };
++                let size_at = r.start + 18 + (if f.big { 10 } else { 6 }) * r.channels.len() as u64 + 12;
++                copy_range(src, out, r.start, size_at)?;
++                length_block(out, false, |out| {
++                    copy_range(src, out, size_at + 4, end)?;
++                    let bounds = if r.rect.width() == 0 || r.rect.height() == 0 {
++                        Rect { top: 0, left: 0, bottom: 1, right: 1 }
++                    } else {
++                        r.rect
++                    };
++                    let (legacy, modern) = tags(bounds, p, h.resources.dpi.unwrap_or(72.));
++                    out.write_all(b"8BIMPlLd")?;
++                    write_tag_data(out, &legacy)?;
++                    out.write_all(b"8BIMSoLd")?;
++                    write_tag_data(out, &modern)?;
++                    if let Some(style) = p.style.as_ref().filter(|_| !r.modern_fx) {
++                        out.write_all(b"8BIMlfx2")?;
++                        write_tag_data(out, &overlay::update(None, style, f).ok_or_else(bad)?)?;
++                    }
++                    Ok(())
++                })?;
++            }
++            copy_range(src, out, data, section.at)
++        })?;
++        let mut copied = section.at;
++        if section.remaining() == 0 {
++            out.write_all(&[0; 4])?;
++        } else {
++            let mask = section.u32().ok_or_else(bad)?;
++            section.skip(mask.into()).ok_or_else(bad)?;
++        }
++        let mut found = false;
++        while section.remaining() > 3 {
++            let block = next_block(&mut section, f.big).ok_or_else(bad)?;
++            if matches!(&block.key, b"Layr" | b"Lr16" | b"Lr32") {
++                return Err(bad());
++            }
++            if block.key == *b"lnk2" {
++                if found {
++                    return Err(bad());
++                }
++                found = true;
++                copy_range(src, out, copied, block.data.at - width)?;
++                length_block(out, f.big, |out| {
++                    copy_range(src, out, block.data.at, block.data.end)?;
++                    append_assets(src, out, &h, &records, placements)
++                })?;
++                copied = block.data.end;
++            }
++        }
++        copy_range(src, out, copied, end)?;
++        if !found {
++            out.write_all(b"8BIMlnk2")?;
++            length_block(out, f.big, |out| append_assets(src, out, &h, &records, placements))?;
++        }
++        Ok(())
++    })?;
++    copy_range(src, out, end, src.size())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::document::BlendMode;
++    use crate::formats::{PsdKind, PsdLayer};
++    use std::io::Cursor as Buffer;
++
++    #[test]
++    fn native_embedded_document_contains_original_pixels_and_reimports_as_a_placement() {
++        for alpha in [0, 169] {
++            let rgba = [103, 94, 82, alpha].repeat(12);
++            let layer = PsdLayer {
++                name: "花瓣",
++                kind: PsdKind::Pixels { rgba: &rgba, mask: None },
++                opacity: 0.8,
++                visible: true,
++                blend: BlendMode::Normal,
++                clipped: false,
++            };
++            let base = crate::formats::psd(4, 3, 300., &[], &[layer], &rgba, None);
++            let spec = Placement {
++                asset: "90cf61bd-9cdb-4205-b492-fa1b33c6bc13".into(),
++                instance: "d06d8391-c725-4c17-a948-200ee9524941".into(),
++                style: None,
++            };
++            let mut result = Buffer::new(Vec::new());
++            write(&base[..], &mut result, &[(0, spec)].into()).unwrap();
++            let buf = result.into_inner();
++            let parsed = parse(&buf[..]).unwrap();
++            assert_eq!(imported(&buf[..]).unwrap().get(&0), Some(&false));
++            assert_eq!(parsed.records[0].name, "花瓣");
++            assert_eq!(parsed.records[0].opacity, 204);
++            let mut contents = None;
++            for (offset, sig) in buf.windows(6).enumerate().skip(1) {
++                if sig == b"8BPS\x00\x01" {
++                    contents = Some(&buf[offset..]);
++                    break;
++                }
++            }
++            let child = parse(contents.unwrap()).unwrap();
++            assert_eq!(child.records.len(), 1);
++            assert_eq!(child.records[0].opacity, 255);
++            assert!(child.resources.dpi.is_some_and(|n| n == 300.));
++            if alpha != 0 {
++                assert_eq!(child.format.canvas(), (4, 3));
++                for (i, expected) in [(0, 103), (1, 94), (2, 82), (-1, 169)] {
++                    let values = decode(child.src, child.records[0].channel(i).unwrap(), 4, 3, false).unwrap();
++                    assert_eq!(values, vec![expected; 12]);
++                }
++            } else {
++                let (w, h) = child.format.canvas();
++                let plane = decode(child.src, child.records[0].channel(-1).unwrap(), w, h, false).unwrap();
++                assert!(plane.iter().all(|&v| v == 0));
 +            }
 +        }
 +    }
@@ -7782,7 +8515,7 @@ index 0000000..dda6c17
 +    }
 +}
 diff --git a/ios/ProCraft/LayersPanel.swift b/ios/ProCraft/LayersPanel.swift
-index 4467be3..7a63fd1 100644
+index 4467be3..877d68f 100644
 --- a/ios/ProCraft/LayersPanel.swift
 +++ b/ios/ProCraft/LayersPanel.swift
 @@ -2,6 +2,17 @@ import PhotosUI
@@ -8154,16 +8887,31 @@ index 4467be3..7a63fd1 100644
          case .ungroup:
              model.ungroup(l)
          case .flatten:
-@@ -1078,11 +1161,23 @@ private struct LayerOptionsMenu: View {
+@@ -1078,11 +1161,38 @@ private struct LayerOptionsMenu: View {
          // a plugin's actions for the layer, after the app's own
          let actions = model.panelPluginActions(.layer)
          let shape = RoundedRectangle(cornerRadius: 24, style: .circular)
 -        let tall = max(CGFloat(rows.count + actions.count) * 38 + 14, 64)
-+        let tall = max(CGFloat(rows.count + actions.count + (layer.canEditColorOverlay ? 1 : 0)) * 38 + 14, 64)
++        let tall = max(CGFloat(rows.count + actions.count + (layer.canEditColorOverlay ? 1 : 0) + (layer.canEmbed ? 1 : 0)) * 38 + 14, 64)
          // the panel hangs from the bar: its own top is the bar's height down the screen
          let top = optionsTop - Pc.barHeight
          let y = min(max(rowY - Pc.barHeight - tall / 2, top), max(maxHeight - tall, top))
          VStack(spacing: 0) {
++            if layer.canEmbed {
++                Button {
++                    if model.session.convertToSmartObject(id: layer.id, assetId: UUID().uuidString.lowercased(),
++                                                          instanceId: UUID().uuidString.lowercased()) {
++                        model.refresh()
++                    }
++                    onDone()
++                } label: {
++                    Text("转换为智能对象")
++                        .font(.system(size: 15))
++                        .foregroundStyle(Pc.menuInk)
++                        .padding(.leading, 19)
++                        .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
++                }.buttonStyle(.plain)
++            }
 +            if layer.canEditColorOverlay {
 +                Text("图层样式 · 颜色叠加")
 +                    .font(.system(size: 15))
@@ -8179,7 +8927,7 @@ index 4467be3..7a63fd1 100644
              ForEach(rows, id: \.option) { r in
                  let ink = r.enabled ? Pc.menuInk : Pc.menuDisabled
                  HStack(spacing: 0) {
-@@ -1139,7 +1234,7 @@ private struct LayerOptionsMenu: View {
+@@ -1139,7 +1249,7 @@ private struct LayerOptionsMenu: View {
          }
          .clipShape(shape)
          .shadow(color: .black.opacity(0.14), radius: 15, y: 6)
@@ -8188,7 +8936,7 @@ index 4467be3..7a63fd1 100644
          .menuTransition(.trailing)
      }
  }
-@@ -1489,13 +1584,14 @@ private struct BlendEditor: View {
+@@ -1489,13 +1599,14 @@ private struct BlendEditor: View {
  
  /// A layer's row.
  private struct LayerRow: View {
@@ -8205,7 +8953,7 @@ index 4467be3..7a63fd1 100644
      let onTap: () -> Void
      let onBlend: () -> Void
      /// On a model: how far in it sits under its mesh, what it says under its name, the button that
-@@ -1524,13 +1620,14 @@ private struct LayerRow: View {
+@@ -1524,13 +1635,14 @@ private struct LayerRow: View {
                  .padding(.leading, 4)
                  .offset(y: mask ? 2 : masked ? -2 : 0)
              ZStack(alignment: .leading) {
@@ -8222,7 +8970,7 @@ index 4467be3..7a63fd1 100644
                          .offset(y: 17.5)
                  }
              }
-@@ -1549,21 +1646,24 @@ private struct LayerRow: View {
+@@ -1549,21 +1661,24 @@ private struct LayerRow: View {
              if mask {
                  Spacer().frame(width: 36)
              } else {
@@ -8253,7 +9001,7 @@ index 4467be3..7a63fd1 100644
          .background(RowFill(shape: shape, fill: fill, layer: l))
          .contentShape(Rectangle())
          .onTapGesture(perform: onTap)
-@@ -1605,9 +1705,53 @@ private func blendLetters(_ model: CanvasModel, _ blend: UInt32) -> String {
+@@ -1605,9 +1720,53 @@ private func blendLetters(_ model: CanvasModel, _ blend: UInt32) -> String {
      return String(words[0].prefix(1)) + words[1].prefix(1).lowercased()
  }
  
@@ -8309,7 +9057,7 @@ index 4467be3..7a63fd1 100644
      let model: CanvasModel
      let layer: LayerInfo
      let fill: Color
-@@ -1615,7 +1759,7 @@ private struct VisibilityBox: View {
+@@ -1615,7 +1774,7 @@ private struct VisibilityBox: View {
  
      var body: some View {
          CheckBox(checked: layer.visible && !layer.soloedOut, fill: fill)
@@ -8318,7 +9066,7 @@ index 4467be3..7a63fd1 100644
              .contentShape(Rectangle())
              .onTapGesture { model.toggleVisible(layer) }
              .onLongPressGesture { model.toggleSolo(layer) }
-@@ -1626,11 +1770,11 @@ private struct VisibilityBox: View {
+@@ -1626,11 +1785,11 @@ private struct VisibilityBox: View {
  /// a window on its layers' rows drawn small; its name, its open or closed arrow and its box. Held
  /// over by a dragged row long enough to take it (`held`), the line or window is outlined.
  private struct GroupRow: View, Animatable {
@@ -8332,7 +9080,7 @@ index 4467be3..7a63fd1 100644
      let onTap: () -> Void
      let held: Bool
      /// 0 open, 1 closed, between as it opens or closes.
-@@ -1651,10 +1795,10 @@ private struct GroupRow: View, Animatable {
+@@ -1651,10 +1810,10 @@ private struct GroupRow: View, Animatable {
          HStack(spacing: 0) {
              window
                  .fill(groupLine)
@@ -8345,7 +9093,7 @@ index 4467be3..7a63fd1 100644
                      }
                  }
                  .clipShape(window)
-@@ -1664,17 +1808,18 @@ private struct GroupRow: View, Animatable {
+@@ -1664,17 +1823,18 @@ private struct GroupRow: View, Animatable {
                      }
                  }
                  .padding(.leading, 4)
@@ -8369,7 +9117,7 @@ index 4467be3..7a63fd1 100644
          .frame(maxWidth: .infinity)
          .frame(height: height)
          .background(RowFill(shape: shape, fill: l.current ? Pc.rowSelected : l.picked ? pickedRow : Pc.layerRow, layer: l))
-@@ -1689,16 +1834,21 @@ private struct GroupRow: View, Animatable {
+@@ -1689,16 +1849,21 @@ private struct GroupRow: View, Animatable {
  private struct GroupContents: View {
      let model: CanvasModel
      let group: LayerInfo
@@ -8393,7 +9141,7 @@ index 4467be3..7a63fd1 100644
          .offset(x: 1, y: 1)
          .allowsHitTesting(false)
      }
-@@ -1719,6 +1869,9 @@ private struct MiniRow: View {
+@@ -1719,6 +1884,9 @@ private struct MiniRow: View {
          let chosen = l.current || l.picked
          let ink = chosen ? Color.white : Pc.panelTitle
          HStack(spacing: 0) {
@@ -8403,7 +9151,7 @@ index 4467be3..7a63fd1 100644
              if group {
                  RoundedRectangle(cornerRadius: 2, style: .circular)
                      .fill(groupLine)
-@@ -1743,6 +1896,9 @@ private struct MiniRow: View {
+@@ -1743,6 +1911,9 @@ private struct MiniRow: View {
              } else if mask {
                  Spacer().frame(width: 36)
              } else {
@@ -8413,7 +9161,7 @@ index 4467be3..7a63fd1 100644
                  Text(verbatim: blendLetters(model, l.blend))
                      .font(.system(size: 14, weight: .semibold))
                      .foregroundStyle(l.locked && !chosen ? lockedLetter : ink)
-@@ -1753,20 +1909,20 @@ private struct MiniRow: View {
+@@ -1753,20 +1924,20 @@ private struct MiniRow: View {
                  .frame(width: 44, height: 47)
              Spacer().frame(width: 8)
          }
@@ -8439,7 +9187,7 @@ index 4467be3..7a63fd1 100644
  
      var body: some View {
          ZStack(alignment: .leading) {
-@@ -1774,17 +1930,18 @@ private struct LockedName: View {
+@@ -1774,17 +1945,18 @@ private struct LockedName: View {
                  PcIconView(PcIcons.lockRow, size: 17, color: ink)
                      .offset(x: 3)
              }
@@ -8469,7 +9217,7 @@ index 4467be3..7a63fd1 100644
              .padding(.trailing, 6)
          }
      }
-@@ -1794,6 +1951,7 @@ private struct LockedName: View {
+@@ -1794,6 +1966,7 @@ private struct LockedName: View {
  /// grey, white for a mask, a checkerboard with alpha lock; a text layer's is its glyph. `top` and
  /// `bottom` say which corners are rounded.
  private struct Thumb: View {
@@ -8477,7 +9225,7 @@ index 4467be3..7a63fd1 100644
      let model: CanvasModel
      let layer: LayerInfo
      let top: Bool
-@@ -1815,15 +1973,21 @@ private struct Thumb: View {
+@@ -1815,18 +1988,32 @@ private struct Thumb: View {
                  Rectangle().fill(layer.kind == .mask ? Color.white : Pc.thumbBackground)
              }
              if layer.text {
@@ -8501,8 +9249,20 @@ index 4467be3..7a63fd1 100644
 +        .frame(width: metrics.thumbnail, height: metrics.thumbnail * 61 / 93)
          .overlay(alignment: .bottomTrailing) {
              // a plugin's layer: its kind's badge in its corner, as its manifest draws it
-             if let badge = layer.pluginBadge {
-@@ -1842,6 +2006,9 @@ private struct Thumb: View {
+-            if let badge = layer.pluginBadge {
++            if layer.smartObject {
++                Image(systemName: "doc.on.doc.fill")
++                    .font(.system(size: 10, weight: .semibold))
++                    .foregroundStyle(.white)
++                    .padding(3)
++                    .background(pluginBadgeBehind, in: RoundedRectangle(cornerRadius: 3))
++                    .padding(2)
++                    .accessibilityLabel("智能对象")
++            } else if let badge = layer.pluginBadge {
+                 ZStack {
+                     RoundedRectangle(cornerRadius: 4, style: .circular).fill(pluginBadgeBehind)
+                     PluginBadgeView(badge: badge, ink: .white, width: 1.5)
+@@ -1842,6 +2029,9 @@ private struct Thumb: View {
              }
          }
          .clipShape(shape)
@@ -8512,7 +9272,7 @@ index 4467be3..7a63fd1 100644
      }
  }
  
-@@ -1890,6 +2057,7 @@ struct CheckBox: View {
+@@ -1890,6 +2080,7 @@ struct CheckBox: View {
  
  /// The background colour's row: its swatch (none shown while hidden) and its visibility box.
  private struct BackgroundRow: View {
@@ -8520,7 +9280,7 @@ index 4467be3..7a63fd1 100644
      let model: CanvasModel
  
      var body: some View {
-@@ -1900,10 +2068,10 @@ private struct BackgroundRow: View {
+@@ -1900,10 +2091,10 @@ private struct BackgroundRow: View {
              HStack(spacing: 0) {
                  RoundedRectangle(cornerRadius: 14, style: .circular)
                      .fill(swatch)
@@ -8533,7 +9293,7 @@ index 4467be3..7a63fd1 100644
                      .foregroundStyle(Pc.panelTitle)
                      .lineLimit(1)
                      .padding(.leading, 14)
-@@ -1912,10 +2080,10 @@ private struct BackgroundRow: View {
+@@ -1912,10 +2103,10 @@ private struct BackgroundRow: View {
              .contentShape(Rectangle())
              .onTapGesture { model.pickBackground() }
              CheckBox(checked: bg.visible, fill: Pc.checkFill)
