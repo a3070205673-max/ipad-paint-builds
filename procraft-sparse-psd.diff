@@ -1450,7 +1450,7 @@ index 0fd0e13..371380b 100644
              .unwrap_or(0);
          if id != 0 {
 diff --git a/crates/core/src/project.rs b/crates/core/src/project.rs
-index 1e26bae..19f9e91 100644
+index 1e26bae..394b7a7 100644
 --- a/crates/core/src/project.rs
 +++ b/crates/core/src/project.rs
 @@ -19,6 +19,8 @@ use procraft_engine::document::{BlendMode, Document, LayerId, LayerKind};
@@ -1494,23 +1494,28 @@ index 1e26bae..19f9e91 100644
          // plugins' layers' data, as it is (an empty file: none yet). One whose file is gone or can't
          // be read takes no strokes, which would draw it again without what its pixels show, and
          // its file is left as it is
-@@ -1991,7 +2002,14 @@ impl CanvasSession {
+@@ -1991,8 +2002,18 @@ impl CanvasSession {
              Ok(pixels)
          };
          run.stage("writing the file", "")?;
 -        write_file_atomically(Path::new(path), |out| {
+-            formats::write_psd(out, w, h, p.doc.dpi, &icc, &layers, &mut read, &p.composite, inks.as_ref())
 +        if p.doc.layers().iter().any(|l| matches!(l.smart_object, Some(procraft_engine::document::SmartObject::Photoshop))) {
 +            return Err(file_error("PSD", "请从原 PSD 工程使用保真导出，以保留嵌入或链接的内容。"));
 +        }
 +        let placements = from.iter().rev().enumerate().filter_map(|(index,source)| {
 +            let PsdFrom::Layer(id,_) = source else { return None };
-+            Some((index, smart_placement(p.doc.layer(*id)?, true)?))
++            Some((index, smart_placement(p.doc.layer(*id)?, false)?))
 +        }).collect();
++        let styles=procraft_engine::psd::new_effect_descriptors(from.iter().enumerate().filter_map(|(i,slot)|{
++            let PsdFrom::Layer(id,_)=slot else{return None};Some((i,p.doc.layer(*id)?))
++        }),&icc).map_err(|e|file_error("PSD",e))?;
 +        write_smart_psd(Path::new(path), &placements, |out| {
-             formats::write_psd(out, w, h, p.doc.dpi, &icc, &layers, &mut read, &p.composite, inks.as_ref())
++            formats::write_styled_psd(out, w, h, p.doc.dpi, &icc, &layers, &mut read, &p.composite, inks.as_ref(), &styles)
          })?;
          self.exported(1.0);
-@@ -2494,6 +2512,26 @@ impl From<MobileError> for std::io::Error {
+         Ok(())
+@@ -2494,6 +2515,26 @@ impl From<MobileError> for std::io::Error {
  
  /// Writes `path` with `write`, given the file (buffered) to write into, as [`write_atomically`]
  /// does: a file that couldn't be written whole is never left there.
@@ -1537,7 +1542,7 @@ index 1e26bae..19f9e91 100644
  fn write_file_atomically(
      path: &Path,
      write: impl FnOnce(&mut std::io::BufWriter<crate::storage::File>) -> std::io::Result<()>,
-@@ -2839,6 +2877,54 @@ pub(crate) enum Opened {
+@@ -2839,6 +2880,54 @@ pub(crate) enum Opened {
      Png(Vec<u8>),
  }
  
@@ -1592,7 +1597,7 @@ index 1e26bae..19f9e91 100644
  impl Opened {
      /// The pixels, `width` × `height`: a layer's file of another size (one a crop's save left as
      /// it was) comes in from its top left corner, cut or with clear pixels to fill, rather than
-@@ -3226,6 +3312,9 @@ pub fn import_pages(
+@@ -3226,6 +3315,9 @@ pub fn import_pages(
              assisted: false,
              plugin: None,
              filter: None,
@@ -1602,7 +1607,7 @@ index 1e26bae..19f9e91 100644
              marks: Default::default(),
          });
      }
-@@ -3332,14 +3421,25 @@ const PACKAGE_PREVIEW: &str = "QuickLook/Thumbnail.png";
+@@ -3332,14 +3424,25 @@ const PACKAGE_PREVIEW: &str = "QuickLook/Thumbnail.png";
  #[uniffi::export]
  pub fn import_psd(path: String, dir: String, name: String) -> PsdOutcome {
      use procraft_engine::psd::{self, FileSource, PsdError};
@@ -1630,7 +1635,7 @@ index 1e26bae..19f9e91 100644
          Ok(a) => a,
          Err(PsdError::TooManyLayers(most)) => {
              return PsdOutcome::TooManyLayers { most: u32::try_from(most).unwrap_or(u32::MAX) };
-@@ -3361,7 +3461,6 @@ pub fn import_psd(path: String, dir: String, name: String) -> PsdOutcome {
+@@ -3361,7 +3464,6 @@ pub fn import_psd(path: String, dir: String, name: String) -> PsdOutcome {
          art.document.layers().len()
      );
      // the folder isn't an artwork until it is whole (taken away if the app stops meanwhile)
@@ -1638,7 +1643,7 @@ index 1e26bae..19f9e91 100644
      match write_psd_artwork(&art, Path::new(&dir), name) {
          Ok(()) => {
              importing.done();
-@@ -3386,10 +3485,21 @@ fn write_psd_artwork<S: procraft_engine::psd::Source + ?Sized>(
+@@ -3386,10 +3488,21 @@ fn write_psd_artwork<S: procraft_engine::psd::Source + ?Sized>(
      let (w, h) = (art.document.width(), art.document.height());
      fs::create_dir_all(dir.join("layers")).map_err(|e| file_error(crate::message!("making the folder"), e))?;
      let ids = art.layers_with_pixels();
@@ -1661,7 +1666,7 @@ index 1e26bae..19f9e91 100644
          Ok(true)
      });
      let mut files = Vec::with_capacity(ids.len());
-@@ -3400,16 +3510,10 @@ fn write_psd_artwork<S: procraft_engine::psd::Source + ?Sized>(
+@@ -3400,16 +3513,10 @@ fn write_psd_artwork<S: procraft_engine::psd::Source + ?Sized>(
              Err(e) => return Err(e),
          }
      }
@@ -1679,7 +1684,7 @@ index 1e26bae..19f9e91 100644
      session.shared.lock().pending_pixels = files;
      session.save(dir.to_string_lossy().into_owned())
  }
-@@ -3477,6 +3581,35 @@ fn thumbnail_row(rgba: &[u8], width: u32, height: u32, tw: u32, th: u32, ty: u32
+@@ -3477,6 +3584,35 @@ fn thumbnail_row(rgba: &[u8], width: u32, height: u32, tw: u32, th: u32, ty: u32
  mod signature_tests {
      use super::*;
  
@@ -3035,10 +3040,64 @@ index 41a2aa3..5b7b99a 100644
                  if l.id != id {
                      c.parent = l.parent.map(renamed);
 diff --git a/crates/engine/src/formats.rs b/crates/engine/src/formats.rs
-index 8ee9775..2c6af53 100644
+index 8ee9775..7a23f1c 100644
 --- a/crates/engine/src/formats.rs
 +++ b/crates/engine/src/formats.rs
-@@ -317,22 +317,8 @@ fn record(records: &mut Vec<u8>, width: u32, height: u32, layer: &PsdLayer<'_>,
+@@ -89,6 +89,21 @@ pub fn write_psd<W: std::io::Write + std::io::Seek>(
+     read: &mut dyn FnMut(usize) -> std::io::Result<PsdPixels>,
+     composite: &[u8],
+     press: Option<&Lut>,
++) -> std::io::Result<()> {
++    write_styled_psd(out,width,height,dpi,icc,layers,read,composite,press,&Default::default())
++}
++
++pub fn write_styled_psd<W: std::io::Write + std::io::Seek>(
++    out: &mut W,
++    width: u32,
++    height: u32,
++    dpi: f32,
++    icc: &[u8],
++    layers: &[PsdLayer<'_>],
++    read: &mut dyn FnMut(usize) -> std::io::Result<PsdPixels>,
++    composite: &[u8],
++    press: Option<&Lut>,
++    styles:&std::collections::BTreeMap<usize,Vec<u8>>,
+ ) -> std::io::Result<()> {
+     use std::io::SeekFrom;
+     let fixed = (dpi.clamp(1.0, 9999.0) * 65536.0).round() as u32;
+@@ -140,9 +155,9 @@ pub fn write_psd<W: std::io::Write + std::io::Seek>(
+     // same room
+     let order: Vec<(usize, &PsdLayer<'_>)> = layers.iter().enumerate().rev().collect();
+     let mut records = Vec::new();
+-    for (_, layer) in &order {
++    for (i, layer) in &order {
+         let unknown: Vec<(i16, u32)> = channel_ids(layer, press).into_iter().map(|id| (id, 0)).collect();
+-        record(&mut records, width, height, layer, [0; 4], &unknown);
++        record(&mut records, width, height, layer, [0; 4], &unknown, styles.get(i));
+     }
+     let records_at = start + head.len() as u64;
+     out.write_all(&records)?;
+@@ -184,8 +199,8 @@ pub fn write_psd<W: std::io::Write + std::io::Seek>(
+     let picture_at = out.stream_position()?;
+     // the records again, with the sizes now known
+     let mut sized = Vec::with_capacity(records.len());
+-    for ((_, layer), (rect, data)) in order.iter().zip(&known) {
+-        record(&mut sized, width, height, layer, *rect, data);
++    for ((i, layer), (rect, data)) in order.iter().zip(&known) {
++        record(&mut sized, width, height, layer, *rect, data, styles.get(i));
+     }
+     if sized.len() != records.len() {
+         return Err(std::io::Error::other("a layer's record changed size"));
+@@ -278,7 +293,7 @@ fn layer_channels(
+ 
+ /// A layer's record (into `records`): its pixels filling `rect`, and its channels by id with the
+ /// size each takes (see [`layer_channels`]).
+-fn record(records: &mut Vec<u8>, width: u32, height: u32, layer: &PsdLayer<'_>, rect: [u32; 4], data: &[(i16, u32)]) {
++fn record(records: &mut Vec<u8>, width: u32, height: u32, layer: &PsdLayer<'_>, rect: [u32; 4], data: &[(i16, u32)], style:Option<&Vec<u8>>) {
+     let [left, top, right, bottom] = rect;
+     for v in [top, left, bottom, right] {
+         put32(records, v);
+@@ -317,23 +332,13 @@ fn record(records: &mut Vec<u8>, width: u32, height: u32, layer: &PsdLayer<'_>,
      // no blending ranges
      put32(&mut extra, 0);
      let name = if matches!(layer.kind, PsdKind::GroupEnd) { "</Layer group>" } else { layer.name };
@@ -3061,9 +3120,14 @@ index 8ee9775..2c6af53 100644
 +    let (legacy, luni) = psd_layer_names(name);
 +    extra.extend_from_slice(&legacy);
      tagged(&mut extra, b"luni", &luni);
++    if let Some(bytes)=style {
++        let mut padded=bytes.clone();padded.resize(padded.len().next_multiple_of(4),0);
++        tagged(&mut extra,b"lfx2",&padded);
++    }
      // a group's start and end
      match layer.kind {
-@@ -352,6 +338,20 @@ fn record(records: &mut Vec<u8>, width: u32, height: u32, layer: &PsdLayer<'_>,
+         PsdKind::GroupStart { open } => {
+@@ -352,6 +357,20 @@ fn record(records: &mut Vec<u8>, width: u32, height: u32, layer: &PsdLayer<'_>,
      records.extend_from_slice(&extra);
  }
  
@@ -3084,7 +3148,7 @@ index 8ee9775..2c6af53 100644
  fn tagged(out: &mut Vec<u8>, key: &[u8; 4], data: &[u8]) {
      out.extend_from_slice(b"8BIM");
      out.extend_from_slice(key);
-@@ -439,7 +439,7 @@ fn bounds(rgba: &[u8], width: u32, height: u32) -> Option<[u32; 4]> {
+@@ -439,7 +458,7 @@ fn bounds(rgba: &[u8], width: u32, height: u32) -> Option<[u32; 4]> {
  }
  
  /// PackBits: runs of a repeated byte, and stretches of different ones, at most 128 each.
@@ -3128,7 +3192,7 @@ index e49fb26..14f444d 100644
                  });
                  if let Some(m) = mask.string("UUID") {
 diff --git a/crates/engine/src/psd.rs b/crates/engine/src/psd.rs
-index c7166a4..60f9860 100644
+index c7166a4..3bf59d7 100644
 --- a/crates/engine/src/psd.rs
 +++ b/crates/engine/src/psd.rs
 @@ -15,6 +15,13 @@
@@ -3145,7 +3209,29 @@ index c7166a4..60f9860 100644
  
  #[cfg(test)]
  mod tests;
-@@ -137,7 +144,7 @@ impl Source for FileSource {
+@@ -32,6 +39,21 @@ use crate::document::{
+ use crate::native::Imported;
+ use crate::profile::Profile;
+ 
++/// Native layer-style descriptors for new documents. The press is opened once for all layers.
++pub fn new_effect_descriptors<'a>(layers:impl Iterator<Item=(usize,&'a crate::document::Layer)>,icc:&[u8])
++    -> std::io::Result<std::collections::BTreeMap<usize,Vec<u8>>> {
++    let press=press::Press::new(icc).map(Arc::new);
++    let f=Format{width:1,height:1,sample:1,colour:if press.is_some(){Colour::Cmyk}else{Colour::Rgb},palette:[[0;3];256],press,big:false};
++    let mut values=std::collections::BTreeMap::new();
++    for (i,l) in layers {
++        let edges=l.edges.stroke.is_some() || l.edges.glow.is_some();
++        let mut d=l.color_overlay.as_ref().and_then(|s|overlay::update(None,s,&f));
++        if edges {d=Some(overlay::update_edges(d.as_deref(),&Default::default(),&l.edges,&f).ok_or_else(||std::io::Error::other("PSD layer style"))?);}
++        if let Some(d)=d {values.insert(i,d);}
++    }
++    Ok(values)
++}
++
+ /// Why a PSD couldn't be read.
+ #[derive(Debug, PartialEq, Eq)]
+ pub enum PsdError {
+@@ -137,7 +159,7 @@ impl Source for FileSource {
  }
  
  /// What a file is, as far as reading its pixels goes.
@@ -3154,7 +3240,7 @@ index c7166a4..60f9860 100644
  struct Format {
      width: u32,
      height: u32,
-@@ -146,6 +153,7 @@ struct Format {
+@@ -146,6 +168,7 @@ struct Format {
      colour: Colour,
      /// An indexed file's colours (its colour mode data).
      palette: [[u8; 3]; 256],
@@ -3162,7 +3248,7 @@ index c7166a4..60f9860 100644
      /// PSB: some lengths take eight bytes.
      big: bool,
  }
-@@ -279,6 +287,12 @@ impl<S: Source + ?Sized> PsdArtwork<'_, S> {
+@@ -279,6 +302,12 @@ impl<S: Source + ?Sized> PsdArtwork<'_, S> {
  
  /// Opens a PSD or PSB from `src`: its document, its layers' pixels read as they are asked for.
  pub fn open<S: Source + ?Sized>(src: &S) -> Result<PsdArtwork<'_, S>, PsdError> {
@@ -3175,7 +3261,7 @@ index c7166a4..60f9860 100644
      let psd = parse(src)?;
      let (w, h) = (psd.format.width, psd.format.height);
      // a canvas this device can't hold (its sides, or not one layer's worth of memory for it) is
-@@ -287,22 +301,53 @@ pub fn open<S: Source + ?Sized>(src: &S) -> Result<PsdArtwork<'_, S>, PsdError>
+@@ -287,22 +316,53 @@ pub fn open<S: Source + ?Sized>(src: &S) -> Result<PsdArtwork<'_, S>, PsdError>
      if w > most || h > most || layer_room_for(w, h) == 0 {
          return Err(PsdError::TooLarge);
      }
@@ -3237,7 +3323,7 @@ index c7166a4..60f9860 100644
          return Err(PsdError::TooManyLayers(cap));
      }
      // nothing to bring, or the records unread: the flattened picture
-@@ -325,7 +370,9 @@ fn open_within<S: Source + ?Sized>(psd: Parsed<'_, S>, cap: usize) -> Result<Psd
+@@ -325,7 +385,9 @@ fn open_within<S: Source + ?Sized>(psd: Parsed<'_, S>, cap: usize) -> Result<Psd
      if let Some(dpi) = psd.resources.dpi {
          document.dpi = dpi;
      }
@@ -3248,7 +3334,7 @@ index c7166a4..60f9860 100644
          match Profile::from_name(&icc.name) {
              Some(builtin) => document.profile = builtin,
              None if icc.space == Space::Rgb => {
-@@ -470,6 +517,14 @@ impl Window {
+@@ -470,6 +532,14 @@ impl Window {
  
  /// A layer as the file has it.
  struct Record {
@@ -3263,7 +3349,7 @@ index c7166a4..60f9860 100644
      rect: Rect,
      /// Each channel (0.. colours, -1 alpha, -2 mask) and where its data is.
      channels: Vec<Channel>,
-@@ -483,6 +538,7 @@ struct Record {
+@@ -483,6 +553,7 @@ struct Record {
      name: String,
      /// A group's marker: 1 open, 2 closed, 3 the end of one (below its layers).
      section: Option<u32>,
@@ -3271,7 +3357,7 @@ index c7166a4..60f9860 100644
      /// What is locked: bit 0 transparency, bit 1 pixels, bit 2 position; past 6 all of it.
      protection: u32,
      /// A text layer's text, if it can be edited as text.
-@@ -586,9 +642,14 @@ fn head<S: Source + ?Sized>(src: &S) -> Result<Head, PsdError> {
+@@ -586,9 +657,14 @@ fn head<S: Source + ?Sized>(src: &S) -> Result<Head, PsdError> {
      let mut data = c.sub(n).ok_or(damaged("colour data"))?;
      let table = if mode == 2 { data.bytes(n.min(768)).unwrap_or_default() } else { Vec::new() };
      let (colour, sample, palette) = format_of(mode, depth, &table)?;
@@ -3287,7 +3373,7 @@ index c7166a4..60f9860 100644
      // the layers' section; cut short, what of it there is (and no flattened picture after it)
      let n = c.len(big).ok_or(damaged("layers"))?;
      let from = c.at;
-@@ -636,6 +697,7 @@ fn layer_info<S: Source + ?Sized>(mut c: Cursor<'_, S>, f: &Format) -> Result<Ve
+@@ -636,6 +712,7 @@ fn layer_info<S: Source + ?Sized>(mut c: Cursor<'_, S>, f: &Format) -> Result<Ve
      let count = usize::from(c.i16().ok_or(damaged("layers"))?.unsigned_abs());
      let mut records = Vec::with_capacity(count.min(1024));
      for _ in 0..count {
@@ -3295,7 +3381,7 @@ index c7166a4..60f9860 100644
          let (top, left, bottom, right) = (c.i32(), c.i32(), c.i32(), c.i32());
          let (Some(top), Some(left), Some(bottom), Some(right)) = (top, left, bottom, right) else {
              return Err(damaged("layer"));
-@@ -660,6 +722,10 @@ fn layer_info<S: Source + ?Sized>(mut c: Cursor<'_, S>, f: &Format) -> Result<Ve
+@@ -660,6 +737,10 @@ fn layer_info<S: Source + ?Sized>(mut c: Cursor<'_, S>, f: &Format) -> Result<Ve
          let extra = c.sub(extra).ok_or(damaged("layer"))?;
          let rect = Rect { top, left, bottom, right };
          let mut record = Record {
@@ -3306,7 +3392,7 @@ index c7166a4..60f9860 100644
              rect,
              channels,
              blend,
-@@ -669,7 +735,7 @@ fn layer_info<S: Source + ?Sized>(mut c: Cursor<'_, S>, f: &Format) -> Result<Ve
+@@ -669,7 +750,7 @@ fn layer_info<S: Source + ?Sized>(mut c: Cursor<'_, S>, f: &Format) -> Result<Ve
              flagged_lock: flags & 1 != 0,
              mask: None,
              name: String::new(),
@@ -3315,7 +3401,7 @@ index c7166a4..60f9860 100644
              protection: 0,
              text: None,
          };
-@@ -715,7 +781,25 @@ fn read_extra<S: Source + ?Sized>(mut x: Cursor<'_, S>, f: &Format, record: &mut
+@@ -715,7 +796,25 @@ fn read_extra<S: Source + ?Sized>(mut x: Cursor<'_, S>, f: &Format, record: &mut
      record.name = String::from_utf8_lossy(&pascal).replace('\u{FFFD}', "");
      let _ = x.skip(u64::from((4 - (u32::from(len) + 1) % 4) % 4));
      while let Some(mut b) = next_block(&mut x, f.big) {
@@ -3341,7 +3427,7 @@ index c7166a4..60f9860 100644
              b"luni" if b.data.remaining() <= MOST_NAME => {
                  let data = b.data.bytes(b.data.remaining()).unwrap_or_default();
                  let mut d = Reader::new(&data);
-@@ -727,7 +811,10 @@ fn read_extra<S: Source + ?Sized>(mut x: Cursor<'_, S>, f: &Format, record: &mut
+@@ -727,7 +826,10 @@ fn read_extra<S: Source + ?Sized>(mut x: Cursor<'_, S>, f: &Format, record: &mut
                  }
              }
              // a group's marker, or (a group in a group, as some write it) a nested one's
@@ -3353,7 +3439,15 @@ index c7166a4..60f9860 100644
              b"lspf" => record.protection = b.data.u32().unwrap_or(0),
              b"TySh" if b.data.remaining() <= MOST_TEXT => {
                  record.text = b.data.bytes(b.data.remaining()).and_then(|data| text::layer_text(&data));
-@@ -762,9 +849,9 @@ fn next_block<'s, S: Source + ?Sized>(c: &mut Cursor<'s, S>, big: bool) -> Optio
+@@ -735,6 +837,7 @@ fn read_extra<S: Source + ?Sized>(mut x: Cursor<'_, S>, f: &Format, record: &mut
+             _ => {}
+         }
+     }
++    if record.legacy_fx && !record.modern_fx {record.edges.stroke_blocked=true;record.edges.glow_blocked=true;}
+ }
+ 
+ /// One block of additional information: its key and data.
+@@ -762,9 +865,9 @@ fn next_block<'s, S: Source + ?Sized>(c: &mut Cursor<'s, S>, big: bool) -> Optio
      }
      let key = c.array::<4>()?;
      // in a PSB these keep eight-byte lengths
@@ -3365,7 +3459,7 @@ index c7166a4..60f9860 100644
      ];
      let n = if big && LONG.contains(&&key) { c.u64()? } else { u64::from(c.u32()?) };
      let data = c.sub(n)?;
-@@ -790,15 +877,23 @@ impl<S: Source + ?Sized> Parsed<'_, S> {
+@@ -790,15 +893,23 @@ impl<S: Source + ?Sized> Parsed<'_, S> {
          let (w, h) = f.canvas();
          let mut out = vec![0u8; w * h * 4];
          let ww = win.width();
@@ -3390,7 +3484,7 @@ index c7166a4..60f9860 100644
                  *px = premultiply([r, g, b, a]);
              }
          }
-@@ -830,7 +925,7 @@ impl<S: Source + ?Sized> Parsed<'_, S> {
+@@ -830,7 +941,7 @@ impl<S: Source + ?Sized> Parsed<'_, S> {
      /// The colour of a layer that shows as one opaque colour over the whole canvas: a background.
      fn uniform(&self, r: &Record) -> Option<[u8; 3]> {
          let f = &self.format;
@@ -3399,7 +3493,7 @@ index c7166a4..60f9860 100644
          let unmasked = r.mask().is_none_or(|m| m.hidden);
          let win = r.window(f).filter(|w| w.whole(f) && shown_as_is && unmasked)?;
          let alpha = r.channel(-1).map(|ch| channel_window(self.src, ch, r.rect, win, f, false, 0));
-@@ -1112,6 +1207,13 @@ fn merged_rows<S: Source + ?Sized>(
+@@ -1112,6 +1223,13 @@ fn merged_rows<S: Source + ?Sized>(
      f: &Format,
      channels: u16,
      mut row: impl FnMut(usize, &[u8]),
@@ -3413,7 +3507,7 @@ index c7166a4..60f9860 100644
  ) -> bool {
      let (w, h) = f.canvas();
      let colours = f.colour.channels();
-@@ -1187,23 +1289,32 @@ fn merged_rows<S: Source + ?Sized>(
+@@ -1187,23 +1305,32 @@ fn merged_rows<S: Source + ?Sized>(
      let mut lines: Vec<Vec<u8>> = (0..wanted).map(|_| Vec::with_capacity(bytes)).collect();
      let mut samples: Vec<Vec<u8>> = (0..wanted).map(|_| vec![0u8; w]).collect();
      let mut rgba = vec![0u8; w * 4];
@@ -3449,7 +3543,7 @@ index c7166a4..60f9860 100644
      }
      any
  }
-@@ -1257,6 +1368,11 @@ fn rgb(f: &Format, s: impl Fn(usize) -> u8) -> [u8; 3] {
+@@ -1257,6 +1384,11 @@ fn rgb(f: &Format, s: impl Fn(usize) -> u8) -> [u8; 3] {
          Colour::Lab => lab_to_srgb(s(0), s(1), s(2)),
          Colour::Rgb => [s(0), s(1), s(2)],
          Colour::Cmyk => {
@@ -3461,7 +3555,7 @@ index c7166a4..60f9860 100644
              let k = u16::from(s(3));
              [0, 1, 2].map(|c| ((u16::from(s(c)) * k + 127) / 255) as u8)
          }
-@@ -1311,6 +1427,9 @@ fn paint_layer(id: LayerId, name: String, parent: Option<LayerId>) -> Layer {
+@@ -1311,6 +1443,9 @@ fn paint_layer(id: LayerId, name: String, parent: Option<LayerId>) -> Layer {
          assisted: false,
          plugin: None,
          filter: None,
@@ -3471,7 +3565,7 @@ index c7166a4..60f9860 100644
          marks: Default::default(),
      }
  }
-@@ -1324,6 +1443,10 @@ struct Plan {
+@@ -1324,6 +1459,10 @@ struct Plan {
  
  /// The document's layers from the records; the bottom one left out if it is the `background`.
  fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
@@ -3482,7 +3576,7 @@ index c7166a4..60f9860 100644
      let mut layers = Vec::new();
      let mut pixels = Vec::new();
      let mut next = 1u64;
-@@ -1342,15 +1465,17 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
+@@ -1342,15 +1481,17 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
                  open.push(new_id());
                  continue;
              }
@@ -3502,7 +3596,7 @@ index c7166a4..60f9860 100644
                      ..paint_layer(id, name, open.last().copied())
                  });
                  continue;
-@@ -1363,10 +1488,11 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
+@@ -1363,10 +1504,11 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
          }
          // nothing on the canvas and no text: left out, its mask too
          let on_canvas = r.window(f).is_some();
@@ -3515,7 +3609,7 @@ index c7166a4..60f9860 100644
          layers.push(Layer {
              visible: !r.hidden,
              opacity: f32::from(r.opacity) / 255.0,
-@@ -1375,6 +1501,10 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
+@@ -1375,6 +1517,10 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
              locked: r.locked(),
              alpha_lock: r.alpha_locked(),
              text: r.text.clone(),
@@ -3526,7 +3620,7 @@ index c7166a4..60f9860 100644
              ..paint_layer(id, name, open.last().copied())
          });
          if on_canvas {
-@@ -1396,6 +1526,19 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
+@@ -1396,6 +1542,19 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
      Plan { layers, pixels, top }
  }
  
@@ -3548,83 +3642,269 @@ index c7166a4..60f9860 100644
      match key {
 diff --git a/crates/engine/src/psd/edges.rs b/crates/engine/src/psd/edges.rs
 new file mode 100644
-index 0000000..88352d6
+index 0000000..8d7f68e
 --- /dev/null
 +++ b/crates/engine/src/psd/edges.rs
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,260 @@
 +use super::*;
 +use crate::document::{BlendMode, EdgeEffect, EdgeStyles};
 +
-+fn key(glow: bool) -> &'static [u8;4] { if glow { b"OrGl" } else { b"FrFX" } }
-+fn effect_range(b:&[u8], root:&Object, glow:bool)->Option<Option<Range<usize>>>{
-+    let multi:&[u8]=if glow {b"outerGlowMulti"} else {b"frameFXMulti"};
-+    match (root.field(key(glow)), root.field(multi)){
-+        (Some(s),None) if s.kind==b"Objc"=>Some(Some(s.data.clone())),
-+        (None,Some(s)) if s.kind==b"VlLs" && b.get(s.data.start..s.data.start+8)?==b"\0\0\0\x01Objc"=>Some(Some(s.data.start+8..s.data.end)),
-+        (None,None)=>Some(None), _=>None,
++fn key(glow: bool) -> &'static [u8; 4] {
++    if glow { b"OrGl" } else { b"FrFX" }
++}
++fn effect_range(b: &[u8], root: &Object, glow: bool) -> Option<Option<Range<usize>>> {
++    let multi: &[u8] = if glow { b"outerGlowMulti" } else { b"frameFXMulti" };
++    match (root.field(key(glow)), root.field(multi)) {
++        (Some(s), None) if s.kind == b"Objc" => Some(Some(s.data.clone())),
++        (None, Some(s)) if s.kind == b"VlLs" && b.get(s.data.start..s.data.start + 8)? == b"\0\0\0\x01Objc" => {
++            Some(Some(s.data.start + 8..s.data.end))
++        }
++        (None, None) => Some(None),
++        _ => None,
 +    }
 +}
-+fn enum_value<'a>(b:&'a [u8], o:&Object, name:&[u8])->Option<&'a [u8]>{
-+    let field=o.field(name)?;
-+    let mut r=Reader::new(b.get(field.data.clone())?);
-+    if field.kind!=b"enum" {return None}
-+    text::id(&mut r)?; text::id(&mut r)
++fn enum_value<'a>(b: &'a [u8], o: &Object, name: &[u8]) -> Option<&'a [u8]> {
++    let field = o.field(name)?;
++    let mut r = Reader::new(b.get(field.data.clone())?);
++    if field.kind != b"enum" {
++        return None;
++    }
++    text::id(&mut r)?;
++    text::id(&mut r)
 +}
-+fn unit(b:&[u8],o:&Object,name:&[u8])->Option<f64>{
-+    let f=o.field(name)?;
-+    if f.kind!=b"UntF" {return None}
-+    let n=f64::from_be_bytes(b.get(f.data.end-8..f.data.end)?.try_into().ok()?);
++fn unit(b: &[u8], o: &Object, name: &[u8]) -> Option<f64> {
++    let f = o.field(name)?;
++    if f.kind != b"UntF" {
++        return None;
++    }
++    let n = f64::from_be_bytes(b.get(f.data.end - 8..f.data.end)?.try_into().ok()?);
 +    n.is_finite().then_some(n)
 +}
-+fn mode_id(mode:BlendMode)->&'static [u8]{match mode{BlendMode::Multiply=>b"Mltp",BlendMode::Screen=>b"Scrn",_=>b"Nrml"}}
-+fn pos_id(p:u8)->&'static [u8]{match p{1=>b"InsF",2=>b"CtrF",_=>b"OutF"}}
-+fn read_one(b:&[u8], root:&Object, glow:bool, f:&Format)->Option<Option<EdgeEffect>>{
-+    let Some(r)=effect_range(b,root,glow)? else{return Some(None)};
-+    let o=object(b,r.start)?;
-+    if let Some(p)=o.field(b"present"){if b[p.data.start]==0{return Some(None)}}
-+    if glow && o.field(b"Grad").is_some() {return None}
-+    if !glow && !matches!(enum_value(b,&o,b"PntT")?,b"SClr"|b"solidColor"){return None}
-+    let blend=match enum_value(b,&o,b"Md  ")?{ b"Nrml"|b"normal"=>BlendMode::Normal,b"Mltp"|b"multiply"=>BlendMode::Multiply,b"Scrn"|b"screen"=>BlendMode::Screen,_=>return None };
-+    let position=if glow {0} else {match enum_value(b,&o,b"Styl")?{b"OutF"|b"outsetFrame"=>0,b"InsF"|b"insetFrame"=>1,b"CtrF"|b"centeredFrame"=>2,_=>return None}};
-+    let (rgb,ink_percent)=color(b,&object(b,o.field(b"Clr ")?.data.start)?,f)?;
-+    Some(Some(EdgeEffect{color:ColorOverlay{rgb,ink_percent,percent:unit(b,&o,b"Opct")?,enabled:b[o.field(b"enab")?.data.start]!=0},size:unit(b,&o,if glow{b"blur"}else{b"Sz  "})?,spread:if glow{unit(b,&o,b"Ckmt")?}else{0.},position,blend}))
++fn mode_id(mode: BlendMode) -> &'static [u8] {
++    match mode {
++        BlendMode::Multiply => b"Mltp",
++        BlendMode::Screen => b"Scrn",
++        _ => b"Nrml",
++    }
 +}
-+pub(crate) fn read_edges(b:&[u8], f:&Format)->Option<EdgeStyles>{
-+    let r=root(b)?;
-+    let s=read_one(b,&r,false,f);let g=read_one(b,&r,true,f);
-+    Some(EdgeStyles{stroke_blocked:s.is_none(),glow_blocked:g.is_none(),stroke:s.flatten(),glow:g.flatten()})
++fn pos_id(p: u8) -> &'static [u8] {
++    match p {
++        1 => b"InsF",
++        2 => b"CtrF",
++        _ => b"OutF",
++    }
 +}
-+fn enumeration(class:&[u8],value:&[u8])->Vec<u8>{let mut v=Vec::new();id(&mut v,class);id(&mut v,value);v}
-+fn px(x:f64)->Vec<u8>{[b"#Pxl".as_slice(),&x.to_be_bytes()].concat()}
-+fn fresh_edge(s:&EdgeEffect,g:bool,f:&Format)->Vec<u8>{
-+    let mut fields:Vec<(&[u8],&[u8],Vec<u8>)>=vec![(b"enab",b"bool",vec![s.color.enabled as u8]),(b"present",b"bool",vec![1]),(b"showInDialog",b"bool",vec![1]),(b"Md  ",b"enum",enumeration(b"BlnM",mode_id(s.blend))),(b"Opct",b"UntF",pc(s.color.percent)),(b"Clr ",b"Objc",clr(f,&s.color))];
-+    if g {fields.extend([(b"GlwT".as_slice(),b"enum".as_slice(),enumeration(b"BETE",b"SfBL")),(b"Ckmt",b"UntF",px(s.spread)),(b"blur",b"UntF",px(s.size)),(b"Nose",b"UntF",pc(0.)),(b"ShdN",b"UntF",pc(0.)),(b"Inpr",b"UntF",pc(50.))]);}
-+    else{fields.extend([(b"Styl".as_slice(),b"enum".as_slice(),enumeration(b"FStl",pos_id(s.position))),(b"PntT",b"enum",enumeration(b"FrFl",b"SClr")),(b"Sz  ",b"UntF",px(s.size))]);}
-+    obj(key(g),fields)
-+}
-+fn edit_one(b:&[u8], old:Option<&EdgeEffect>, next:&EdgeEffect,g:bool,f:&Format)->Option<Vec<u8>>{
-+    let root=root(b)?;let r=effect_range(b,&root,g)?;let mut out=b.to_vec();
-+    if let (Some(range),Some(prev))=(r.as_ref(),old){
-+        let fx=object(b,range.start)?;
-+        let mut changes=Vec::new();
-+        for (k,v,w) in [(b"Opct",prev.color.percent,next.color.percent),(if g{b"blur"}else{b"Sz  "},prev.size,next.size),(b"Ckmt",prev.spread,next.spread)]{
-+            if v!=w {let field=fx.field(k)?;changes.push((field.data.end-8..field.data.end,w.to_be_bytes().to_vec()));}
++fn read_one(b: &[u8], root: &Object, glow: bool, f: &Format) -> Option<Option<EdgeEffect>> {
++    let Some(r) = effect_range(b, root, glow)? else { return Some(None) };
++    let o = object(b, r.start)?;
++    if let Some(p) = o.field(b"present") {
++        if b[p.data.start] == 0 {
++            return Some(None);
 +        }
-+        if prev.blend!=next.blend{changes.push((fx.field(b"Md  ")?.data.clone(),enumeration(b"BlnM",mode_id(next.blend))));}
-+        if !g && prev.position!=next.position{changes.push((fx.field(b"Styl")?.data.clone(),enumeration(b"FStl",pos_id(next.position))));}
-+        if prev.color.enabled!=next.color.enabled{changes.push((fx.field(b"enab")?.data.clone(),vec![next.color.enabled as u8]));}
-+        if prev.color.rgb!=next.color.rgb || prev.color.ink_percent!=next.color.ink_percent{
-+            let range=fx.field(b"Clr ")?.data.clone();let value=change_color(&b[range.clone()],&next.color,f)?;changes.push((range,value));
++    }
++    if glow && o.field(b"Grad").is_some() {
++        return None;
++    }
++    if !glow && !matches!(enum_value(b, &o, b"PntT")?, b"SClr" | b"solidColor") {
++        return None;
++    }
++    let blend = match enum_value(b, &o, b"Md  ")? {
++        b"Nrml" | b"normal" => BlendMode::Normal,
++        b"Mltp" | b"multiply" => BlendMode::Multiply,
++        b"Scrn" | b"screen" => BlendMode::Screen,
++        _ => return None,
++    };
++    let position = if glow {
++        0
++    } else {
++        match enum_value(b, &o, b"Styl")? {
++            b"OutF" | b"outsetFrame" => 0,
++            b"InsF" | b"insetFrame" => 1,
++            b"CtrF" | b"centeredFrame" => 2,
++            _ => return None,
 +        }
-+        changes.sort_by_key(|(r,_)|std::cmp::Reverse(r.start));for (r,v) in changes{out.splice(r,v);}
-+    }else if let Some(range)=r{out.splice(range,fresh_edge(next,g,f));}
-+    else{let mut field=Vec::new();id(&mut field,key(g));field.extend(b"Objc");field.extend(fresh_edge(next,g,f));out.splice(root.end..root.end,field);out[root.count_at..root.count_at+4].copy_from_slice(&(root.fields.len() as u32+1).to_be_bytes());}
++    };
++    let (rgb, ink_percent) = color(b, &object(b, o.field(b"Clr ")?.data.start)?, f)?;
++    Some(Some(EdgeEffect {
++        color: ColorOverlay {
++            rgb,
++            ink_percent,
++            percent: unit(b, &o, b"Opct")?,
++            enabled: b[o.field(b"enab")?.data.start] != 0,
++        },
++        size: unit(b, &o, if glow { b"blur" } else { b"Sz  " })?,
++        spread: if glow { unit(b, &o, b"Ckmt")? } else { 0. },
++        position,
++        blend,
++    }))
++}
++pub(crate) fn read_edges(b: &[u8], f: &Format) -> Option<EdgeStyles> {
++    let r = root(b)?;
++    let s = read_one(b, &r, false, f);
++    let g = read_one(b, &r, true, f);
++    Some(EdgeStyles { stroke_blocked: s.is_none(), glow_blocked: g.is_none(), stroke: s.flatten(), glow: g.flatten() })
++}
++fn enumeration(class: &[u8], value: &[u8]) -> Vec<u8> {
++    let mut v = Vec::new();
++    id(&mut v, class);
++    id(&mut v, value);
++    v
++}
++fn px(x: f64) -> Vec<u8> {
++    [b"#Pxl".as_slice(), &x.to_be_bytes()].concat()
++}
++fn fresh_edge(s: &EdgeEffect, g: bool, f: &Format) -> Vec<u8> {
++    let mut fields: Vec<(&[u8], &[u8], Vec<u8>)> = vec![
++        (b"enab", b"bool", vec![s.color.enabled as u8]),
++        (b"present", b"bool", vec![1]),
++        (b"showInDialog", b"bool", vec![1]),
++        (b"Md  ", b"enum", enumeration(b"BlnM", mode_id(s.blend))),
++        (b"Opct", b"UntF", pc(s.color.percent)),
++        (b"Clr ", b"Objc", clr(f, &s.color)),
++    ];
++    if g {
++        fields.extend([
++            (b"GlwT".as_slice(), b"enum".as_slice(), enumeration(b"BETE", b"SfBL")),
++            (b"Ckmt", b"UntF", px(s.spread)),
++            (b"blur", b"UntF", px(s.size)),
++            (b"Nose", b"UntF", pc(0.)),
++            (b"ShdN", b"UntF", pc(0.)),
++            (b"Inpr", b"UntF", pc(50.)),
++        ]);
++    } else {
++        fields.extend([
++            (b"Styl".as_slice(), b"enum".as_slice(), enumeration(b"FStl", pos_id(s.position))),
++            (b"PntT", b"enum", enumeration(b"FrFl", b"SClr")),
++            (b"Sz  ", b"UntF", px(s.size)),
++        ]);
++    }
++    obj(key(g), fields)
++}
++fn edit_one(b: &[u8], old: Option<&EdgeEffect>, next: &EdgeEffect, g: bool, f: &Format) -> Option<Vec<u8>> {
++    let root = root(b)?;
++    let r = effect_range(b, &root, g)?;
++    let mut out = b.to_vec();
++    if let (Some(range), Some(prev)) = (r.as_ref(), old) {
++        let fx = object(b, range.start)?;
++        let mut changes = Vec::new();
++        for (k, v, w) in [
++            (b"Opct", prev.color.percent, next.color.percent),
++            (if g { b"blur" } else { b"Sz  " }, prev.size, next.size),
++            (b"Ckmt", prev.spread, next.spread),
++        ] {
++            if v != w {
++                let field = fx.field(k)?;
++                changes.push((field.data.end - 8..field.data.end, w.to_be_bytes().to_vec()));
++            }
++        }
++        if prev.blend != next.blend {
++            changes.push((fx.field(b"Md  ")?.data.clone(), enumeration(b"BlnM", mode_id(next.blend))));
++        }
++        if !g && prev.position != next.position {
++            changes.push((fx.field(b"Styl")?.data.clone(), enumeration(b"FStl", pos_id(next.position))));
++        }
++        if prev.color.enabled != next.color.enabled {
++            changes.push((fx.field(b"enab")?.data.clone(), vec![next.color.enabled as u8]));
++        }
++        if prev.color.rgb != next.color.rgb || prev.color.ink_percent != next.color.ink_percent {
++            let range = fx.field(b"Clr ")?.data.clone();
++            let value = change_color(&b[range.clone()], &next.color, f)?;
++            changes.push((range, value));
++        }
++        changes.sort_by_key(|(r, _)| std::cmp::Reverse(r.start));
++        for (r, v) in changes {
++            out.splice(r, v);
++        }
++    } else if let Some(range) = r {
++        // An unused Photoshop effect slot can still own private settings, including overprint.
++        let fx = object(b, range.start)?;
++        if let Some(p) = fx.field(b"present").filter(|p| p.kind == b"bool" && b[p.data.start] == 0) {
++            out[p.data.start] = 1;
++            if let Some(Some(prior)) = read_one(&out, &super::root(&out)?, g, f) {
++                return edit_one(&out, Some(&prior), next, g, f);
++            }
++        }
++        out.splice(range, fresh_edge(next, g, f));
++    } else {
++        let mut field = Vec::new();
++        id(&mut field, key(g));
++        field.extend(b"Objc");
++        field.extend(fresh_edge(next, g, f));
++        out.splice(root.end..root.end, field);
++        out[root.count_at..root.count_at + 4].copy_from_slice(&(root.fields.len() as u32 + 1).to_be_bytes());
++    }
 +    Some(out)
 +}
-+pub(crate) fn update_edges(bytes:Option<&[u8]>,old:&EdgeStyles,next:&EdgeStyles,f:&Format)->Option<Vec<u8>>{
-+    let mut out=bytes.map(<[u8]>::to_vec).unwrap_or_else(||[vec![0,0,0,0,0,0,0,16],obj(b"Lefx",vec![(b"masterFXSwitch",b"bool",vec![1]),(b"Scl ",b"UntF",pc(100.))])].concat());
-+    for g in [false,true]{if old.get(g)!=next.get(g){out=edit_one(&out,old.get(g),next.get(g)?,g,f)?;}}
++pub(crate) fn update_edges(bytes: Option<&[u8]>, old: &EdgeStyles, next: &EdgeStyles, f: &Format) -> Option<Vec<u8>> {
++    let mut out = bytes.map(<[u8]>::to_vec).unwrap_or_else(|| {
++        [
++            vec![0, 0, 0, 0, 0, 0, 0, 16],
++            obj(b"Lefx", vec![(b"masterFXSwitch", b"bool", vec![1]), (b"Scl ", b"UntF", pc(100.))]),
++        ]
++        .concat()
++    });
++    for g in [false, true] {
++        if old.get(g) != next.get(g) {
++            out = edit_one(&out, old.get(g), next.get(g)?, g, f)?;
++        }
++    }
 +    Some(out)
++}
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn changing_two_effects_preserves_existing_siblings_and_opaque_fields() {
++        let f = Format {
++            width: 1,
++            height: 1,
++            colour: crate::psd::Colour::Rgb,
++            sample: 1,
++            palette: [[0; 3]; 256],
++            big: false,
++            press: None,
++        };
++        let mut s = EdgeEffect {
++            color: ColorOverlay { rgb: 0x891264, ink_percent: None, percent: 73., enabled: true },
++            size: 3.,
++            spread: 0.,
++            position: 2,
++            blend: BlendMode::Normal,
++        };
++        let mut g = EdgeEffect { size: 33., spread: 12., blend: BlendMode::Multiply, position: 0, ..s.clone() };
++        let sibling = obj(b"GrFl", vec![(b"seed", b"long", 75i32.to_be_bytes().to_vec())]);
++        let mut placeholder = fresh_edge(&s, false, &f);
++        let info = object(&placeholder, 0).unwrap();
++        let (count, end, present) = (info.count_at, info.end, info.field(b"present").unwrap().data.start);
++        let n = info.fields.len() as u32;
++        placeholder[present] = 0;
++        let private = b"\0\0\0\0privlong\0\0\0\x42";
++        placeholder[count..count + 4].copy_from_slice(&(n + 1).to_be_bytes());
++        placeholder.splice(end..end, private.iter().copied());
++        let source = [
++            vec![0, 0, 0, 0, 0, 0, 0, 16],
++            obj(
++                b"Lefx",
++                vec![
++                    (b"GrFl", b"Objc", sibling.clone()),
++                    (b"FrFX", b"Objc", placeholder),
++                    (b"OrGl", b"Objc", fresh_edge(&g, true, &f)),
++                ],
++            ),
++        ]
++        .concat();
++        let old = read_edges(&source, &f).unwrap();
++        assert!(old.stroke.is_none());
++        s.size = 7.;
++        g.color.percent = 47.;
++        let next = EdgeStyles { stroke: Some(s), glow: Some(g), ..Default::default() };
++        let saved = update_edges(Some(&source), &old, &next, &f).unwrap();
++        let parsed = root(&saved).unwrap();
++        assert_eq!(&saved[parsed.field(b"GrFl").unwrap().data.clone()], sibling);
++        assert!(saved.windows(private.len()).any(|x| x == private));
++        assert_eq!(read_edges(&saved, &f).unwrap(), next);
++    }
 +}
 diff --git a/crates/engine/src/psd/overlay.rs b/crates/engine/src/psd/overlay.rs
 new file mode 100644
@@ -6340,68 +6620,133 @@ index 4efaa63..f04ef92 100644
      }
 diff --git a/crates/gpu/src/canvas/edge_field.rs b/crates/gpu/src/canvas/edge_field.rs
 new file mode 100644
-index 0000000..0ee0d37
+index 0000000..782ebdc
 --- /dev/null
 +++ b/crates/gpu/src/canvas/edge_field.rs
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,123 @@
 +use super::*;
 +
 +#[derive(Default)]
 +pub(super) struct EdgeFields {
-+    pipelines: OnceLock<[wgpu::ComputePipeline;3]>,
++    pipelines: OnceLock<[wgpu::ComputePipeline; 3]>,
 +    fields: Mutex<HashMap<LayerId, Entry>>,
 +}
-+struct Entry { version:u64, pad:i32, use_at:u64, image:Field }
++struct Entry {
++    version: u64,
++    pad: i32,
++    use_at: u64,
++    image: Field,
++}
 +#[derive(Clone)]
-+pub(super) struct Field {pub view:wgpu::TextureView,pub origin:[i32;2],pub scale:i32}
-+
-+impl EdgeFields {
-+    pub fn get(&self,canvas:&Canvas,gpu:&Gpu,encoder:&mut wgpu::CommandEncoder,id:LayerId,radius:f64,source:&wgpu::TextureView)->Option<Field>{
-+        let version=canvas.layer_version(id);
-+        let pad=((radius.ceil().clamp(1.,256.) as u32+2).next_power_of_two()) as i32;
-+        let mut cache=self.fields.lock().unwrap_or_else(PoisonError::into_inner);
-+        if let Some(e)=cache.get_mut(&id).filter(|e|e.version==version && e.pad>=pad){
-+            e.use_at=canvas.renders;return Some(e.image.clone());
-+        }
-+        let bounds=match canvas.parked.get(&id){Some(p)=>p.rect?,None=>canvas.full()};
-+        let b=IRect::new(bounds.x0-pad,bounds.y0-pad,bounds.x1+pad,bounds.y1+pad);
-+        let mut scale=1u32;
-+        while u64::from(b.width().div_ceil(scale))*u64::from(b.height().div_ceil(scale))>2_000_000{scale*=2;}
-+        let (w,h)=(b.width().div_ceil(scale),b.height().div_ceil(scale));
-+        let pipeline=self.pipelines.get_or_init(||{
-+            let module=gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("edge distance"),source:wgpu::ShaderSource::Wgsl(include_str!("../shaders/edge_field.wgsl").into())});
-+            ["seed","propagate","finish"].map(|entry|crate::compute_pipeline(&gpu.device,&wgpu::ComputePipelineDescriptor{
-+                label:Some(entry),layout:None,module:&module,entry_point:Some(entry),compilation_options:Default::default(),cache:None}))
-+        });
-+        let view=|format|{
-+            gpu.texture(&wgpu::TextureDescriptor{label:Some("edge field"),size:extent(w,h),mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format,
-+                usage:wgpu::TextureUsages::STORAGE_BINDING|wgpu::TextureUsages::TEXTURE_BINDING,view_formats:&[]}).create_view(&Default::default())
-+        };
-+        let ping=[view(wgpu::TextureFormat::Rg32Uint),view(wgpu::TextureFormat::Rg32Uint)];
-+        let result=view(wgpu::TextureFormat::Rgba8Unorm);
-+
-+        let mut dispatch=|i:usize,jump:i32,bindings:&[(u32,&wgpu::TextureView)]|{
-+            let cfg=[b.x0,b.y0,scale as i32,jump];
-+            let uniform=buffer_init(&gpu.device,"edge region",bytemuck::bytes_of(&cfg),wgpu::BufferUsages::UNIFORM);
-+            let mut entries:Vec<_>=bindings.iter().map(|(binding,v)|wgpu::BindGroupEntry{binding:*binding,resource:wgpu::BindingResource::TextureView(v)}).collect();
-+            entries.push(wgpu::BindGroupEntry{binding:4,resource:uniform.as_entire_binding()});
-+            let group=gpu.device.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("edge distance"),layout:&pipeline[i].get_bind_group_layout(0),entries:&entries});
-+            let mut pass=encoder.begin_compute_pass(&Default::default());pass.set_pipeline(&pipeline[i]);pass.set_bind_group(0,&group,&[]);pass.dispatch_workgroups(w.div_ceil(8),h.div_ceil(8),1);
-+        };
-+        dispatch(0,0,&[(0,source),(2,&ping[0])]);
-+        let mut current=0;let mut jump=(pad as u32).div_ceil(scale).next_power_of_two() as i32;
-+        while jump>0{
-+            dispatch(1,jump,&[(1,&ping[current]),(2,&ping[1-current])]);current=1-current;jump/=2;
-+        }
-+        dispatch(2,0,&[(0,source),(1,&ping[current]),(3,&result)]);
-+        let image=Field{view:result,origin:[b.x0,b.y0],scale:scale as i32};
-+        if cache.len()>=8 && !cache.contains_key(&id){
-+            if let Some(old)=cache.iter().min_by_key(|(_,e)|e.use_at).map(|(k,_)|*k){cache.remove(&old);}
-+        }
-+        cache.insert(id,Entry{version,pad,use_at:canvas.renders,image:image.clone()});Some(image)
-+    }
++pub(super) struct Field {
++    pub view: wgpu::TextureView,
++    pub origin: [i32; 2],
++    pub scale: i32,
 +}
 +
++impl EdgeFields {
++    pub fn get(
++        &self,
++        canvas: &Canvas,
++        gpu: &Gpu,
++        encoder: &mut wgpu::CommandEncoder,
++        id: LayerId,
++        radius: f64,
++        source: &wgpu::TextureView,
++    ) -> Option<Field> {
++        let version = canvas.layer_version(id);
++        let pad = ((radius.ceil().clamp(1., 256.) as u32 + 2).next_power_of_two()) as i32;
++        let mut cache = self.fields.lock().unwrap_or_else(PoisonError::into_inner);
++        if let Some(e) = cache.get_mut(&id).filter(|e| e.version == version && e.pad >= pad) {
++            e.use_at = canvas.renders;
++            return Some(e.image.clone());
++        }
++        let bounds = match canvas.parked.get(&id) {
++            Some(p) => p.rect?,
++            None => canvas.full(),
++        };
++        let b = IRect::new(bounds.x0 - pad, bounds.y0 - pad, bounds.x1 + pad, bounds.y1 + pad);
++        let mut scale = 1u32;
++        while u64::from(b.width().div_ceil(scale)) * u64::from(b.height().div_ceil(scale)) > 2_000_000 {
++            scale *= 2;
++        }
++        let (w, h) = (b.width().div_ceil(scale), b.height().div_ceil(scale));
++        let pipeline = self.pipelines.get_or_init(|| {
++            let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
++                label: Some("edge distance"),
++                source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/edge_field.wgsl").into()),
++            });
++            ["seed", "propagate", "finish"].map(|entry| {
++                crate::compute_pipeline(
++                    &gpu.device,
++                    &wgpu::ComputePipelineDescriptor {
++                        label: Some(entry),
++                        layout: None,
++                        module: &module,
++                        entry_point: Some(entry),
++                        compilation_options: Default::default(),
++                        cache: None,
++                    },
++                )
++            })
++        });
++        let view = |format| {
++            gpu.texture(&wgpu::TextureDescriptor {
++                label: Some("edge field"),
++                size: extent(w, h),
++                mip_level_count: 1,
++                sample_count: 1,
++                dimension: wgpu::TextureDimension::D2,
++                format,
++                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
++                view_formats: &[],
++            })
++            .create_view(&Default::default())
++        };
++        let ping = [view(wgpu::TextureFormat::Rg32Uint), view(wgpu::TextureFormat::Rg32Uint)];
++        let result = view(wgpu::TextureFormat::Rgba8Unorm);
++
++        let mut dispatch = |i: usize, jump: i32, bindings: &[(u32, &wgpu::TextureView)]| {
++            let cfg = [b.x0, b.y0, scale as i32, jump];
++            let uniform =
++                buffer_init(&gpu.device, "edge region", bytemuck::bytes_of(&cfg), wgpu::BufferUsages::UNIFORM);
++            let mut entries: Vec<_> = bindings
++                .iter()
++                .map(|(binding, v)| wgpu::BindGroupEntry {
++                    binding: *binding,
++                    resource: wgpu::BindingResource::TextureView(v),
++                })
++                .collect();
++            entries.push(wgpu::BindGroupEntry { binding: 4, resource: uniform.as_entire_binding() });
++            let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
++                label: Some("edge distance"),
++                layout: &pipeline[i].get_bind_group_layout(0),
++                entries: &entries,
++            });
++            let mut pass = encoder.begin_compute_pass(&Default::default());
++            pass.set_pipeline(&pipeline[i]);
++            pass.set_bind_group(0, &group, &[]);
++            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
++        };
++        dispatch(0, 0, &[(0, source), (2, &ping[0])]);
++        let mut current = 0;
++        let mut jump = (pad as u32).div_ceil(scale).next_power_of_two() as i32;
++        while jump > 0 {
++            dispatch(1, jump, &[(1, &ping[current]), (2, &ping[1 - current])]);
++            current = 1 - current;
++            jump /= 2;
++        }
++        dispatch(2, 0, &[(0, source), (1, &ping[current]), (3, &result)]);
++        let image = Field { view: result, origin: [b.x0, b.y0], scale: scale as i32 };
++        if cache.len() >= 8 && !cache.contains_key(&id) {
++            if let Some(old) = cache.iter().min_by_key(|(_, e)| e.use_at).map(|(k, _)| *k) {
++                cache.remove(&old);
++            }
++        }
++        cache.insert(id, Entry { version, pad, use_at: canvas.renders, image: image.clone() });
++        Some(image)
++    }
++}
 diff --git a/crates/gpu/src/canvas/print_overlay.rs b/crates/gpu/src/canvas/print_overlay.rs
 new file mode 100644
 index 0000000..13aa5a0
