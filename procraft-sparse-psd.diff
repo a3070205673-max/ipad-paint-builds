@@ -6546,15 +6546,16 @@ index 0000000..7f622e8
 +}
 diff --git a/ios/ProCraft/LayerRenameDialog.swift b/ios/ProCraft/LayerRenameDialog.swift
 new file mode 100644
-index 0000000..8c20467
+index 0000000..d120995
 --- /dev/null
 +++ b/ios/ProCraft/LayerRenameDialog.swift
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,135 @@
 +import SwiftUI
 +import UIKit
 +
 +struct LayerRenameDialog: View {
 +    @State private var name: String
++    @State private var keyboard = RenameKeyboard()
 +    private let cancel: () -> Void
 +    private let save: (String) -> Void
 +
@@ -6566,7 +6567,14 @@ index 0000000..8c20467
 +
 +    private func submit(_ value: String) {
 +        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-+        if !trimmed.isEmpty { save(trimmed) }
++        guard !trimmed.isEmpty else { return }
++        keyboard.field?.resignFirstResponder()
++        save(trimmed)
++    }
++
++    private func discard() {
++        keyboard.field?.resignFirstResponder()
++        cancel()
 +    }
 +
 +    var body: some View {
@@ -6574,19 +6582,19 @@ index 0000000..8c20467
 +        ZStack {
 +            Color.black.opacity(0.32)
 +                .ignoresSafeArea()
-+                .onTapGesture(perform: cancel)
++                .onTapGesture(perform: discard)
 +                .accessibilityHidden(true)
 +            VStack(alignment: .leading, spacing: 14) {
 +                Text("重命名图层")
 +                    .font(.headline).foregroundStyle(Pc.panelTitle)
 +                    .accessibilityAddTraits(.isHeader)
-+                LayerNameField(text: $name, submit: submit)
++                LayerNameField(text: $name, keyboard: keyboard, submit: submit)
 +                    .frame(height: 44)
 +                    .padding(.horizontal, 11)
 +                    .background(Pc.valueGroup, in: RoundedRectangle(cornerRadius: 9))
 +                HStack(spacing: 8) {
 +                    Spacer()
-+                    Button("取消", action: cancel)
++                    Button("取消", action: discard)
 +                        .foregroundStyle(Pc.menuInk)
 +                        .keyboardShortcut(.cancelAction)
 +                    Button { submit(name) } label: {
@@ -6614,8 +6622,13 @@ index 0000000..8c20467
 +    }
 +}
 +
++private final class RenameKeyboard {
++    weak var field: UITextField?
++}
++
 +private struct LayerNameField: UIViewRepresentable {
 +    @Binding var text: String
++    let keyboard: RenameKeyboard
 +    let submit: (String) -> Void
 +
 +    final class Field: UITextField, UITextFieldDelegate {
@@ -6658,7 +6671,12 @@ index 0000000..8c20467
 +        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 +        field.delegate = field
 +        field.addTarget(field, action: #selector(Field.changed), for: .editingChanged)
++        keyboard.field = field
 +        return field
++    }
++
++    static func dismantleUIView(_ field: Field, coordinator: ()) {
++        if field.isFirstResponder { field.resignFirstResponder() }
 +    }
 +
 +    func updateUIView(_ field: Field, context: Context) {
@@ -8426,10 +8444,10 @@ index 0000000..2c511ff
 +}
 diff --git a/ios/tests/RenameDialog/Tests.swift b/ios/tests/RenameDialog/Tests.swift
 new file mode 100644
-index 0000000..2b2e05a
+index 0000000..36ca099
 --- /dev/null
 +++ b/ios/tests/RenameDialog/Tests.swift
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,39 @@
 +import XCTest
 +
 +final class RenameDialogUITests: XCTestCase {
@@ -8439,6 +8457,11 @@ index 0000000..2b2e05a
 +        let field = app.textFields["layer.rename.name"]
 +        let keyboard = app.keyboards.firstMatch
 +        let saved = app.staticTexts["saved-layer"]
++        func closed() {
++            let gone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: keyboard)
++            XCTAssertEqual(XCTWaiter.wait(for: [gone], timeout: 8), .completed, app.debugDescription)
++            XCTAssertFalse(field.exists, app.debugDescription)
++        }
 +        let open = {
 +            app.buttons["Rename"].tap()
 +            XCTAssertTrue(field.waitForExistence(timeout: 8))
@@ -8449,15 +8472,18 @@ index 0000000..2b2e05a
 +        field.typeText("Petal")
 +        XCTAssertEqual(field.value as? String, "Petal")
 +        app.buttons["取消"].tap()
++        closed()
 +        XCTAssertEqual(saved.label, "蕾丝底稿")
 +        open()
 +        field.typeText(" Lace ")
 +        app.buttons["完成"].tap()
++        closed()
 +        XCTAssertEqual(saved.label, "Lace")
 +        open()
 +        field.typeText(" ")
 +        XCTAssertFalse(app.buttons["完成"].isEnabled)
 +        field.typeText("Rose\n")
++        closed()
 +        XCTAssertEqual(saved.label, "Rose")
 +    }
 +}
