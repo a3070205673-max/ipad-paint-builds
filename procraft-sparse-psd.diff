@@ -401,7 +401,7 @@ index 2a583da..bc302ad 100644
          }
          let fit = Fit::new(&bundle, st.doc.width(), st.doc.height());
 diff --git a/crates/core/src/layers.rs b/crates/core/src/layers.rs
-index c0d9c44..31f5d97 100644
+index c0d9c44..ec46235 100644
 --- a/crates/core/src/layers.rs
 +++ b/crates/core/src/layers.rs
 @@ -1,12 +1,238 @@
@@ -657,7 +657,71 @@ index c0d9c44..31f5d97 100644
      pub locked: bool,
      pub current: bool,
      /// Picked to act on together with the current layer.
-@@ -497,7 +729,7 @@ impl CanvasSession {
+@@ -262,10 +494,59 @@ fn lock_name(d: &Document, id: LayerId, on: bool) -> &'static str {
+     }
+ }
+ 
+-/// The rows of layer `l`'s options menu (`masked`: it has a mask; `guided`: the drawing guide is
+-/// on or has been), in order: what doesn't apply to it left out. Locked, as measured, it offers
+-/// only what leaves its pixels, name and place as they are (a locked group or mask: nothing).
+-/// Lock, duplicate and delete are on its row's swipe.
++/// Metadata for one panel row. Opening its menu needs only this layer.
++fn panel_layer(st: &crate::State, l: &Layer) -> LayerInfo {
++    LayerInfo {
++        id: l.id.0,
++        name: l.name.clone(),
++        visible: l.visible,
++        opacity: l.opacity,
++        blend: l.blend.id(),
++        alpha_lock: l.alpha_lock,
++        clipped: l.clipped,
++        can_edit_color_overlay: can_edit_overlay(&st.doc, l),
++        has_color_overlay: l.color_overlay.is_some(),
++        overlay_appearance: l.color_overlay.as_ref().map(|s| overlay_settings(&st.doc, s)),
++        // a plugin's layer its plugin can't take strokes on (off, say) shows locked
++        locked: st.doc.is_locked(l.id) || st.plugin_layer_off(l.id),
++        current: l.id == st.doc.current(),
++        picked: st.doc.is_picked(l.id),
++        reference: l.reference,
++        private: l.private,
++        assisted: st.doc.is_assisted(l.id),
++        kind: match l.kind {
++            LayerKind::Paint => LayerType::Paint,
++            LayerKind::Group => LayerType::Group,
++            LayerKind::Mask => LayerType::Mask,
++        },
++        parent: match l.kind {
++            LayerKind::Mask => l.parent.map(|p| p.0),
++            _ => st.doc.group_of(l.id).map(|g| g.0),
++        },
++        collapsed: l.collapsed,
++        text: l.text.is_some(),
++        plugin_kind: l.plugin.as_ref().map(|p| p.kind.clone()),
++        // a filter layer's shows it is one
++        plugin_badge: l
++            .plugin
++            .as_ref()
++            .map(|p| {
++                let badge = st.hooks.as_ref().and_then(|hooks| hooks.layer_kind_badge(&p.kind));
++                badge.unwrap_or_else(crate::PluginBadge::plug)
++            })
++            .or_else(|| l.filter.as_ref().map(|_| crate::PluginBadge::filter())),
++        label: st.hooks.as_ref().and_then(|hooks| hooks.layer_label(&l.marks)),
++        depth: u32::try_from(st.doc.depth(l.id)).unwrap_or(u32::MAX),
++        soloed_out: st.doc.soloed_out(l.id),
++        // as measured, not onto a locked layer: both left out of its menu then
++        can_merge: st.doc.merge_target(l.id).is_some_and(|b| !st.doc.is_locked(b)),
++        can_combine: l.kind != LayerKind::Mask && st.doc.below(l.id).is_some_and(|b| !st.doc.is_locked(b)),
++        can_clip: st.doc.can_clip(l.id),
++        filter: l.filter.as_ref().map(|f| st.filter_label(f)),
++    }
++}
++
++/// The rows of a layer's options menu, in display order.
+ fn layer_options(l: &LayerInfo, masked: bool, guided: bool) -> Vec<LayerOptionRow> {
+     use LayerOption as O;
+     let unlocked = !l.locked;
+@@ -497,7 +778,7 @@ impl CanvasSession {
          let all = |of: &dyn Fn(&Document) -> usize| count(docs.iter().map(|d| of(d)).sum());
          let kind = |k: LayerKind| all(&|d| d.layers().iter().filter(|l| l.kind == k).count());
          LayerStats {
@@ -666,17 +730,84 @@ index c0d9c44..31f5d97 100644
              used: all(&|d| d.pixel_layer_ids().count()),
              assisted: all(&|d| d.layers().iter().filter(|l| l.assisted).count()),
              clipping: all(&|d| d.layers().iter().filter(|l| l.clipped).count()),
-@@ -534,6 +766,9 @@ impl CanvasSession {
-                 blend: l.blend.id(),
-                 alpha_lock: l.alpha_lock,
-                 clipped: l.clipped,
-+                can_edit_color_overlay: can_edit_overlay(&st.doc, l),
-+                has_color_overlay: l.color_overlay.is_some(),
-+                overlay_appearance: l.color_overlay.as_ref().map(|s| overlay_settings(&st.doc, s)),
-                 // a plugin's layer its plugin can't take strokes on (off, say) shows locked
-                 locked: st.doc.is_locked(l.id) || st.plugin_layer_off(l.id),
-                 current: l.id == current,
-@@ -596,10 +831,7 @@ impl CanvasSession {
+@@ -508,70 +789,17 @@ impl CanvasSession {
+ 
+     /// The rows of layer `id`'s options menu; none if there is no such layer.
+     pub fn layer_options(&self, id: u64) -> Vec<LayerOptionRow> {
+-        let layers = self.layers();
+-        let Some(l) = layers.iter().find(|l| l.id == id) else { return Vec::new() };
+-        let masked = layers.iter().any(|m| m.kind == LayerType::Mask && m.parent == Some(id));
+-        let guided = {
+-            let g = &self.shared.lock().doc.guide;
+-            g.on || g.set_up
+-        };
+-        layer_options(l, masked, guided)
++        let st = self.shared.lock();
++        let id = LayerId(id);
++        let Some(layer) = st.doc.layer(id) else { return Vec::new() };
++        let masked = st.doc.layers().iter().any(|m| m.kind == LayerKind::Mask && m.parent == Some(id));
++        layer_options(&panel_layer(&st, layer), masked, st.doc.guide.on || st.doc.guide.set_up)
+     }
+ 
+     /// Top layer first, as the panel lists them.
+     pub fn layers(&self) -> Vec<LayerInfo> {
+         let st = self.shared.lock();
+-        let current = st.doc.current();
+-        st.doc
+-            .layers()
+-            .iter()
+-            .rev()
+-            .map(|l| LayerInfo {
+-                id: l.id.0,
+-                name: l.name.clone(),
+-                visible: l.visible,
+-                opacity: l.opacity,
+-                blend: l.blend.id(),
+-                alpha_lock: l.alpha_lock,
+-                clipped: l.clipped,
+-                // a plugin's layer its plugin can't take strokes on (off, say) shows locked
+-                locked: st.doc.is_locked(l.id) || st.plugin_layer_off(l.id),
+-                current: l.id == current,
+-                picked: st.doc.is_picked(l.id),
+-                reference: l.reference,
+-                private: l.private,
+-                assisted: st.doc.is_assisted(l.id),
+-                kind: match l.kind {
+-                    LayerKind::Paint => LayerType::Paint,
+-                    LayerKind::Group => LayerType::Group,
+-                    LayerKind::Mask => LayerType::Mask,
+-                },
+-                parent: match l.kind {
+-                    LayerKind::Mask => l.parent.map(|p| p.0),
+-                    _ => st.doc.group_of(l.id).map(|g| g.0),
+-                },
+-                collapsed: l.collapsed,
+-                text: l.text.is_some(),
+-                plugin_kind: l.plugin.as_ref().map(|p| p.kind.clone()),
+-                // a filter layer's shows it is one
+-                plugin_badge: l
+-                    .plugin
+-                    .as_ref()
+-                    .map(|p| {
+-                        let badge = st.hooks.as_ref().and_then(|hooks| hooks.layer_kind_badge(&p.kind));
+-                        badge.unwrap_or_else(crate::PluginBadge::plug)
+-                    })
+-                    .or_else(|| l.filter.as_ref().map(|_| crate::PluginBadge::filter())),
+-                label: st.hooks.as_ref().and_then(|hooks| hooks.layer_label(&l.marks)),
+-                depth: u32::try_from(st.doc.depth(l.id)).unwrap_or(u32::MAX),
+-                soloed_out: st.doc.soloed_out(l.id),
+-                // as measured, not onto a locked layer: both left out of its menu then
+-                can_merge: st.doc.merge_target(l.id).is_some_and(|b| !st.doc.is_locked(b)),
+-                can_combine: l.kind != LayerKind::Mask && st.doc.below(l.id).is_some_and(|b| !st.doc.is_locked(b)),
+-                can_clip: st.doc.can_clip(l.id),
+-                filter: l.filter.as_ref().map(|f| st.filter_label(f)),
+-            })
+-            .collect()
++        st.doc.layers().iter().rev().map(|layer| panel_layer(&st, layer)).collect()
+     }
+ 
+     pub fn background(&self) -> BackgroundInfo {
+@@ -596,10 +824,7 @@ impl CanvasSession {
      /// "Frame N" ("Page N") by the frames there are with it. With a layer inside a group current,
      /// it goes above that group's frame, at the top level, not into the group.
      pub fn add_frame(&self) -> u64 {
@@ -688,7 +819,7 @@ index c0d9c44..31f5d97 100644
              let pages = d.animation.as_ref().is_some_and(|a| a.pages);
              // the frame the current layer is drawn in: its outermost group, or itself
              let mut frame = d.current();
-@@ -637,6 +869,9 @@ impl CanvasSession {
+@@ -637,6 +862,9 @@ impl CanvasSession {
          // the onion skins follow the current frame
          let mut guard = self.shared.lock();
          let st = &mut *guard;
@@ -698,7 +829,7 @@ index c0d9c44..31f5d97 100644
          if ok
              && st.doc.animation.is_some()
              && let Some(c) = st.canvas.as_mut()
-@@ -681,7 +916,7 @@ impl CanvasSession {
+@@ -681,7 +909,7 @@ impl CanvasSession {
          let before = st.doc.clone();
          let mut trial = st.doc.clone();
          let Some(pairs) = trial.duplicate_chosen() else { return false };
@@ -707,7 +838,7 @@ index c0d9c44..31f5d97 100644
              return false;
          }
          st.doc = trial;
-@@ -755,8 +990,7 @@ impl CanvasSession {
+@@ -755,8 +983,7 @@ impl CanvasSession {
  
      /// Gives paint layer `id` a mask (white: showing all of it), made current; returns its id.
      pub fn add_mask(&self, id: u64) -> Option<u64> {
@@ -717,7 +848,7 @@ index c0d9c44..31f5d97 100644
          let mut guard = self.shared.lock();
          let st = &mut *guard;
          let white = vec![255u8; st.doc.width() as usize * st.doc.height() as usize * 4];
-@@ -1408,7 +1642,7 @@ impl CanvasSession {
+@@ -1408,7 +1635,7 @@ impl CanvasSession {
                  })
                  .count()
          });
@@ -726,7 +857,7 @@ index c0d9c44..31f5d97 100644
              return None;
          }
          let (copy, pairs) = st.doc.duplicate(LayerId(id))?;
-@@ -1546,10 +1780,17 @@ impl CanvasSession {
+@@ -1546,10 +1773,17 @@ impl CanvasSession {
      /// An undoable change to the document, called `name` by undo and redo; `f` returns `Some`
      /// when it changed something (and must leave the document alone otherwise).
      pub(crate) fn change<T>(&self, name: &str, f: impl FnOnce(&mut Document) -> Option<T>) -> Option<T> {
@@ -744,7 +875,7 @@ index c0d9c44..31f5d97 100644
          let before = st.doc.clone();
          let out = f(&mut st.doc)?;
          if let Some(canvas) = st.canvas.as_mut() {
-@@ -1602,6 +1843,21 @@ impl CanvasSession {
+@@ -1602,6 +1836,21 @@ impl CanvasSession {
  }
  
  impl crate::State {
@@ -766,7 +897,7 @@ index c0d9c44..31f5d97 100644
      /// The layers an edit of what is chosen works on (a transform, Liquify): with several chosen
      /// or a group current, every paint layer chosen or in a chosen group; else the current layer.
      /// Only those that can change: unlocked, shown, and not drawn from data (`also` lets one of
-@@ -1758,7 +2014,7 @@ impl CanvasSession {
+@@ -1758,7 +2007,7 @@ impl CanvasSession {
      /// plugin: for the core's own work that makes one (a picture of a model, a selection copied to a
      /// layer, a plugin's own).
      pub(crate) fn add_layer_quietly(&self) -> u64 {
@@ -6165,7 +6296,7 @@ index 63f39eb..91b3cdf 100644
              }
          }
 diff --git a/ios/ProCraft/CanvasModel.swift b/ios/ProCraft/CanvasModel.swift
-index 68a4edb..f76dc2d 100644
+index 68a4edb..2c70c22 100644
 --- a/ios/ProCraft/CanvasModel.swift
 +++ b/ios/ProCraft/CanvasModel.swift
 @@ -59,6 +59,71 @@ final class CanvasModel {
@@ -6240,16 +6371,18 @@ index 68a4edb..f76dc2d 100644
      /// Back to the gallery, the artwork kept.
      @ObservationIgnored var onClose: () -> Void = {}
      /// What follows leaving the artwork (a file brought in), once it is left: dropped if it stays.
-@@ -312,6 +377,8 @@ final class CanvasModel {
+@@ -312,6 +377,10 @@ final class CanvasModel {
      private(set) var thumbnails: [UInt64: UIImage] = [:]
      /// The pixels' version each thumbnail was read at: read again only once its layer's is new.
      @ObservationIgnored private var thumbnailVersions: [UInt64: UInt64] = [:]
 +    @ObservationIgnored private var readingThumbnails = false
 +    @ObservationIgnored private var thumbnailsRequestedAgain = false
++    @ObservationIgnored private var thumbnailUsers: [UInt64: Int] = [:]
++    @ObservationIgnored private var thumbnailRefreshScheduled = false
      /// The blend modes, for the letters on the layers' rows.
      @ObservationIgnored let blendModeList = blendModes()
  
-@@ -1213,13 +1280,17 @@ final class CanvasModel {
+@@ -1213,13 +1282,17 @@ final class CanvasModel {
  
      /// A picture the core made (premultiplied RGBA rows).
      static func image(_ t: ThumbnailImage) -> UIImage? {
@@ -6268,10 +6401,35 @@ index 68a4edb..f76dc2d 100644
                    bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
                    provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
                ) else { return nil }
-@@ -2191,20 +2262,48 @@ final class CanvasModel {
+@@ -2190,21 +2263,77 @@ final class CanvasModel {
+ 
      /// Reads again the thumbnails of the layers whose pixels changed since theirs was read (or have
      /// none), off the main thread.
++    func showThumbnail(_ id: UInt64) {
++        thumbnailUsers[id, default: 0] += 1
++        guard thumbnailVersions[id] == nil, !thumbnailRefreshScheduled else { return }
++        thumbnailRefreshScheduled = true
++        DispatchQueue.main.async { [weak self] in
++            guard let self else { return }
++            self.thumbnailRefreshScheduled = false
++            self.refreshThumbnails()
++        }
++    }
++
++    func hideThumbnail(_ id: UInt64) {
++        guard let users = thumbnailUsers[id] else { return }
++        if users > 1 {
++            thumbnailUsers[id] = users - 1
++        } else {
++            thumbnailUsers.removeValue(forKey: id)
++            thumbnails.removeValue(forKey: id)
++            thumbnailVersions.removeValue(forKey: id)
++        }
++    }
++
      func refreshThumbnails() {
++        let wanted = Set(thumbnailUsers.keys)
++        guard !wanted.isEmpty else { return }
 +        if readingThumbnails {
 +            thumbnailsRequestedAgain = true
 +            return
@@ -6289,7 +6447,7 @@ index 68a4edb..f76dc2d 100644
 +            func publish(_ batch: [(UInt64, UInt64, UIImage)]) {
 +                DispatchQueue.main.async { [weak self] in
 +                    guard let self, self.reopenedSeen == generation else { return }
-+                    for (id, version, image) in batch {
++                    for (id, version, image) in batch where self.thumbnailUsers[id] != nil {
 +                        self.thumbnails[id] = image
 +                        self.thumbnailVersions[id] = version
 +                    }
@@ -6298,9 +6456,13 @@ index 68a4edb..f76dc2d 100644
 +            // The panel shows the top layers first. Publish the first available thumbnail
 +            // immediately, then a few at a time as the lower layers are read.
 +            var first = true
-+            for v in session.layerVersions().reversed() where known[v.id] != v.version {
++            for v in session.layerVersions().reversed() where wanted.contains(v.id) && known[v.id] != v.version {
 +                guard self != nil else { return }
-+                if let t = session.layerThumbnail(id: v.id, maxSide: Self.thumbSide), let image = Self.image(t, colorSpace: thumbSpace) {
++                let image: UIImage? = autoreleasepool {
++                    guard let t = session.layerThumbnail(id: v.id, maxSide: Self.thumbSide) else { return nil }
++                    return Self.image(t, colorSpace: thumbSpace)
++                }
++                if let image {
                      read.append((v.id, v.version, image))
 +                    if first || read.count == 8 {
 +                        publish(read)
@@ -7319,10 +7481,37 @@ index ce7f94c..1a1d6d3 100644
  
      static let freeform = PcIcon(name: "freeform", width: 44.0, height: 44.0, parts: [
 diff --git a/ios/ProCraft/LayerActions.swift b/ios/ProCraft/LayerActions.swift
-index bd6174e..c490687 100644
+index bd6174e..ee18473 100644
 --- a/ios/ProCraft/LayerActions.swift
 +++ b/ios/ProCraft/LayerActions.swift
-@@ -116,9 +116,18 @@ extension CanvasModel {
+@@ -16,13 +16,14 @@ extension CanvasModel {
+ 
+     /// Closed group `group`'s layers, top first, as the panel would list them open: a group closed
+     /// inside it keeps its own layers out.
+-    func shownInside(_ group: LayerInfo) -> [LayerInfo] {
++    func shownInside(_ group: LayerInfo, limit: Int) -> [LayerInfo] {
+         let byId = Dictionary(layers.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+-        return layers.filter { l in
++        let count = layers.count
++        return Array(layers.lazy.filter { l in
+             // the groups it is in, innermost first (a mask's, its layer's)
+             var at = l.kind == .mask ? byId[l.parent ?? 0]?.parent : l.parent
+             var steps = 0
+-            while let id = at, steps <= layers.count {
++            while let id = at, steps <= count {
+                 if id == group.id {
+                     return true
+                 }
+@@ -33,7 +34,7 @@ extension CanvasModel {
+                 steps += 1
+             }
+             return false
+-        }
++        }.prefix(limit))
+     }
+ 
+     /// The rows a drag of `l` takes along, it among them (the shared core decides).
+@@ -116,9 +117,18 @@ extension CanvasModel {
          refresh()
      }
  
@@ -7539,7 +7728,7 @@ index 0000000..dda6c17
 +    }
 +}
 diff --git a/ios/ProCraft/LayersPanel.swift b/ios/ProCraft/LayersPanel.swift
-index 4467be3..667132c 100644
+index 4467be3..7a63fd1 100644
 --- a/ios/ProCraft/LayersPanel.swift
 +++ b/ios/ProCraft/LayersPanel.swift
 @@ -2,6 +2,17 @@ import PhotosUI
@@ -7660,6 +7849,15 @@ index 4467be3..667132c 100644
                  onTitle: { withAnimation(Motion.menuOpen) { ui.titleMenu.toggle() } }
              ) {
                  PcIconView(PcIcons.plusMedium, size: 41, color: Pc.panelGlyph)
+@@ -404,7 +419,7 @@ struct LayersPanel: View {
+             }
+             ScrollViewReader { reader in
+                 ScrollView {
+-                    VStack(spacing: rowGap) {
++                    LazyVStack(spacing: rowGap) {
+                         if model.scene.open {
+                             ModelRows(model: model, ui: ui, shown: shown)
+                         } else {
 @@ -423,8 +438,8 @@ struct LayersPanel: View {
                          }
                      }
@@ -7676,7 +7874,7 @@ index 4467be3..667132c 100644
              // as tall as its rows, up to what the screen leaves under the header; floating, it fills
              // its window
 -            .frame(height: floating.map { max(0, $0.height - floatingStrips - 64) } ?? max(0, min(listHeight, maxHeight - 64 - Pc.arrowHeight)))
-+            .frame(height: floating.map { max(0, $0.height - floatingStrips - metrics.headerHeight) } ?? max(0, min(listHeight, maxHeight - 64 - Pc.arrowHeight)))
++            .frame(height: floating.map { max(0, $0.height - floatingStrips - metrics.headerHeight) } ?? max(0, min(max(listHeight, CGFloat(shown.count) * groupHeight), maxHeight - 64 - Pc.arrowHeight)))
              .background {
                  GeometryReader { list in
                      Color.clear
@@ -8117,7 +8315,7 @@ index 4467be3..667132c 100644
          .frame(maxWidth: .infinity)
          .frame(height: height)
          .background(RowFill(shape: shape, fill: l.current ? Pc.rowSelected : l.picked ? pickedRow : Pc.layerRow, layer: l))
-@@ -1689,6 +1834,7 @@ private struct GroupRow: View, Animatable {
+@@ -1689,16 +1834,21 @@ private struct GroupRow: View, Animatable {
  private struct GroupContents: View {
      let model: CanvasModel
      let group: LayerInfo
@@ -8125,7 +8323,11 @@ index 4467be3..667132c 100644
  
      var body: some View {
          VStack(spacing: rowGap) {
-@@ -1696,9 +1842,10 @@ private struct GroupContents: View {
+-            ForEach(model.shownInside(group), id: \.id) { l in
++            // Only the first rows fit inside the clipped miniature, even when the group has hundreds.
++            let scale = max(1, thumbnailWidth - 2) / listWidth
++            let visibleRows = Int(ceil((groupClosedHeight - 2 * groupWindowInset) / (scale * groupHeight))) + 1
++            ForEach(model.shownInside(group, limit: visibleRows), id: \.id) { l in
                  MiniRow(model: model, layer: l, depth: max(Int(l.depth) - Int(group.depth) - 1, 0))
              }
          }
@@ -8137,7 +8339,7 @@ index 4467be3..667132c 100644
          .offset(x: 1, y: 1)
          .allowsHitTesting(false)
      }
-@@ -1719,6 +1866,9 @@ private struct MiniRow: View {
+@@ -1719,6 +1869,9 @@ private struct MiniRow: View {
          let chosen = l.current || l.picked
          let ink = chosen ? Color.white : Pc.panelTitle
          HStack(spacing: 0) {
@@ -8147,7 +8349,7 @@ index 4467be3..667132c 100644
              if group {
                  RoundedRectangle(cornerRadius: 2, style: .circular)
                      .fill(groupLine)
-@@ -1743,6 +1893,9 @@ private struct MiniRow: View {
+@@ -1743,6 +1896,9 @@ private struct MiniRow: View {
              } else if mask {
                  Spacer().frame(width: 36)
              } else {
@@ -8157,7 +8359,7 @@ index 4467be3..667132c 100644
                  Text(verbatim: blendLetters(model, l.blend))
                      .font(.system(size: 14, weight: .semibold))
                      .foregroundStyle(l.locked && !chosen ? lockedLetter : ink)
-@@ -1753,20 +1906,20 @@ private struct MiniRow: View {
+@@ -1753,20 +1909,20 @@ private struct MiniRow: View {
                  .frame(width: 44, height: 47)
              Spacer().frame(width: 8)
          }
@@ -8183,7 +8385,7 @@ index 4467be3..667132c 100644
  
      var body: some View {
          ZStack(alignment: .leading) {
-@@ -1774,17 +1927,18 @@ private struct LockedName: View {
+@@ -1774,17 +1930,18 @@ private struct LockedName: View {
                  PcIconView(PcIcons.lockRow, size: 17, color: ink)
                      .offset(x: 3)
              }
@@ -8213,7 +8415,7 @@ index 4467be3..667132c 100644
              .padding(.trailing, 6)
          }
      }
-@@ -1794,6 +1948,7 @@ private struct LockedName: View {
+@@ -1794,6 +1951,7 @@ private struct LockedName: View {
  /// grey, white for a mask, a checkerboard with alpha lock; a text layer's is its glyph. `top` and
  /// `bottom` say which corners are rounded.
  private struct Thumb: View {
@@ -8221,7 +8423,7 @@ index 4467be3..667132c 100644
      let model: CanvasModel
      let layer: LayerInfo
      let top: Bool
-@@ -1815,15 +1970,21 @@ private struct Thumb: View {
+@@ -1815,15 +1973,21 @@ private struct Thumb: View {
                  Rectangle().fill(layer.kind == .mask ? Color.white : Pc.thumbBackground)
              }
              if layer.text {
@@ -8246,7 +8448,17 @@ index 4467be3..667132c 100644
          .overlay(alignment: .bottomTrailing) {
              // a plugin's layer: its kind's badge in its corner, as its manifest draws it
              if let badge = layer.pluginBadge {
-@@ -1890,6 +2051,7 @@ struct CheckBox: View {
+@@ -1842,6 +2006,9 @@ private struct Thumb: View {
+             }
+         }
+         .clipShape(shape)
++        .onAppear { model.showThumbnail(layer.id) }
++        .onDisappear { model.hideThumbnail(layer.id) }
++        .id(layer.id)
+     }
+ }
+ 
+@@ -1890,6 +2057,7 @@ struct CheckBox: View {
  
  /// The background colour's row: its swatch (none shown while hidden) and its visibility box.
  private struct BackgroundRow: View {
@@ -8254,7 +8466,7 @@ index 4467be3..667132c 100644
      let model: CanvasModel
  
      var body: some View {
-@@ -1900,10 +2062,10 @@ private struct BackgroundRow: View {
+@@ -1900,10 +2068,10 @@ private struct BackgroundRow: View {
              HStack(spacing: 0) {
                  RoundedRectangle(cornerRadius: 14, style: .circular)
                      .fill(swatch)
@@ -8267,7 +8479,7 @@ index 4467be3..667132c 100644
                      .foregroundStyle(Pc.panelTitle)
                      .lineLimit(1)
                      .padding(.leading, 14)
-@@ -1912,10 +2074,10 @@ private struct BackgroundRow: View {
+@@ -1912,10 +2080,10 @@ private struct BackgroundRow: View {
              .contentShape(Rectangle())
              .onTapGesture { model.pickBackground() }
              CheckBox(checked: bg.visible, fill: Pc.checkFill)
