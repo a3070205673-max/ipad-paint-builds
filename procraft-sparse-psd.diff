@@ -4844,10 +4844,10 @@ index 0000000..4496d58
 +    return blend_layer_color(p,printed_layer(p));
 +}
 diff --git a/crates/gpu/tests/canvas.rs b/crates/gpu/tests/canvas.rs
-index 8ebde6b..02cbca4 100644
+index 8ebde6b..c6fe9dd 100644
 --- a/crates/gpu/tests/canvas.rs
 +++ b/crates/gpu/tests/canvas.rs
-@@ -7068,6 +7068,131 @@ fn within(a: [u8; 4], b: [u8; 4], by: u8) -> bool {
+@@ -7068,6 +7068,137 @@ fn within(a: [u8; 4], b: [u8; 4], by: u8) -> bool {
      a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= by)
  }
  
@@ -4872,7 +4872,13 @@ index 8ebde6b..02cbca4 100644
 +        pixel(&read(&gpu, &target, side, side), side, 16, 16)
 +    };
 +    assert_eq!(shown(&mut canvas, &mut doc), [255, 0, 0, 255]);
-+    for (color, expected) in [(0x00ff00, [0, 255, 0, 255]), (0x0000ff, [0, 0, 255, 255])] {
++    // Hold hue at green while moving horizontally (saturation), then vertically (brightness).
++    for (color, expected) in [
++        (0x00ff00, [0, 255, 0, 255]),
++        (0x80ff80, [128, 255, 128, 255]),
++        (0x408040, [64, 128, 64, 255]),
++        (0x0000ff, [0, 0, 255, 255]),
++    ] {
 +        canvas.preview_overlay(layer, ColorOverlay { rgb: color, ink_percent: None, percent: 100., enabled: true });
 +        assert_eq!(shown(&mut canvas, &mut doc), expected);
 +        canvas.render_finished(&gpu, &mut doc);
@@ -5458,15 +5464,16 @@ index 63f39eb..91b3cdf 100644
              }
          }
 diff --git a/ios/ProCraft/CanvasModel.swift b/ios/ProCraft/CanvasModel.swift
-index 68a4edb..e66adcb 100644
+index 68a4edb..5250a27 100644
 --- a/ios/ProCraft/CanvasModel.swift
 +++ b/ios/ProCraft/CanvasModel.swift
-@@ -59,6 +59,69 @@ final class CanvasModel {
+@@ -59,6 +59,70 @@ final class CanvasModel {
      let session: CanvasSession
      /// The artwork's folder in the gallery.
      let dir: String
 +    @ObservationIgnored private(set) lazy var photoshopExportTitle = PhotoshopExport(directory: dir).menuTitle
 +    private var previewOverlay: (id: UInt64, appearance: OverlaySettings)?
++    var overlayEditor: OverlayEditorSelection?
 +    @ObservationIgnored private lazy var printPickerPress = session.overlayPress(dir: dir)
 +    @ObservationIgnored private let printPreparation = DispatchQueue(label: "ProCraft.printOverlays", qos: .userInitiated)
 +
@@ -5531,7 +5538,7 @@ index 68a4edb..e66adcb 100644
      /// Back to the gallery, the artwork kept.
      @ObservationIgnored var onClose: () -> Void = {}
      /// What follows leaving the artwork (a file brought in), once it is left: dropped if it stays.
-@@ -312,6 +375,8 @@ final class CanvasModel {
+@@ -312,6 +376,8 @@ final class CanvasModel {
      private(set) var thumbnails: [UInt64: UIImage] = [:]
      /// The pixels' version each thumbnail was read at: read again only once its layer's is new.
      @ObservationIgnored private var thumbnailVersions: [UInt64: UInt64] = [:]
@@ -5540,7 +5547,7 @@ index 68a4edb..e66adcb 100644
      /// The blend modes, for the letters on the layers' rows.
      @ObservationIgnored let blendModeList = blendModes()
  
-@@ -1213,13 +1278,17 @@ final class CanvasModel {
+@@ -1213,13 +1279,17 @@ final class CanvasModel {
  
      /// A picture the core made (premultiplied RGBA rows).
      static func image(_ t: ThumbnailImage) -> UIImage? {
@@ -5559,7 +5566,7 @@ index 68a4edb..e66adcb 100644
                    bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
                    provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
                ) else { return nil }
-@@ -2191,20 +2260,48 @@ final class CanvasModel {
+@@ -2191,20 +2261,48 @@ final class CanvasModel {
      /// Reads again the thumbnails of the layers whose pixels changed since theirs was read (or have
      /// none), off the main thread.
      func refreshThumbnails() {
@@ -5616,7 +5623,7 @@ index 68a4edb..e66adcb 100644
              }
          }
 diff --git a/ios/ProCraft/CanvasScreen.swift b/ios/ProCraft/CanvasScreen.swift
-index d81d75c..6333080 100644
+index d81d75c..ccc1752 100644
 --- a/ios/ProCraft/CanvasScreen.swift
 +++ b/ios/ProCraft/CanvasScreen.swift
 @@ -91,6 +91,7 @@ struct CanvasScreen: View {
@@ -5641,7 +5648,39 @@ index d81d75c..6333080 100644
                          ),
                          initial: true
                      ) { _, room in model.layoutRoom(room) }
-@@ -612,14 +614,14 @@ private struct PanelHost: View {
+@@ -444,6 +446,31 @@ struct CanvasScreen: View {
+             .sized(screen)
+         }
+         .ignoresSafeArea()
++        .overlay {
++            if let selection = model.overlayEditor {
++                GeometryReader { space in
++                    let window = space.frame(in: .global)
++                    let safe = space.safeAreaInsets
++                    let viewport = CGRect(x: window.minX + safe.leading, y: window.minY + safe.top,
++                                          width: max(0, window.width - safe.leading - safe.trailing),
++                                          height: max(0, window.height - safe.top - safe.bottom))
++                    let box = OverlayPickerLayout.frame(viewport: viewport, row: selection.row)
++                    ZStack(alignment: .topLeading) {
++                        Color.clear.contentShape(Rectangle())
++                            .onTapGesture { model.overlayEditor = nil }
++                            .accessibilityHidden(true)
++                        PrintOverlayEditor(model: model, layer: selection.layer, settings: selection.settings,
++                                           onClose: { model.overlayEditor = nil })
++                            .id(selection.layer)
++                            .frame(width: box.width, height: box.height)
++                            .clipShape(RoundedRectangle(cornerRadius: 17, style: .continuous))
++                            .shadow(color: .black.opacity(0.32), radius: 12, y: 3)
++                            .position(x: box.midX - window.minX, y: box.midY - window.minY)
++                            .accessibilityAddTraits(.isModal)
++                    }
++                }
++            }
++        }
+         // a video's frames come in too, but not on a model, where a picture is placed on the surface
+         .filePicker(isPresented: asked(.file), types: model.scene.open ? [UTType.image] : [UTType.image, UTType.movie]) { urls in
+             if let url = urls.first {
+@@ -612,14 +639,14 @@ private struct PanelHost: View {
      /// where it always is. None from a half where it always is.
      private func moved(_ left: Bool, _ index: Int, _ width: CGFloat, nudge: CGFloat = 0) -> BarHang? {
          let half: LayoutBar = left ? .topLeft : .topRight
@@ -5658,7 +5697,7 @@ index d81d75c..6333080 100644
              gap: Float(Pc.popoverGap), arrowHeight: Float(Pc.arrowHeight * k)
          )
      }
-@@ -773,6 +775,7 @@ final class CanvasViewController: UIViewController, UIPencilInteractionDelegate
+@@ -773,6 +800,7 @@ final class CanvasViewController: UIViewController, UIPencilInteractionDelegate
          leave = model.onClose
          canvas = CanvasView(session: model.session)
          super.init(nibName: nil, bundle: nil)
@@ -6470,7 +6509,7 @@ index 0000000..7f622e8
 +    }
 +}
 diff --git a/ios/ProCraft/LayersPanel.swift b/ios/ProCraft/LayersPanel.swift
-index 4467be3..09abe51 100644
+index 4467be3..3ada1ee 100644
 --- a/ios/ProCraft/LayersPanel.swift
 +++ b/ios/ProCraft/LayersPanel.swift
 @@ -2,6 +2,17 @@ import PhotosUI
@@ -6499,17 +6538,7 @@ index 4467be3..09abe51 100644
  private let dragScroll: CGFloat = 480
  /// A row's thumbnail (a group's line) held over by a dragged row long enough to take it.
  private let heldOutline = Color.white
-@@ -127,6 +137,9 @@ private final class LayersUi {
-     var blendAt = -1
-     var belowShown = 1.0
-     var renaming: UInt64?
-+    var stylesFor: UInt64?
-+    var editingOverlay = false
-+    var overlaySettings: OverlaySettings?
-     var swiped: UInt64?
-     var titleMenu = false
-     /// The plus's menu, with the kinds of layer the plugins on add.
-@@ -145,6 +158,8 @@ private final class LayersUi {
+@@ -145,6 +155,8 @@ private final class LayersUi {
      var squeeze: Squeeze?
      /// Where each row is on the screen.
      @ObservationIgnored var rows: [UInt64: CGRect] = [:]
@@ -6518,7 +6547,7 @@ index 4467be3..09abe51 100644
      /// The list on the screen, and the scroll view under it.
      @ObservationIgnored var listBox: CGRect = .zero
      @ObservationIgnored weak var scroller: UIScrollView?
-@@ -161,7 +176,8 @@ private final class LayersUi {
+@@ -161,7 +173,8 @@ private final class LayersUi {
  
      /// The layer whose row is at `y` on the screen.
      func row(at y: CGFloat) -> UInt64? {
@@ -6528,7 +6557,7 @@ index 4467be3..09abe51 100644
      }
  
      /// Blend modes opening under a layer: the rows under it go at once and the panel grows over
-@@ -212,7 +228,7 @@ private final class LayersUi {
+@@ -212,7 +225,7 @@ private final class LayersUi {
      /// row (with what goes with it) is lifted out, held by the finger from then on wherever it goes.
      func dragged(_ way: CGFloat, at: CGPoint, _ model: CanvasModel, _ l: LayerInfo) {
          guard !lifted else { return }
@@ -6537,7 +6566,7 @@ index 4467be3..09abe51 100644
          if at.x < listBox.minX - reach || at.x > listBox.maxX + reach, let frame = rows[l.id] {
              let corner = CGPoint(x: frame.minX, y: frame.minY + dragOffset)
              if HeldLayers.shared.lift(model, l, at: at, corner: corner, thumbnail: model.thumbnails[l.id]) {
-@@ -233,7 +249,7 @@ private final class LayersUi {
+@@ -233,7 +246,7 @@ private final class LayersUi {
          guard dragId == l.id else { return false }
          guard let frame = rows[l.id] else { return true }
          let y = frame.midY + dragOffset
@@ -6546,7 +6575,7 @@ index 4467be3..09abe51 100644
          if let step = following?.moved(rows: model.shownRows(rows), gap: gap, y: Float(y), now: CACurrentMediaTime()) {
              var way: [UInt64: CGFloat] = [:]
              for a in step.aside {
-@@ -251,8 +267,9 @@ private final class LayersUi {
+@@ -251,8 +264,9 @@ private final class LayersUi {
              }
          }
          // the list's own points are the interface's
@@ -6558,7 +6587,7 @@ index 4467be3..09abe51 100644
          let towards: CGFloat = if y < listBox.minY + edge {
              (y - listBox.minY - edge) / edge
          } else if y > listBox.maxY - edge {
-@@ -288,7 +305,7 @@ private final class LayersUi {
+@@ -288,7 +302,7 @@ private final class LayersUi {
              lifted = false
              return
          }
@@ -6567,7 +6596,7 @@ index 4467be3..09abe51 100644
          let place = rows[l.id].flatMap { frame in
              following?.moved(rows: model.shownRows(rows), gap: gap, y: Float(frame.midY + dragOffset), now: CACurrentMediaTime()).place
          }
-@@ -370,6 +387,7 @@ struct LayersPanel: View {
+@@ -370,6 +384,7 @@ struct LayersPanel: View {
      let maxHeight: CGFloat
      /// Floating in a window of its own (a plugin lets it): its frame; none while it hangs.
      var floating: FloatingFrame?
@@ -6575,7 +6604,7 @@ index 4467be3..09abe51 100644
      /// How tall the rows are together.
      @State private var listHeight: CGFloat = 0
      @State private var ui = LayersUi()
-@@ -377,14 +395,15 @@ struct LayersPanel: View {
+@@ -377,14 +392,15 @@ struct LayersPanel: View {
      var body: some View {
          let shown = model.layers.filter { !model.hidden($0) }
          let ids = shown.map(\.id)
@@ -6593,7 +6622,7 @@ index 4467be3..09abe51 100644
                  onTitle: { withAnimation(Motion.menuOpen) { ui.titleMenu.toggle() } }
              ) {
                  PcIconView(PcIcons.plusMedium, size: 41, color: Pc.panelGlyph)
-@@ -423,8 +442,8 @@ struct LayersPanel: View {
+@@ -423,8 +439,8 @@ struct LayersPanel: View {
                          }
                      }
                      .animation(Motion.rowMove, value: ids)
@@ -6604,7 +6633,7 @@ index 4467be3..09abe51 100644
                      .background {
                          GeometryReader { rows in
                              Color.clear
-@@ -446,10 +465,13 @@ struct LayersPanel: View {
+@@ -446,10 +462,13 @@ struct LayersPanel: View {
              }
              // as tall as its rows, up to what the screen leaves under the header; floating, it fills
              // its window
@@ -6619,7 +6648,7 @@ index 4467be3..09abe51 100644
                          .onAppear {
                              ui.listBox = list.frame(in: .global)
                              HeldLayers.shared.panelBox = ui.listBox
-@@ -467,11 +489,12 @@ struct LayersPanel: View {
+@@ -467,11 +486,12 @@ struct LayersPanel: View {
          // hanging from its button, its grabber tears it off into a window of its own, while a plugin
          // lets it
          .overlay(alignment: .top) {
@@ -6633,7 +6662,14 @@ index 4467be3..09abe51 100644
          .background(RowFingers(model: model, ui: ui).frame(width: 0, height: 0))
          .onDisappear {
              ui.stopDrag()
-@@ -483,7 +506,7 @@ struct LayersPanel: View {
+@@ -479,11 +499,14 @@ struct LayersPanel: View {
+         }
+         .onPreferenceChange(LayerFrames.self) {
+             ui.rows = $0
++            if let selection = model.overlayEditor, let row = $0[selection.layer], row != selection.row {
++                model.overlayEditor?.row = row
++            }
+             HeldLayers.shared.panelRows = $0
          }
          // a model's meshes are pictured as the model is seen when the panel opens
          .onAppear { model.scene.refreshMeshThumbnails() }
@@ -6642,7 +6678,15 @@ index 4467be3..09abe51 100644
          .sheet(isPresented: Binding(get: { ui.filterList != nil }, set: { if !$0 { ui.filterList = nil } })) {
              FilterLayerList(filters: ui.filterList ?? [], onPick: { id in
                  ui.filterList = nil
-@@ -553,6 +576,15 @@ private struct LayerItem: View {
+@@ -529,6 +552,7 @@ private struct LayerItem: View {
+     var subtitle: String?
+ 
+     private func tapped() {
++        guard model.overlayEditor == nil else { return }
+         let l = layer
+         ui.swiped = nil
+         let scene = model.scene
+@@ -553,6 +577,15 @@ private struct LayerItem: View {
          }
      }
  
@@ -6658,7 +6702,7 @@ index 4467be3..09abe51 100644
      var body: some View {
          let l = layer
          // dragged, or going with the row dragged (its mask, a group's layers)
-@@ -580,19 +612,20 @@ private struct LayerItem: View {
+@@ -580,19 +613,20 @@ private struct LayerItem: View {
              ) {
                  if l.kind == .group {
                      GroupRow(
@@ -6682,7 +6726,7 @@ index 4467be3..09abe51 100644
                          onBlend: {
                              ui.changeBlend(ui.blendFor == l.id ? nil : l.id, shown: shown)
                              ui.options = nil
-@@ -622,7 +655,7 @@ private struct LayerItem: View {
+@@ -622,7 +656,7 @@ private struct LayerItem: View {
              }
          }
          // (the drag, the rows aside and the squeeze go by the window; the rows by the interface)
@@ -6691,16 +6735,24 @@ index 4467be3..09abe51 100644
          .opacity(ui.blendAt >= 0 && ui.blendAt < index ? ui.belowShown : 1)
          .background(GeometryReader { g in
              Color.clear.preference(key: LayerFrames.self, value: [l.id: g.frame(in: .global)])
-@@ -902,6 +935,8 @@ private struct LayersMenus: View {
+@@ -815,7 +849,7 @@ private struct RowFingers: UIViewRepresentable {
+ 
+         /// Only on the rows: elsewhere two fingers are the canvas's.
+         override func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
+-            ui?.row(at: g.location(in: nil).y) != nil && insidePanel(g.location(in: nil).x)
++            model?.overlayEditor == nil && ui?.row(at: g.location(in: nil).y) != nil && insidePanel(g.location(in: nil).x)
+         }
+ 
+         private func insidePanel(_ x: CGFloat) -> Bool {
+@@ -902,6 +936,7 @@ private struct LayersMenus: View {
      let model: CanvasModel
      let ui: LayersUi
      let maxHeight: CGFloat
 +    var floating = false
-+    @State private var optionOverlay: OverlaySettings?
  
      private func closeAll() {
          withAnimation(Motion.menuClose) {
-@@ -944,11 +979,63 @@ private struct LayersMenus: View {
+@@ -944,11 +979,55 @@ private struct LayersMenus: View {
                  }
              }
          }
@@ -6727,22 +6779,15 @@ index 4467be3..09abe51 100644
 +                    ), attachmentAnchor: .point(anchor)) {
 +                        // The system positions the menu in window coordinates, outside the tiny
 +                        // panel if necessary. Moving a float against any edge keeps its menu usable.
-+                        Group {
-+                            if let settings = optionOverlay, let id = ui.options {
-+                                PrintOverlayEditor(model: model, layer: id, settings: settings)
-+                            } else {
-+                                ViewThatFits(in: .vertical) {
-+                                    floatingMenu.fixedSize(horizontal: false, vertical: true)
-+                                    ScrollView { floatingMenu }.frame(idealHeight: 420)
-+                                }
-+                                .frame(width: ui.options == nil ? glassMenuWidth : 194)
-+                            }
++                        ViewThatFits(in: .vertical) {
++                            floatingMenu.fixedSize(horizontal: false, vertical: true)
++                            ScrollView { floatingMenu }.frame(idealHeight: 420)
 +                        }
++                        .frame(width: ui.options == nil ? glassMenuWidth : 194)
 +                        .presentationBackground(Pc.panel)
 +                        .presentationCompactAdaptation(.popover)
 +                    }
 +            }
-+            .onChange(of: ui.options) { _, _ in optionOverlay = nil }
 +        } else {
 +            attachedMenus
 +        }
@@ -6754,8 +6799,7 @@ index 4467be3..09abe51 100644
 +        } else if let kinds = ui.addKinds {
 +            addMenu(kinds)
 +        } else if let id = ui.options, let layer = model.layers.first(where: { $0.id == id }) {
-+            LayerOptionsMenu(model: model, ui: ui, layer: layer, rowY: 0, maxHeight: maxHeight, anchored: true,
-+                             onStyle: { optionOverlay = model.session.colorOverlay(id: layer.id) }) {
++            LayerOptionsMenu(model: model, ui: ui, layer: layer, rowY: 0, maxHeight: maxHeight, anchored: true) {
 +                closeAll()
 +            }
 +        }
@@ -6765,7 +6809,7 @@ index 4467be3..09abe51 100644
          ZStack(alignment: .topLeading) {
              if ui.titleMenu {
                  MenuDismissal { closeAll() }
-@@ -1009,7 +1096,7 @@ private struct LayersMenus: View {
+@@ -1009,7 +1088,7 @@ private struct LayersMenus: View {
          }
          // under the title row, whose foot is 60 down with the arrow above it; its left edge 43 left
          // of the panel's, as measured
@@ -6774,16 +6818,15 @@ index 4467be3..09abe51 100644
          .menuTransition(.top)
      }
  }
-@@ -1023,6 +1110,8 @@ private struct LayerOptionsMenu: View {
+@@ -1023,6 +1102,7 @@ private struct LayerOptionsMenu: View {
      /// The row's middle on the screen.
      let rowY: CGFloat
      let maxHeight: CGFloat
 +    var anchored = false
-+    var onStyle: (() -> Void)?
      let onDone: () -> Void
  
      private func act(_ option: LayerOption) {
-@@ -1078,11 +1167,27 @@ private struct LayerOptionsMenu: View {
+@@ -1078,11 +1158,23 @@ private struct LayerOptionsMenu: View {
          // a plugin's actions for the layer, after the app's own
          let actions = model.panelPluginActions(.layer)
          let shape = RoundedRectangle(cornerRadius: 24, style: .circular)
@@ -6801,18 +6844,14 @@ index 4467be3..09abe51 100644
 +                    .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
 +                    .contentShape(Rectangle())
 +                    .onTapGesture {
-+                        if let onStyle {
-+                            onStyle()
-+                        } else {
-+                            onDone()
-+                            ui.openStyle(model: model, layer: layer, editor: true)
-+                        }
++                        onDone()
++                        ui.openStyle(model: model, layer: layer)
 +                    }
 +            }
              ForEach(rows, id: \.option) { r in
                  let ink = r.enabled ? Pc.menuInk : Pc.menuDisabled
                  HStack(spacing: 0) {
-@@ -1139,7 +1244,7 @@ private struct LayerOptionsMenu: View {
+@@ -1139,7 +1231,7 @@ private struct LayerOptionsMenu: View {
          }
          .clipShape(shape)
          .shadow(color: .black.opacity(0.14), radius: 15, y: 6)
@@ -6821,7 +6860,7 @@ index 4467be3..09abe51 100644
          .menuTransition(.trailing)
      }
  }
-@@ -1489,13 +1594,16 @@ private struct BlendEditor: View {
+@@ -1489,13 +1581,16 @@ private struct BlendEditor: View {
  
  /// A layer's row.
  private struct LayerRow: View {
@@ -6838,7 +6877,7 @@ index 4467be3..09abe51 100644
      let onTap: () -> Void
      let onBlend: () -> Void
      /// On a model: how far in it sits under its mesh, what it says under its name, the button that
-@@ -1524,13 +1632,14 @@ private struct LayerRow: View {
+@@ -1524,13 +1619,14 @@ private struct LayerRow: View {
                  .padding(.leading, 4)
                  .offset(y: mask ? 2 : masked ? -2 : 0)
              ZStack(alignment: .leading) {
@@ -6855,7 +6894,7 @@ index 4467be3..09abe51 100644
                          .offset(y: 17.5)
                  }
              }
-@@ -1549,21 +1658,24 @@ private struct LayerRow: View {
+@@ -1549,21 +1645,24 @@ private struct LayerRow: View {
              if mask {
                  Spacer().frame(width: 36)
              } else {
@@ -6886,14 +6925,14 @@ index 4467be3..09abe51 100644
          .background(RowFill(shape: shape, fill: fill, layer: l))
          .contentShape(Rectangle())
          .onTapGesture(perform: onTap)
-@@ -1605,9 +1717,83 @@ private func blendLetters(_ model: CanvasModel, _ blend: UInt32) -> String {
+@@ -1605,9 +1704,53 @@ private func blendLetters(_ model: CanvasModel, _ blend: UInt32) -> String {
      return String(words[0].prefix(1)) + words[1].prefix(1).lowercased()
  }
  
 -/// A layer's visibility box: tapped, shown or hidden (or, with a layer shown alone, every layer
 -/// again); held, shown alone (or every layer again). A layer another's solo hides shows unticked.
 +private extension LayersUi {
-+    func openStyle(model: CanvasModel, layer: LayerInfo, editor: Bool) {
++    func openStyle(model: CanvasModel, layer: LayerInfo) {
 +        guard let settings = model.session.colorOverlay(id: layer.id) else { return }
 +        if !layer.current || model.anyPicked { model.selectLayer(layer.id) }
 +        options = nil
@@ -6901,9 +6940,7 @@ index 4467be3..09abe51 100644
 +        if blendFor != nil {
 +            changeBlend(nil, shown: model.layers.filter { !model.hidden($0) })
 +        }
-+        overlaySettings = settings
-+        editingOverlay = editor
-+        stylesFor = layer.id
++        model.overlayEditor = OverlayEditorSelection(layer: layer.id, settings: settings, row: rows[layer.id] ?? listBox)
 +    }
 +}
 +
@@ -6914,43 +6951,15 @@ index 4467be3..09abe51 100644
 +    let ink: Color
 +
 +    var body: some View {
-+        let open = { ui.openStyle(model: model, layer: layer, editor: false) }
-+        StyleMark(ink: ink, active: layer.hasColorOverlay)
-+            .contentShape(Rectangle())
-+            .highPriorityGesture(TapGesture(count: 2).onEnded { open() }
-+                .exclusively(before: TapGesture().onEnded {
-+                    if !layer.current { model.selectLayer(layer.id) }
-+                }))
-+            .accessibilityLabel(Text("图层样式"))
-+            .accessibilityAddTraits(.isButton)
-+            .accessibilityAction { open() }
-+            .disabled(!layer.canEditColorOverlay)
-+            .popover(isPresented: Binding(
-+                get: { ui.stylesFor == layer.id },
-+                set: { if !$0, ui.stylesFor == layer.id { ui.stylesFor = nil } }
-+            ), arrowEdge: .trailing) {
-+                Group {
-+                    if ui.editingOverlay, let settings = ui.overlaySettings {
-+                        PrintOverlayEditor(model: model, layer: layer.id, settings: settings)
-+                    } else {
-+                        VStack(alignment: .leading, spacing: 4) {
-+                            Text("图层样式")
-+                                .font(.system(size: 17, weight: .semibold))
-+                                .foregroundStyle(Pc.panelTitle)
-+                                .padding(.horizontal, 16)
-+                            GlyphMenuRow(label: "颜色叠加", action: { ui.editingOverlay = true }) {
-+                                Image(systemName: "square.on.square")
-+                                    .font(.system(size: 16))
-+                                    .foregroundStyle(Pc.menuInk)
-+                            }
-+                        }
-+                        .padding(.vertical, 12)
-+                        .frame(width: 208)
-+                    }
-+                }
-+                .presentationBackground(Pc.panel)
-+                .presentationCompactAdaptation(.popover)
-+            }
++        Button {
++            ui.openStyle(model: model, layer: layer)
++        } label: {
++            StyleMark(ink: ink, active: layer.hasColorOverlay)
++                .contentShape(Rectangle())
++        }
++        .buttonStyle(.plain)
++        .accessibilityLabel("图层样式")
++        .disabled(!layer.canEditColorOverlay)
 +    }
 +}
 +
@@ -6972,7 +6981,7 @@ index 4467be3..09abe51 100644
      let model: CanvasModel
      let layer: LayerInfo
      let fill: Color
-@@ -1615,7 +1801,7 @@ private struct VisibilityBox: View {
+@@ -1615,7 +1758,7 @@ private struct VisibilityBox: View {
  
      var body: some View {
          CheckBox(checked: layer.visible && !layer.soloedOut, fill: fill)
@@ -6981,7 +6990,7 @@ index 4467be3..09abe51 100644
              .contentShape(Rectangle())
              .onTapGesture { model.toggleVisible(layer) }
              .onLongPressGesture { model.toggleSolo(layer) }
-@@ -1626,11 +1812,13 @@ private struct VisibilityBox: View {
+@@ -1626,11 +1769,13 @@ private struct VisibilityBox: View {
  /// a window on its layers' rows drawn small; its name, its open or closed arrow and its box. Held
  /// over by a dragged row long enough to take it (`held`), the line or window is outlined.
  private struct GroupRow: View, Animatable {
@@ -6995,7 +7004,7 @@ index 4467be3..09abe51 100644
      let onTap: () -> Void
      let held: Bool
      /// 0 open, 1 closed, between as it opens or closes.
-@@ -1651,10 +1839,10 @@ private struct GroupRow: View, Animatable {
+@@ -1651,10 +1796,10 @@ private struct GroupRow: View, Animatable {
          HStack(spacing: 0) {
              window
                  .fill(groupLine)
@@ -7008,7 +7017,7 @@ index 4467be3..09abe51 100644
                      }
                  }
                  .clipShape(window)
-@@ -1664,17 +1852,18 @@ private struct GroupRow: View, Animatable {
+@@ -1664,17 +1809,18 @@ private struct GroupRow: View, Animatable {
                      }
                  }
                  .padding(.leading, 4)
@@ -7032,7 +7041,7 @@ index 4467be3..09abe51 100644
          .frame(maxWidth: .infinity)
          .frame(height: height)
          .background(RowFill(shape: shape, fill: l.current ? Pc.rowSelected : l.picked ? pickedRow : Pc.layerRow, layer: l))
-@@ -1689,6 +1878,7 @@ private struct GroupRow: View, Animatable {
+@@ -1689,6 +1835,7 @@ private struct GroupRow: View, Animatable {
  private struct GroupContents: View {
      let model: CanvasModel
      let group: LayerInfo
@@ -7040,7 +7049,7 @@ index 4467be3..09abe51 100644
  
      var body: some View {
          VStack(spacing: rowGap) {
-@@ -1696,9 +1886,10 @@ private struct GroupContents: View {
+@@ -1696,9 +1843,10 @@ private struct GroupContents: View {
                  MiniRow(model: model, layer: l, depth: max(Int(l.depth) - Int(group.depth) - 1, 0))
              }
          }
@@ -7052,7 +7061,7 @@ index 4467be3..09abe51 100644
          .offset(x: 1, y: 1)
          .allowsHitTesting(false)
      }
-@@ -1719,6 +1910,9 @@ private struct MiniRow: View {
+@@ -1719,6 +1867,9 @@ private struct MiniRow: View {
          let chosen = l.current || l.picked
          let ink = chosen ? Color.white : Pc.panelTitle
          HStack(spacing: 0) {
@@ -7062,7 +7071,7 @@ index 4467be3..09abe51 100644
              if group {
                  RoundedRectangle(cornerRadius: 2, style: .circular)
                      .fill(groupLine)
-@@ -1743,6 +1937,9 @@ private struct MiniRow: View {
+@@ -1743,6 +1894,9 @@ private struct MiniRow: View {
              } else if mask {
                  Spacer().frame(width: 36)
              } else {
@@ -7072,7 +7081,7 @@ index 4467be3..09abe51 100644
                  Text(verbatim: blendLetters(model, l.blend))
                      .font(.system(size: 14, weight: .semibold))
                      .foregroundStyle(l.locked && !chosen ? lockedLetter : ink)
-@@ -1753,7 +1950,7 @@ private struct MiniRow: View {
+@@ -1753,7 +1907,7 @@ private struct MiniRow: View {
                  .frame(width: 44, height: 47)
              Spacer().frame(width: 8)
          }
@@ -7081,7 +7090,7 @@ index 4467be3..09abe51 100644
          .frame(maxWidth: .infinity)
          .frame(height: group ? groupHeight : mask || masked ? maskedRowHeight : rowHeight)
          .background(RowFill(shape: Rectangle(), fill: l.current ? Pc.rowSelected : l.picked ? pickedRow : Pc.layerRow, layer: l))
-@@ -1763,10 +1960,13 @@ private struct MiniRow: View {
+@@ -1763,10 +1917,13 @@ private struct MiniRow: View {
  /// A layer's name, renamed in place, with a padlock before it when it is locked (the glyph ends 12
  /// short of the name).
  private struct LockedName: View {
@@ -7095,7 +7104,7 @@ index 4467be3..09abe51 100644
  
      var body: some View {
          ZStack(alignment: .leading) {
-@@ -1776,15 +1976,22 @@ private struct LockedName: View {
+@@ -1776,15 +1933,22 @@ private struct LockedName: View {
              }
              Group {
                  if renaming {
@@ -7121,7 +7130,7 @@ index 4467be3..09abe51 100644
              .padding(.trailing, 6)
          }
      }
-@@ -1794,6 +2001,7 @@ private struct LockedName: View {
+@@ -1794,6 +1958,7 @@ private struct LockedName: View {
  /// grey, white for a mask, a checkerboard with alpha lock; a text layer's is its glyph. `top` and
  /// `bottom` say which corners are rounded.
  private struct Thumb: View {
@@ -7129,7 +7138,7 @@ index 4467be3..09abe51 100644
      let model: CanvasModel
      let layer: LayerInfo
      let top: Bool
-@@ -1815,15 +2023,21 @@ private struct Thumb: View {
+@@ -1815,15 +1980,21 @@ private struct Thumb: View {
                  Rectangle().fill(layer.kind == .mask ? Color.white : Pc.thumbBackground)
              }
              if layer.text {
@@ -7154,7 +7163,7 @@ index 4467be3..09abe51 100644
          .overlay(alignment: .bottomTrailing) {
              // a plugin's layer: its kind's badge in its corner, as its manifest draws it
              if let badge = layer.pluginBadge {
-@@ -1890,6 +2104,7 @@ struct CheckBox: View {
+@@ -1890,6 +2061,7 @@ struct CheckBox: View {
  
  /// The background colour's row: its swatch (none shown while hidden) and its visibility box.
  private struct BackgroundRow: View {
@@ -7162,7 +7171,7 @@ index 4467be3..09abe51 100644
      let model: CanvasModel
  
      var body: some View {
-@@ -1900,10 +2115,10 @@ private struct BackgroundRow: View {
+@@ -1900,10 +2072,10 @@ private struct BackgroundRow: View {
              HStack(spacing: 0) {
                  RoundedRectangle(cornerRadius: 14, style: .circular)
                      .fill(swatch)
@@ -7175,7 +7184,7 @@ index 4467be3..09abe51 100644
                      .foregroundStyle(Pc.panelTitle)
                      .lineLimit(1)
                      .padding(.leading, 14)
-@@ -1912,10 +2127,10 @@ private struct BackgroundRow: View {
+@@ -1912,10 +2084,10 @@ private struct BackgroundRow: View {
              .contentShape(Rectangle())
              .onTapGesture { model.pickBackground() }
              CheckBox(checked: bg.visible, fill: Pc.checkFill)
@@ -7190,10 +7199,10 @@ index 4467be3..09abe51 100644
          .background(RoundedRectangle(cornerRadius: 17, style: .circular).fill(Pc.backgroundRow))
 diff --git a/ios/ProCraft/OverlayColorControls.swift b/ios/ProCraft/OverlayColorControls.swift
 new file mode 100644
-index 0000000..84f51d9
+index 0000000..13e8061
 --- /dev/null
 +++ b/ios/ProCraft/OverlayColorControls.swift
-@@ -0,0 +1,126 @@
+@@ -0,0 +1,165 @@
 +import SwiftUI
 +
 +struct OverlayHSB {
@@ -7249,12 +7258,6 @@ index 0000000..84f51d9
 +            let side = max(1, min(geo.size.width, geo.size.height))
 +            let pure = CanvasModel.rgb(hue: Float(hsb.hue), saturation: 1, brightness: 1)
 +            let pointer: CGFloat = 15
-+            let sample: (DragGesture.Value) -> Void = { drag in
-+                var next = hsb
-+                next.saturation = Double(min(1, max(0, drag.location.x / side)))
-+                next.brightness = 1 - Double(min(1, max(0, drag.location.y / side)))
-+                update(next)
-+            }
 +            ZStack(alignment: .topLeading) {
 +                ZStack {
 +                    LinearGradient(colors: [.white, Color(argb: 0xFF00_0000 | pure)], startPoint: .leading, endPoint: .trailing)
@@ -7273,7 +7276,15 @@ index 0000000..84f51d9
 +            }
 +            .frame(width: side, height: side)
 +            .contentShape(Rectangle())
-+            .highPriorityGesture(DragGesture(minimumDistance: 0).onChanged(sample).onEnded(sample))
++            .overlay {
++                OverlayPickerTouch { point, size in
++                    let sample = OverlayPickerLayout.sample(point, in: size)
++                    var next = hsb
++                    next.saturation = sample.saturation
++                    next.brightness = sample.brightness
++                    update(next)
++                }
++            }
 +            .accessibilityLabel("饱和度与亮度")
 +        }
 +    }
@@ -7287,9 +7298,6 @@ index 0000000..84f51d9
 +        GeometryReader { geo in
 +            let height = max(1, geo.size.height)
 +            let middle = geo.size.width / 2
-+            let sample: (DragGesture.Value) -> Void = { drag in
-+                update(1 - Double(min(1, max(0, drag.location.y / height))))
-+            }
 +            ZStack(alignment: .top) {
 +                LinearGradient(colors: Self.stops,
 +                               startPoint: .top, endPoint: .bottom)
@@ -7304,7 +7312,11 @@ index 0000000..84f51d9
 +            }
 +            .frame(maxWidth: .infinity, maxHeight: .infinity)
 +            .contentShape(Rectangle())
-+            .highPriorityGesture(DragGesture(minimumDistance: 0).onChanged(sample).onEnded(sample))
++            .overlay {
++                OverlayPickerTouch { point, size in
++                    update(OverlayPickerLayout.sample(point, in: size).brightness)
++                }
++            }
 +            .accessibilityLabel("色相").accessibilityValue("\(Int((hue * 360).rounded()))°")
 +            .accessibilityAdjustableAction { direction in
 +                switch direction {
@@ -7319,6 +7331,88 @@ index 0000000..84f51d9
 +    private static let stops: [Color] = [
 +        0xFFFF0000, 0xFFFF00FF, 0xFF0000FF, 0xFF00FFFF, 0xFF00FF00, 0xFFFFFF00, 0xFFFF0000
 +    ].map { Color(argb: $0) }
++}
++
++/// Take the initial contact and subsequent samples in the same stationary control. Give
++/// this recognizer priority over the ancestor scroll view only when contact begins here.
++private struct OverlayPickerTouch: UIViewRepresentable {
++    var sample: (CGPoint, CGSize) -> Void
++
++    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
++        var sample: (CGPoint, CGSize) -> Void
++        init(_ sample: @escaping (CGPoint, CGSize) -> Void) { self.sample = sample }
++
++        @objc func read(_ press: UILongPressGestureRecognizer) {
++            guard let view = press.view,
++                  [.began, .changed, .ended].contains(press.state) else { return }
++            sample(press.location(in: view), view.bounds.size)
++        }
++
++        func gestureRecognizer(_ gesture: UIGestureRecognizer,
++                               shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
++            other === (other.view as? UIScrollView)?.panGestureRecognizer
++        }
++    }
++
++    func makeCoordinator() -> Coordinator { Coordinator(sample) }
++
++    func makeUIView(context: Context) -> UIView {
++        let view = UIView()
++        let press = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.read(_:)))
++        press.minimumPressDuration = 0
++        press.allowableMovement = .greatestFiniteMagnitude
++        press.delegate = context.coordinator
++        view.addGestureRecognizer(press)
++        return view
++    }
++
++    func updateUIView(_ view: UIView, context: Context) { context.coordinator.sample = sample }
++}
+diff --git a/ios/ProCraft/OverlayPickerLayout.swift b/ios/ProCraft/OverlayPickerLayout.swift
+new file mode 100644
+index 0000000..2609bf3
+--- /dev/null
++++ b/ios/ProCraft/OverlayPickerLayout.swift
+@@ -0,0 +1,40 @@
++import Foundation
++
++enum OverlayPickerLayout {
++    /// Both rectangles are in window points, after any canvas or palette zoom.
++    static func frame(viewport: CGRect, row: CGRect) -> CGRect {
++        let margin = min(10, min(viewport.width, viewport.height) / 8)
++        let area = viewport.insetBy(dx: margin, dy: margin)
++        let width = min(354, area.width)
++        let height = min(404, area.height)
++        let left = row.minX - area.minX
++        let right = area.maxX - row.maxX
++        let x = right >= left ? row.maxX + 8 : row.minX - 8 - width
++        return CGRect(x: min(max(area.minX, x), area.maxX - width),
++                      y: min(max(area.minY, row.midY - height / 2), area.maxY - height),
++                      width: width, height: height)
++    }
++
++    static func sample(_ point: CGPoint, in size: CGSize) -> (saturation: Double, brightness: Double) {
++        (Double(min(1, max(0, point.x / max(1, size.width)))),
++         Double(1 - min(1, max(0, point.y / max(1, size.height)))))
++    }
++}
++
++/// A numeric input space for documents without a press transform. Only the resulting sRGB
++/// goes to the RGB style. In documents with a press the editor uses its ICC transform instead.
++enum OverlayProcessEstimate {
++    static func percentages(_ rgb: UInt32) -> [Double] {
++        let channels = [16, 8, 0].map { Double((rgb >> $0) & 255) / 255 }
++        let peak = channels.max() ?? 0
++        if peak == 0 { return [0, 0, 0, 100] }
++        return channels.map { 100 * (1 - $0 / peak) } + [100 * (1 - peak)]
++    }
++
++    static func rgb(_ inks: [Double]) -> UInt32? {
++        guard inks.count == 4, inks.allSatisfy({ (0...100).contains($0) }) else { return nil }
++        return inks.prefix(3).reduce(UInt32(0)) {
++            ($0 << 8) | UInt32(((1 - $1 / 100) * (1 - inks[3] / 100) * 255).rounded())
++        }
++    }
 +}
 diff --git a/ios/ProCraft/PanelLayoutModel.swift b/ios/ProCraft/PanelLayoutModel.swift
 index 2a414a2..a94e02c 100644
@@ -7524,18 +7618,24 @@ index 0000000..a25e251
 +}
 diff --git a/ios/ProCraft/PrintOverlayEditor.swift b/ios/ProCraft/PrintOverlayEditor.swift
 new file mode 100644
-index 0000000..0130819
+index 0000000..185fe80
 --- /dev/null
 +++ b/ios/ProCraft/PrintOverlayEditor.swift
-@@ -0,0 +1,388 @@
+@@ -0,0 +1,406 @@
 +import SwiftUI
++
++struct OverlayEditorSelection {
++    let layer: UInt64
++    let settings: OverlaySettings
++    var row: CGRect
++}
 +
 +/// The saturation picker and hex entry use sRGB. In a print document the swatch and canvas
 +/// show the colour of the actual ink recipe, which is retained separately from the picker.
 +struct PrintOverlayEditor: View {
 +    let model: CanvasModel
 +    let layer: UInt64
-+    @Environment(\.dismiss) private var dismiss
++    let onClose: () -> Void
 +    @FocusState private var focused: String?
 +    @State private var original: UInt32
 +    let originalP3: UInt32?
@@ -7550,7 +7650,8 @@ index 0000000..0130819
 +    @State private var invalidField: String?
 +    @State private var hasPreview = false
 +
-+    init(model: CanvasModel, layer: UInt64, settings: OverlaySettings) {
++    init(model: CanvasModel, layer: UInt64, settings: OverlaySettings, onClose: @escaping () -> Void) {
++        self.onClose = onClose
 +        self.model = model
 +        self.layer = layer
 +        _original = State(initialValue: settings.srgb)
@@ -7564,9 +7665,7 @@ index 0000000..0130819
 +
 +    var body: some View {
 +        VStack(alignment: .leading, spacing: 0) {
-+            HStack {
-+                Text("颜色叠加").font(.system(size: 19, weight: .semibold))
-+                Spacer()
++            HStack(spacing: 6) {
 +                Button {
 +                    finishInput()
 +                    focused = nil
@@ -7574,51 +7673,72 @@ index 0000000..0130819
 +                    var next = draft
 +                    next.enabled.toggle()
 +                    preview(next)
-+                } label: { PcSwitch(on: draft.enabled) }
++                } label: {
++                    HStack(spacing: 7) {
++                        CheckBox(checked: draft.enabled, fill: draft.enabled ? Pc.accent : Pc.checkFill)
++                        Text("颜色叠加").font(.system(size: 16, weight: .semibold))
++                    }
++                    .frame(minHeight: 44)
++                    .contentShape(Rectangle())
++                }
 +                .accessibilityLabel("启用颜色叠加")
 +                .accessibilityValue(draft.enabled ? "已启用" : "已停用")
++                Spacer(minLength: 2)
++                Button("取消") { finish(commit: false) }
++                    .foregroundStyle(Pc.menuInk)
++                    .frame(minWidth: 44, minHeight: 44)
++                Button { finish(commit: true) } label: {
++                    Text("完成").fontWeight(.semibold)
++                        .padding(.horizontal, 12).padding(.vertical, 5)
++                        .foregroundStyle(invalidField == nil ? Color.white : Pc.menuDisabled)
++                        .background(invalidField == nil ? Pc.accent : Pc.valueGroup, in: Capsule())
++                        .frame(minHeight: 44)
++                        .contentShape(Rectangle())
++                }
++                .disabled(invalidField != nil)
 +            }
-+            .padding(.horizontal, 16).padding(.vertical, 10)
++            .buttonStyle(.plain)
++            .font(.system(size: 15))
++            .padding(.horizontal, 12)
 +            Divider()
 +            ScrollView {
 +                VStack(alignment: .leading, spacing: 11) {
-+                    HStack(alignment: .top, spacing: 10) {
-+                        OverlaySquare(hsb: hsb) { value in
-+                            finishInput()
-+                            focused = nil
-+                            var next = hsb
-+                            next.saturation = value.saturation
-+                            next.brightness = value.brightness
-+                            setHSB(next)
++                    GeometryReader { row in
++                        let side = max(1, min(row.size.height, row.size.width - 106))
++                        HStack(alignment: .top, spacing: 8) {
++                            OverlaySquare(hsb: hsb) { value in
++                                finishInput()
++                                focused = nil
++                                setHSB(value)
++                            }
++                            .frame(width: side, height: side)
++                            OverlayHueStrip(hue: hsb.hue) { hue in
++                                finishInput()
++                                focused = nil
++                                var next = hsb
++                                next.hue = hue
++                                setHSB(next)
++                            }
++                            .frame(width: 32, height: side)
++                            Spacer(minLength: 0)
++                            VStack(spacing: 10) {
++                                let proof = draft.inkPercent.flatMap { model.overlayP3(inkPercent: $0) }
++                                swatch("当前", draft.rgb, p3: proof ?? (draft.rgb == original ? originalP3 : nil))
++                                swatch("原色", original, p3: originalP3)
++                            }
++                            .frame(width: 50)
 +                        }
-+                        .aspectRatio(1, contentMode: .fit)
-+                        OverlayHueStrip(hue: hsb.hue) { hue in
-+                            finishInput()
-+                            focused = nil
-+                            var next = hsb
-+                            next.hue = hue
-+                            setHSB(next)
-+                        }
-+                        .frame(width: 34)
-+                        Spacer(minLength: 0)
-+                        VStack(spacing: 10) {
-+                            let proof = draft.inkPercent.flatMap { model.overlayP3(inkPercent: $0) }
-+                            swatch("当前", draft.rgb, p3: proof ?? (draft.rgb == original ? originalP3 : nil))
-+                            swatch("原色", original, p3: originalP3)
-+                        }
-+                        .frame(width: 56)
 +                    }
-+                    .frame(maxWidth: .infinity).frame(height: 186)
++                    .frame(height: 176)
 +                    Picker("颜色数值", selection: $channels) {
-+                        ForEach(OverlayChannels.allCases.filter { $0 != .cmyk || hasPress }, id: \.self) { channel in
++                        ForEach(OverlayChannels.allCases, id: \.self) { channel in
 +                            Text(verbatim: channel.rawValue).tag(channel)
 +                        }
 +                    }
 +                    .pickerStyle(.segmented)
-+                    .onChange(of: channels) { _, mode in
++                    .onChange(of: channels) { _, _ in
 +                        finishInput()
 +                        focused = nil
-+                        if mode == .cmyk { inks = draft.inkPercent ?? model.overlayInkValues(srgb: draft.rgb) }
 +                    }
 +                    channelInputs
 +                    HStack(spacing: 12) {
@@ -7650,22 +7770,11 @@ index 0000000..0130819
 +                .padding(.horizontal, 14).padding(.vertical, 10)
 +            }
 +            .scrollDismissesKeyboard(.interactively)
-+            Divider()
-+            HStack {
-+                Button("取消") { finish(commit: false) }
-+                Spacer()
-+                Button("完成") { finish(commit: true) }
-+                    .foregroundStyle(invalidField == nil ? Pc.accent : Pc.menuDisabled).fontWeight(.semibold)
-+                    .disabled(invalidField != nil)
-+            }
-+            .padding(.horizontal, 16).frame(height: 42)
 +        }
-+        .frame(idealWidth: 348, idealHeight: 459)
 +        .foregroundStyle(Pc.panelTitle)
 +        .tint(Pc.accent)
 +        .background(Pc.popoverSolid)
 +        .environment(\.colorScheme, Look.shared.light ? .light : .dark)
-+        .presentationCompactAdaptation(.popover)
 +        .onChange(of: focused) { old, _ in
 +            if let old, inputStart?.field == old { finishInput() }
 +        }
@@ -7676,7 +7785,7 @@ index 0000000..0130819
 +            if hasPress, draft.inkPercent == nil, !enableOnFirstEdit {
 +                draft.inkPercent = model.originalOverlayInks(id: layer)
 +            }
-+            inks = draft.inkPercent ?? separated
++            inks = draft.inkPercent ?? separated ?? OverlayProcessEstimate.percentages(draft.rgb)
 +        }
 +        .onDisappear {
 +            if !closed {
@@ -7736,11 +7845,13 @@ index 0000000..0130819
 +            }
 +        case .cmyk:
 +            if let inks, inks.count == 4 {
++                Text(hasPress ? "原稿 ICC · CMYK 百分比" : "CMYK 百分比 · 近似换算")
++                    .font(.caption).foregroundStyle(Pc.menuInk)
 +                fields(["C%", "M%", "Y%", "K%"], inks) { index, text in
 +                    guard let value = number(text, in: 0...100) else { return false }
 +                    var next = inks
 +                    next[index] = value
-+                    guard let rgb = model.overlayRGB(inkPercent: next) else { return false }
++                    guard let rgb = hasPress ? model.overlayRGB(inkPercent: next) : OverlayProcessEstimate.rgb(next) else { return false }
 +                    setRGB(rgb, keepingInks: next)
 +                    return true
 +                }
@@ -7820,11 +7931,12 @@ index 0000000..0130819
 +        var next = draft
 +        next.rgb = value
 +        if let keepingInks {
-+            next.inkPercent = keepingInks
-+        } else if hasPress, value != draft.rgb {
-+            next.inkPercent = model.overlayInkValues(srgb: value)
++            inks = keepingInks
++            next.inkPercent = hasPress ? keepingInks : nil
++        } else if value != draft.rgb {
++            next.inkPercent = hasPress ? model.overlayInkValues(srgb: value) : nil
++            inks = next.inkPercent ?? OverlayProcessEstimate.percentages(value)
 +        }
-+        if channels == .cmyk { inks = next.inkPercent ?? model.overlayInkValues(srgb: value) }
 +        previewEdit(next)
 +    }
 +
@@ -7858,7 +7970,7 @@ index 0000000..0130819
 +        closed = true
 +        focused = nil
 +        model.finishColorOverlay(id: layer, commit: commit)
-+        dismiss()
++        onClose()
 +    }
 +}
 +
@@ -7953,6 +8065,48 @@ index 0000000..e180db3
 +            }
 +        }
 +        print("Layer layouts fit default, narrow, short and minimum windows, preserve target separation and scrolling.")
++    }
++}
+diff --git a/ios/tests/OverlayPickerTests.swift b/ios/tests/OverlayPickerTests.swift
+new file mode 100644
+index 0000000..9a34145
+--- /dev/null
++++ b/ios/tests/OverlayPickerTests.swift
+@@ -0,0 +1,36 @@
++import Foundation
++
++@main
++struct OverlayPickerTests {
++    static func main() {
++        for viewport in [CGRect(x: 0, y: 0, width: 1194, height: 810),
++                         CGRect(x: 43, y: 36, width: 780, height: 1090),
++                         CGRect(x: 72, y: 21, width: 315, height: 247)] {
++            for x in [viewport.minX, viewport.midX - 80, viewport.maxX - 160] {
++                for y in [viewport.minY - 15, viewport.midY, viewport.maxY - 19] {
++                    let row = CGRect(x: x, y: y, width: 160, height: 36)
++                    let box = OverlayPickerLayout.frame(viewport: viewport, row: row)
++                    precondition(viewport.insetBy(dx: 9, dy: 9).contains(box))
++                    if viewport.width >= 780 {
++                        if x == viewport.minX { precondition(box.minX >= row.maxX) }
++                        if x == viewport.maxX - 160 { precondition(box.maxX <= row.minX) }
++                    }
++                }
++            }
++        }
++        let size = CGSize(width: 180, height: 180)
++        for (p, s, b) in [(CGPoint(x: -5, y: -9), 0.0, 1.0), (CGPoint(x: 220, y: 199), 1, 0),
++                          (CGPoint(x: 45, y: 90), 0.25, 0.5), (CGPoint(x: 135, y: 90), 0.75, 0.5),
++                          (CGPoint(x: 135, y: 135), 0.75, 0.25)] {
++            let sample = OverlayPickerLayout.sample(p, in: size)
++            precondition(sample.saturation == s && sample.brightness == b)
++        }
++        for rgb: UInt32 in [0, 0xffffff, 0x007fff, 0x993399, 0xb27d96, 0x010101] {
++            precondition(OverlayProcessEstimate.rgb(OverlayProcessEstimate.percentages(rgb)) == rgb)
++        }
++        precondition(OverlayProcessEstimate.rgb([0, 100, 0, 0]) == 0xff00ff)
++        precondition(OverlayProcessEstimate.rgb([0, 100, 0, 100]) == 0)
++        precondition(OverlayProcessEstimate.rgb([0, 100, 0, 101]) == nil)
++        print("Overlay placement, two-axis picker and CMYK input passed")
 +    }
 +}
 diff --git a/ios/tests/PhotoshopExportTests.swift b/ios/tests/PhotoshopExportTests.swift
