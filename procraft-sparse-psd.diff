@@ -6487,7 +6487,7 @@ index 68a4edb..2c70c22 100644
              }
          }
 diff --git a/ios/ProCraft/CanvasScreen.swift b/ios/ProCraft/CanvasScreen.swift
-index d81d75c..f8bf73d 100644
+index d81d75c..17057a8 100644
 --- a/ios/ProCraft/CanvasScreen.swift
 +++ b/ios/ProCraft/CanvasScreen.swift
 @@ -91,6 +91,7 @@ struct CanvasScreen: View {
@@ -6571,24 +6571,28 @@ index d81d75c..f8bf73d 100644
              gap: Float(Pc.popoverGap), arrowHeight: Float(Pc.arrowHeight * k)
          )
      }
-@@ -773,6 +810,8 @@ final class CanvasViewController: UIViewController, UIPencilInteractionDelegate
+@@ -773,6 +810,11 @@ final class CanvasViewController: UIViewController, UIPencilInteractionDelegate
          leave = model.onClose
          canvas = CanvasView(session: model.session)
          super.init(nibName: nil, bundle: nil)
 +        canvas.showOpeningPicture(in: model.dir)
 +        canvas.onCanvasReady = { [weak model] in model?.prepareVisiblePrintStyles() }
++        // The floating rows may already be visible while the gallery preview covers the canvas.
++        // Their first thumbnail request can therefore predate the real GPU layers.
++        canvas.onOpeningFrameReady = { [weak model] in model?.refreshThumbnails() }
          CanvasLife.made(.screen)
          // the top bar's Gallery keeps the artwork first
          model.onClose = { [weak self] in self?.close() }
 diff --git a/ios/ProCraft/CanvasView.swift b/ios/ProCraft/CanvasView.swift
-index 166f704..54b058d 100644
+index 166f704..9228715 100644
 --- a/ios/ProCraft/CanvasView.swift
 +++ b/ios/ProCraft/CanvasView.swift
-@@ -15,6 +15,50 @@ final class CanvasView: UIView {
+@@ -15,6 +15,51 @@ final class CanvasView: UIView {
      let session: CanvasSession
      /// What the touches asked of the app (undo, redo, fit, ...).
      var onCommands: ([TouchCommand]) -> Void = { _ in }
 +    var onCanvasReady: () -> Void = {}
++    var onOpeningFrameReady: () -> Void = {}
 +    private var awaitCanvas: Task<Void, Never>?
 +    private var openingPicture: UIImageView?
 +    private let openingSpinner = UIActivityIndicatorView(style: .medium)
@@ -6635,7 +6639,7 @@ index 166f704..54b058d 100644
      /// A touch is coming down with none on the canvas: the touches are told how things stand.
      var beforeTouches: () -> Void = {}
      /// The touches moved, or the last of them went.
-@@ -144,6 +188,7 @@ final class CanvasView: UIView {
+@@ -144,6 +189,7 @@ final class CanvasView: UIView {
          let width = UInt32(max(1, (bounds.width * scale).rounded()))
          let height = UInt32(max(1, (bounds.height * scale).rounded()))
          let turn = quarterTurns
@@ -6643,7 +6647,7 @@ index 166f704..54b058d 100644
          if attached {
              // the canvas stays put on the glass as the bars turn upright
              if turn != windowTurn {
-@@ -198,6 +243,24 @@ final class CanvasView: UIView {
+@@ -198,6 +244,25 @@ final class CanvasView: UIView {
          do {
              try session.attachWindow(window: id, width: width, height: height)
              attached = true
@@ -6660,6 +6664,7 @@ index 166f704..54b058d 100644
 +                        view.openingPicture = nil
 +                        view.openingSpinner.stopAnimating()
 +                        view.openingSpinner.removeFromSuperview()
++                        view.onOpeningFrameReady()
 +                        return
 +                    }
 +                    try? await Task.sleep(for: .milliseconds(100))
@@ -6668,7 +6673,7 @@ index 166f704..54b058d 100644
          } catch {
              releaseLayer(id: id)
              AppLog.error("canvas", "attaching the canvas: \(error)")
-@@ -206,6 +269,8 @@ final class CanvasView: UIView {
+@@ -206,6 +271,8 @@ final class CanvasView: UIView {
  
      /// Stops drawing: returns once the core's render thread has let go of the layer.
      func detach() {
@@ -6677,7 +6682,7 @@ index 166f704..54b058d 100644
          tick?.invalidate()
          tick = nil
          _ = pencil.cancel()
-@@ -219,7 +284,7 @@ final class CanvasView: UIView {
+@@ -219,7 +286,7 @@ final class CanvasView: UIView {
  
      override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
          // (none while Edit Layout moves the bars: nothing picked, nothing painted)
@@ -6686,7 +6691,7 @@ index 166f704..54b058d 100644
          // painting, the hovering outline goes (Brush cursor may show one as it paints)
          cursor.hide()
          // a stroke may begin: the strokes' sound wakes if it rests
-@@ -306,6 +371,10 @@ final class CanvasView: UIView {
+@@ -306,6 +373,10 @@ final class CanvasView: UIView {
      }
  
      override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
