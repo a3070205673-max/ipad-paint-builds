@@ -1423,10 +1423,10 @@ index 1e26bae..aee4e84 100644
          let root = std::env::temp_dir().join(format!("procraft-package-preview-{}", std::process::id()));
 diff --git a/crates/core/src/project/preserved_psd.rs b/crates/core/src/project/preserved_psd.rs
 new file mode 100644
-index 0000000..5722ff7
+index 0000000..a552909
 --- /dev/null
 +++ b/crates/core/src/project/preserved_psd.rs
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,247 @@
 +use super::*;
 +use procraft_engine::psd::{FileSource, PsdArtwork, Source, preserve};
 +use std::collections::{BTreeMap, BTreeSet};
@@ -1546,8 +1546,43 @@ index 0000000..5722ff7
 +            old.collapsed = new.collapsed; // opening a group in the panel only changes its disclosure
 +            old.name.clone_from(&new.name);
 +            old.color_overlay = new.color_overlay.clone();
++            if old.kind != LayerKind::Mask {
++                old.visible = new.visible;
++                old.clipped = new.clipped;
++            }
 +            &old == new
 +        })
++}
++
++impl CanvasSession {
++    /// Compare the two states on the same painted textures, so toggling a clipping base or
++    /// an entire group also accounts for the layers depending on it. Keep unmodified inks.
++    fn property_footprint(&self, run: &crate::export_run::ExportRun<'_>, original: &Document,
++                          image: &Pictures, edits: u64) -> Result<Vec<bool>, MobileError> {
++        let mut reference = image.doc.clone();
++        for (before, after) in original.layers().iter().zip(image.doc.layers()) {
++            if before.visible != after.visible { reference.set_visible(before.id,before.visible); }
++            if before.clipped != after.clipped && !reference.set_clipped(before.id,before.clipped) {
++                return Err(problem("无法重建原稿的剪贴关系。"));
++            }
++        }
++        let mut guard = self.shared.lock_finished_for_export(run)?;
++        let st = &mut *guard;
++        if st.edits() != edits { return Err(problem("画稿仍在修改，请重新导出。")); }
++        let (Some(canvas), Some(gpu)) = (st.canvas.as_mut(), st.gpu.as_ref()) else {
++            return Err(problem("画布尚未就绪。"));
++        };
++        canvas.invalidate();
++        canvas.render_finished(gpu,&mut reference);
++        let baseline = canvas.read_composite(gpu);
++        canvas.invalidate();
++        canvas.render_finished(gpu,&mut st.doc);
++        drop(guard);
++        let mut baseline = baseline.map_err(problem)?;
++        straighten(&mut baseline);
++        if baseline.len() != image.composite.len() { return Err(problem("合成预览尺寸不匹配。")); }
++        Ok(baseline.chunks_exact(4).zip(image.composite.chunks_exact(4)).map(|(a,b)| a!=b).collect())
++    }
 +}
 +
 +#[uniffi::export]
@@ -1576,8 +1611,15 @@ index 0000000..5722ff7
 +            }
 +            let (image, edits) = self.picture(&run)?;
 +            if !same_structure(&original.document, &image.doc) {
-+                return Err(problem("此导出支持在原有像素层上绘画。请撤销对图层结构、属性或画布的更改。"));
++                return Err(problem("此 PSD 有尚不支持的图层结构、属性或画布更改，无法保真导出。"));
 +            }
++            let source = FileSource::open(&dir.join("photoshop-source.psd")).map_err(problem)?;
++            let records = preserve::record_edits(&source, &original.document, &image.doc).map_err(problem)?;
++            let mut mode = [0;2];
++            if !source.read_at(24,&mut mode) { return Err(problem("原稿颜色模式不可读。")); }
++            let footprint = if mode == [0,4] && records.values().any(preserve::RecordEdit::changes_picture) {
++                Some(self.property_footprint(&run,&original.document,&image,edits)?)
++            } else { None };
 +            self.save_into(dir)?;
 +            // A concurrent autosave cannot change these files during the export.
 +            let _saving = self.shared.saving.lock().unwrap_or_else(|e| e.into_inner());
@@ -1602,29 +1644,25 @@ index 0000000..5722ff7
 +                    changed.insert(index, file);
 +                }
 +            }
-+            let source = FileSource::open(&dir.join("photoshop-source.psd")).map_err(problem)?;
-+            let names = preserve::name_edits(&source, &original.document, &image.doc).map_err(problem)?;
-+            if original.print_version==0 && (!styles.is_empty() || !changed.is_empty()) {
-+                let mut mode=[0;2];
-+                if !source.read_at(24,&mut mode) || mode==[0,4] {
++            if original.print_version==0 && mode==[0,4] && (!styles.is_empty() || !changed.is_empty() || footprint.is_some()) {
 +                    return Err(problem("这份工程由旧版导入。保留已有工程，在图库重新导入 CMYK 原 PSD，才能按原稿配置编辑。"));
-+                }
 +            }
 +            let indices = changed.keys().copied().collect();
 +            run.stage("writing the file", "")?;
 +            write_file_atomically(Path::new(&path), |out| {
-+                preserve::write(
++                preserve::write_with_records(
 +                    &source,
 +                    out,
 +                    &indices,
 +                    &styles,
-+                    &names,
++                    &records,
 +                    |i| {
 +                        run.check().map_err(io::Error::other)?;
 +                        let file = changed.get(&i).ok_or_else(|| io::Error::other("missing layer"))?;
 +                        Opened::File(file.clone()).pixels(image.width, image.height).map_err(io::Error::other)
 +                    },
 +                    &image.composite,
++                    footprint,
 +                )?;
 +                run.check().map_err(io::Error::other)?;
 +                if self.edits() != edits {
@@ -2085,10 +2123,10 @@ index 0000000..b45a6f2
 +}
 diff --git a/crates/core/tests/preserved_psd.rs b/crates/core/tests/preserved_psd.rs
 new file mode 100644
-index 0000000..9758633
+index 0000000..452a772
 --- /dev/null
 +++ b/crates/core/tests/preserved_psd.rs
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,88 @@
 +//! Use the actual editor, save, and protected export on the full-size synthetic PSD.
 +#![allow(clippy::unwrap_used)]
 +
@@ -2166,7 +2204,13 @@ index 0000000..9758633
 +    assert!(reopened.canvas_made());
 +    reopened.export_original_psd(path.clone(), output.to_str().unwrap().into()).unwrap();
 +    assert!(reopened.set_layer_clipped(layer.id, false));
-+    assert!(reopened.export_original_psd(path, unedited.to_str().unwrap().into()).is_err());
++    assert!(reopened.set_layer_visible(layer.id, false));
++    let toggled = project.join("toggled.psd");
++    reopened.export_original_psd(path.clone(),toggled.to_str().unwrap().into()).unwrap();
++    let bytes=fs::read(&toggled).unwrap();
++    let art=procraft_engine::psd::open(bytes.as_slice()).unwrap();
++    let target=art.document.layers().iter().find(|l|l.name=="Inset-159").unwrap();
++    assert!(!target.clipped && !target.visible);
 +    assert!(fs::read(&fixture).unwrap() == fs::read(&unedited).unwrap());
 +    drop(reopened);
 +    fs::remove_dir_all(project).unwrap();
@@ -3266,10 +3310,10 @@ index 0000000..7820edf
 +}
 diff --git a/crates/engine/src/psd/preserve.rs b/crates/engine/src/psd/preserve.rs
 new file mode 100644
-index 0000000..6f4ac68
+index 0000000..33288dc
 --- /dev/null
 +++ b/crates/engine/src/psd/preserve.rs
-@@ -0,0 +1,650 @@
+@@ -0,0 +1,696 @@
 +//! Save pixel edits into a copy of the original Photoshop layer records.
 +use super::*;
 +use std::collections::{BTreeMap, BTreeSet};
@@ -3334,11 +3378,22 @@ index 0000000..6f4ac68
 +    }
 +}
 +
-+/// Resolve names from the original import, including app projects saved before name edits were
-+/// supported. A group's name belongs to its opening record, and a mask has no separate name.
-+pub fn name_edits(src: &(impl Source + ?Sized), original: &Document, current: &Document) -> io::Result<BTreeMap<usize, String>> {
-+    let renamed: Vec<_> = original.layers().iter().zip(current.layers()).filter(|(old, new)| old.name != new.name).collect();
-+    if renamed.is_empty() { return Ok(BTreeMap::new()); }
++#[derive(Default)]
++pub struct RecordEdit {
++    pub name: Option<String>,
++    pub visible: Option<bool>,
++    pub clipped: Option<bool>,
++}
++
++impl RecordEdit {
++    pub fn changes_picture(&self) -> bool { self.visible.is_some() || self.clipped.is_some() }
++}
++
++/// Resolve changes to the source record, including group headers and projects imported by older builds.
++pub fn record_edits(src: &(impl Source + ?Sized), original: &Document, current: &Document) -> io::Result<BTreeMap<usize, RecordEdit>> {
++    let changed: Vec<_> = original.layers().iter().zip(current.layers()).filter(|(a,b)|
++        a.name != b.name || a.visible != b.visible || a.clipped != b.clipped).collect();
++    if changed.is_empty() { return Ok(BTreeMap::new()); }
 +    let psd = parse(src).map_err(|_| invalid("无法读取原 PSD 的图层名称。"))?;
 +    // The importer can absorb a uniform bottom layer into the canvas background. Verify the
 +    // resulting ids, parents and names against the saved import before writing any record.
@@ -3349,13 +3404,19 @@ index 0000000..6f4ac68
 +        let doc = Document::from_layers(original.width(), original.height(), plan.layers, plan.top.unwrap_or(LayerId(1)));
 +        if doc.layers().len() != original.layers().len() || !doc.layers().iter().zip(original.layers()).all(|(a,b)|
 +            (a.id,a.kind,a.parent,&a.name) == (b.id,b.kind,b.parent,&b.name)) { continue; }
-+        return renamed.iter().map(|(old,new)| {
-+            let index = ids.get(&old.id).copied().ok_or_else(|| invalid("这个蒙版或图层没有独立的 PSD 名称。"))?;
-+            if new.name.contains('\0') { return Err(invalid("PSD 图层名称中不能包含空字符。")); }
-+            Ok((index,new.name.clone()))
++        return changed.iter().map(|(old,new)| {
++            let index = ids.get(&old.id).copied().ok_or_else(|| invalid("这个蒙版没有可独立写回的 Photoshop 图层记录。"))?;
++            let name = (old.name != new.name).then(|| new.name.clone());
++            if name.as_ref().is_some_and(|s| s.contains('\0')) { return Err(invalid("PSD 图层名称中不能包含空字符。")); }
++            Ok((index,RecordEdit { name, visible: (old.visible != new.visible).then_some(new.visible),
++                clipped: (old.clipped != new.clipped).then_some(new.clipped) }))
 +        }).collect();
 +    }
-+    Err(invalid("无法把改名的图层对应到原 PSD 记录。"))
++    Err(invalid("无法把改动的图层对应到原 PSD 记录。"))
++}
++
++pub fn name_edits(src: &(impl Source + ?Sized), original: &Document, current: &Document) -> io::Result<BTreeMap<usize, String>> {
++    Ok(record_edits(src,original,current)?.into_iter().filter_map(|(i,e)| Some((i,e.name?))).collect())
 +}
 +
 +/// Unchanged layer data, including private PSD blocks, never visits ProCraft's document encoder.
@@ -3366,11 +3427,22 @@ index 0000000..6f4ac68
 +    changes: &BTreeSet<usize>,
 +    styles: &BTreeMap<usize,ColorOverlay>,
 +    names: &BTreeMap<usize, String>,
-+    mut pixels: impl FnMut(usize) -> io::Result<Vec<u8>>,
++    pixels: impl FnMut(usize) -> io::Result<Vec<u8>>,
 +    composite: &[u8],
 +) -> io::Result<()> {
-+    let picture_changed = !changes.is_empty() || !styles.is_empty();
-+    if !picture_changed && names.is_empty() {
++    let edits = names.iter().map(|(&i,name)| (i,RecordEdit {name:Some(name.clone()),..Default::default()})).collect();
++    write_with_records(src,out,changes,styles,&edits,pixels,composite,None)
++}
++
++#[allow(clippy::too_many_arguments)]
++pub fn write_with_records<S: Source + ?Sized, W: Write + Seek>(
++    src: &S, out: &mut W, changes: &BTreeSet<usize>, styles: &BTreeMap<usize,ColorOverlay>,
++    edits: &BTreeMap<usize, RecordEdit>, mut pixels: impl FnMut(usize) -> io::Result<Vec<u8>>,
++    composite: &[u8], property_footprint: Option<Vec<bool>>,
++) -> io::Result<()> {
++    let flags_changed = edits.values().any(RecordEdit::changes_picture);
++    let picture_changed = !changes.is_empty() || !styles.is_empty() || flags_changed;
++    if !picture_changed && edits.is_empty() {
 +        return copy_source(src, out);
 +    }
 +    let head = head(src).map_err(|_| invalid("PSD header"))?;
@@ -3393,7 +3465,7 @@ index 0000000..6f4ac68
 +    if records.is_empty()
 +        || changes.last().is_some_and(|&i| i >= records.len())
 +        || styles.keys().last().is_some_and(|&i| i >= records.len())
-+        || names.keys().last().is_some_and(|&i| i >= records.len())
++        || edits.keys().last().is_some_and(|&i| i >= records.len())
 +        || (picture_changed && !(usize::from(head.channels) == f.colour.channels()
 +            || (usize::from(head.channels) == f.colour.channels()+1 && count < 0)))
 +    {
@@ -3424,16 +3496,34 @@ index 0000000..6f4ac68
 +        record_positions.push(out.stream_position()?);
 +        let end = records.get(i+1).map_or(data_at,|r|r.start);
 +        let style = styles.get(&i);
-+        let name = names.get(&i);
++        let edit = edits.get(&i);
++        let name = edit.and_then(|e| e.name.as_ref());
 +        if style.is_some() || name.is_some() {
 +            if style.is_some() && (record.style_blocked || (record.legacy_fx && !record.modern_fx)) {
 +                return Err(invalid("这个图层的样式组合暂时只能原样保留。"));
 +            }
 +            write_metadata_record(src,out,record,end,style,name.map(String::as_str),f)?;
 +        } else {copy_range(src,out,record.start,end)?;}
++        if let Some(e) = edit.filter(|e| e.changes_picture()) {
++            // Bounds, channel count/table, blend signature/key and opacity precede these bytes.
++            let offset = 18 + (if f.big {10} else {6}) * record.channels.len() as u64 + 9;
++            let mut pair = [0u8; 2];
++            if !src.read_at(record.start + offset, &mut pair) { return Err(invalid("PSD layer flags")); }
++            if let Some(clipped) = e.clipped { pair[0] = u8::from(clipped); }
++            if let Some(visible) = e.visible { pair[1] = (pair[1] & !2) | (u8::from(!visible) << 1); }
++            let resume = out.stream_position()?;
++            out.seek(SeekFrom::Start(record_positions[i] + offset))?;
++            out.write_all(&pair)?;
++            out.seek(SeekFrom::Start(resume))?;
++        }
 +    }
 +    let mut old_end = data_at;
-+    let mut dirty = vec![false; if picture_changed && f.press.is_some() { f.width as usize * f.height as usize } else { 0 }];
++    let area = if picture_changed && f.press.is_some() { f.width as usize * f.height as usize } else { 0 };
++    let mut dirty = match property_footprint {
++        Some(mask) if mask.len() == area => mask,
++        None if !flags_changed || area == 0 => vec![false;area],
++        _ => return Err(invalid("CMYK 图层状态预览尺寸不匹配。")),
++    };
 +    for (index, record) in records.iter().enumerate() {
 +        if styles.contains_key(&index) && !dirty.is_empty() && !record.hidden && record.opacity != 0 {
 +            if let Some(win) = record.rect.on_canvas(f) {
@@ -4163,7 +4253,7 @@ index 0000000..561f5fd
 +    }
 +}
 diff --git a/crates/engine/src/psd/tests.rs b/crates/engine/src/psd/tests.rs
-index 1c22fd2..aca09d4 100644
+index 1c22fd2..29582c7 100644
 --- a/crates/engine/src/psd/tests.rs
 +++ b/crates/engine/src/psd/tests.rs
 @@ -1,6 +1,70 @@
@@ -4237,7 +4327,7 @@ index 1c22fd2..aca09d4 100644
  /// A `w` x `h` picture of one straight RGBA colour.
  fn solid(w: u32, h: u32, px: [u8; 4]) -> Vec<u8> {
      std::iter::repeat_n(px, (w * h) as usize).flatten().collect()
-@@ -105,6 +169,36 @@ fn a_file_without_layers_is_one_layer_and_bad_files_are_turned_away() {
+@@ -105,6 +169,70 @@ fn a_file_without_layers_is_one_layer_and_bad_files_are_turned_away() {
      assert!(read(&bytes).is_err());
  }
  
@@ -4271,10 +4361,44 @@ index 1c22fd2..aca09d4 100644
 +    for l in art.document.layers() { assert_eq!(art.pixels(l.id), returned.pixels(l.id)); }
 +}
 +
++#[test]
++fn native_clipping_and_visibility_keep_all_other_record_bytes_in_both_directions() {
++    use std::collections::{BTreeMap,BTreeSet};
++    for initially_clipped in [false,true] {
++        let base = Raw { name:"Same", rect:[0,0,2,2], ..Raw::default() }.filled([110,70,20,215]);
++        let upper = Raw { name:"Same", rect:[0,0,2,2], flags:0x19 | if initially_clipped {0} else {2},
++            clipping:u8::from(initially_clipped), blocks:vec![(b"tEsT",vec![9,8,7])],pad:4,..Raw::default() }.filled([10,20,30,170]);
++        let file = raw_psd(4,4,&[base,upper],[50,55,60,255]);
++        let art=open(file.as_slice()).unwrap();
++        let mut edited=art.document.clone();
++        let target=edited.layers()[1].id;
++        assert!(edited.set_visible(target,!initially_clipped));
++        assert!(edited.set_clipped(target,!initially_clipped));
++        let changes=preserve::record_edits(file.as_slice(),&art.document,&edited).unwrap();
++        assert_eq!(changes.len(),1);
++        let mut out=std::io::Cursor::new(Vec::new());
++        preserve::write_with_records(file.as_slice(),&mut out,&BTreeSet::new(),&BTreeMap::new(),&changes,
++            |_|panic!("Flag-only export read pixels"),&art.flattened().unwrap(),None).unwrap();
++        let written=out.into_inner();
++        let source=parse(file.as_slice()).unwrap();let returned=parse(written.as_slice()).unwrap();
++        for (i,(a,b)) in source.records.iter().zip(&returned.records).enumerate() {
++            let end=|r:&Record| r.start as usize+18+r.channels.len()*6+12;
++            let mut header=file[a.start as usize..end(a)].to_vec();
++            if i==1 {let n=header.len();header[n-3]=u8::from(!initially_clipped);header[n-2]^=2;}
++            assert_eq!(header,written[b.start as usize..end(b)]);
++            let next=|p:&[Record]| p.get(i+1).map_or(p[0].channels[0].at,|r|r.start) as usize;
++            assert_eq!(file[end(a)..next(&source.records)],written[end(b)..next(&returned.records)]);
++            for (old,new) in a.channels.iter().zip(&b.channels) {
++                assert_eq!(file[old.at as usize..(old.at+old.len) as usize],written[new.at as usize..(new.at+new.len) as usize]);
++            }
++        }
++    }
++}
++
  /// A layer record for a PSD made by hand: its rectangle (top, left, bottom, right), channels
  /// (id and 8-bit samples, packed as the file is), mask data and additional information.
  struct Raw<'a> {
-@@ -1019,7 +1113,7 @@ fn past_the_layer_cap_the_whole_file_is_turned_away() {
+@@ -1019,7 +1147,7 @@ fn past_the_layer_cap_the_whole_file_is_turned_away() {
      // five with pixels: the base, three layers and a mask; four when the base is the background
      for (bottom, count) in [(two, 5), (plain, 4)] {
          let bytes = raw_psd(w, h, &records(bottom), [0; 4]);
@@ -4283,7 +4407,7 @@ index 1c22fd2..aca09d4 100644
          let doc = opened(count).unwrap();
          assert_eq!(doc.pixel_layer_ids().count(), count);
          assert_eq!(opened(count - 1).err(), Some(PsdError::TooManyLayers(count - 1)));
-@@ -1027,6 +1121,41 @@ fn past_the_layer_cap_the_whole_file_is_turned_away() {
+@@ -1027,6 +1155,41 @@ fn past_the_layer_cap_the_whole_file_is_turned_away() {
      }
  }
  
