@@ -1722,10 +1722,10 @@ index 1e26bae..394b7a7 100644
          let root = std::env::temp_dir().join(format!("procraft-package-preview-{}", std::process::id()));
 diff --git a/crates/core/src/project/preserved_psd.rs b/crates/core/src/project/preserved_psd.rs
 new file mode 100644
-index 0000000..53cf3e3
+index 0000000..0205f6e
 --- /dev/null
 +++ b/crates/core/src/project/preserved_psd.rs
-@@ -0,0 +1,294 @@
+@@ -0,0 +1,295 @@
 +use super::*;
 +use procraft_engine::psd::{FileSource, PsdArtwork, Source, preserve};
 +use std::collections::{BTreeMap, BTreeSet};
@@ -1959,7 +1959,8 @@ index 0000000..53cf3e3
 +            let records = preserve::record_edits(&source, &original.document, &image.doc).map_err(problem)?;
 +            let mut mode = [0;2];
 +            if !source.read_at(24,&mut mode) { return Err(problem("原稿颜色模式不可读。")); }
-+            let footprint = if mode == [0,4] && records.values().any(preserve::RecordEdit::changes_picture) {
++            let footprint = if mode == [0,4] && records.values().any(preserve::RecordEdit::changes_picture)
++                && !records.values().any(preserve::RecordEdit::native_appearance) {
 +                Some(self.property_footprint(&run,&original.document,&image,edits)?)
 +            } else { None };
 +            self.save_into(dir)?;
@@ -1990,7 +1991,7 @@ index 0000000..53cf3e3
 +                    changed.insert(index, file);
 +                }
 +            }
-+            if original.print_version==0 && mode==[0,4] && (!styles.is_empty() || !changed.is_empty() || footprint.is_some()) {
++            if original.print_version==0 && mode==[0,4] && (!styles.is_empty() || !changed.is_empty() || records.values().any(preserve::RecordEdit::changes_picture)) {
 +                    return Err(problem("这份工程由旧版导入。保留已有工程，在图库重新导入 CMYK 原 PSD，才能按原稿配置编辑。"));
 +            }
 +            let indices = changed.keys().copied().collect();
@@ -4298,10 +4299,10 @@ index 0000000..1dd2762
 +pub(super) use edges::{read_edges, update_edges};
 diff --git a/crates/engine/src/psd/preserve.rs b/crates/engine/src/psd/preserve.rs
 new file mode 100644
-index 0000000..0ad9f87
+index 0000000..f3f669e
 --- /dev/null
 +++ b/crates/engine/src/psd/preserve.rs
-@@ -0,0 +1,708 @@
+@@ -0,0 +1,713 @@
 +//! Save pixel edits into a copy of the original Photoshop layer records.
 +use super::*;
 +use std::collections::{BTreeMap, BTreeSet};
@@ -4376,6 +4377,9 @@ index 0000000..0ad9f87
 +}
 +
 +impl RecordEdit {
++    /// Photoshop can recompute these native effects with its original contour, noise and
++    /// print compositor. An iPad display approximation must never reseparate untouched inks.
++    pub fn native_appearance(&self) -> bool { self.edges.is_some() || self.opacity.is_some() }
 +    pub fn changes_picture(&self) -> bool { self.visible.is_some() || self.clipped.is_some() || self.opacity.is_some() || self.edges.is_some() }
 +}
 +
@@ -4511,14 +4515,16 @@ index 0000000..0ad9f87
 +        }
 +    }
 +    let mut old_end = data_at;
-+    let area = if picture_changed && f.press.is_some() { f.width as usize * f.height as usize } else { 0 };
++    let native_projection = f.press.is_some() && edits.values().any(RecordEdit::native_appearance);
++    let keep_merged = native_projection && changes.is_empty();
++    let area = if !keep_merged && picture_changed && f.press.is_some() { f.width as usize * f.height as usize } else { 0 };
 +    let mut dirty = match property_footprint {
 +        Some(mask) if mask.len() == area => mask,
-+        None if !flags_changed || area == 0 => vec![false;area],
++        None if native_projection || !flags_changed || area == 0 => vec![false;area],
 +        _ => return Err(invalid("CMYK 图层状态预览尺寸不匹配。")),
 +    };
 +    for (index, record) in records.iter().enumerate() {
-+        if styles.contains_key(&index) && !dirty.is_empty() && !record.hidden && record.opacity != 0 {
++        if !native_projection && styles.contains_key(&index) && !dirty.is_empty() && !record.hidden && record.opacity != 0 {
 +            if let Some(win) = record.rect.on_canvas(f) {
 +                // A colour overlay cannot affect a transparent part of a layer's bounding box.
 +                // Keep the original merged ink values there, including artwork from other layers.
@@ -4570,7 +4576,7 @@ index 0000000..0ad9f87
 +    set_length(out, new_section_size_at, merged_at - new_start, f.big)?;
 +    set_length(out, new_start, new_info, f.big)?;
 +    out.seek(SeekFrom::Start(merged_at))?;
-+    if !picture_changed {
++    if !picture_changed || keep_merged {
 +        copy_range(src, out, head.flat, src.size())
 +    } else if let Some(press) = &f.press {
 +        write_print_preview(src, &head, out, press, composite, &dirty)
