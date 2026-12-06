@@ -1450,7 +1450,7 @@ index 0fd0e13..371380b 100644
              .unwrap_or(0);
          if id != 0 {
 diff --git a/crates/core/src/project.rs b/crates/core/src/project.rs
-index 1e26bae..a0a2919 100644
+index 1e26bae..19f9e91 100644
 --- a/crates/core/src/project.rs
 +++ b/crates/core/src/project.rs
 @@ -19,6 +19,8 @@ use procraft_engine::document::{BlendMode, Document, LayerId, LayerKind};
@@ -1597,7 +1597,7 @@ index 1e26bae..a0a2919 100644
              plugin: None,
              filter: None,
 +            color_overlay: None,
-+            smart_object: None, edges: Default::default(), native_appearance_loaded: false,
++            smart_object: None, edges: Default::default(), native_appearance_loaded: false, section_blend: None,
 +            overlay_read_only: false,
              marks: Default::default(),
          });
@@ -1717,7 +1717,7 @@ index 1e26bae..a0a2919 100644
          let root = std::env::temp_dir().join(format!("procraft-package-preview-{}", std::process::id()));
 diff --git a/crates/core/src/project/preserved_psd.rs b/crates/core/src/project/preserved_psd.rs
 new file mode 100644
-index 0000000..51e26cc
+index 0000000..53cf3e3
 --- /dev/null
 +++ b/crates/core/src/project/preserved_psd.rs
 @@ -0,0 +1,294 @@
@@ -1798,8 +1798,8 @@ index 0000000..51e26cc
 +/// from the immutable PSD, caching the small index separately from autosaved artwork.
 +pub(super) fn recognize_legacy(dir: &Path, doc: &mut Document) {
 +    if doc.layers().iter().any(|l| l.kind != LayerKind::Mask && !l.native_appearance_loaded) {
-+        let index=dir.join(BASE).join("edge-appearance-v1.json");
-+        let metadata: Option<Vec<(LayerId,procraft_engine::document::EdgeStyles,f32)>> =
++        let index=dir.join(BASE).join("edge-appearance-v2.json");
++        let metadata: Option<Vec<(LayerId,procraft_engine::document::EdgeStyles,f32,Option<[u8;4]>)>> =
 +            fs::read(&index).ok().and_then(|b|serde_json::from_slice(&b).ok()).or_else(|| {
 +                let baseline: Baseline=serde_json::from_slice(&fs::read(dir.join(BASE).join("index.json")).ok()?).ok()?;
 +                let src=FileSource::open(&dir.join("photoshop-source.psd")).ok()?;
@@ -1809,7 +1809,7 @@ index 0000000..51e26cc
 +                }
 +                Some(info)
 +            });
-+        for (id,styles,opacity) in metadata.into_iter().flatten() { doc.restore_native_appearance(id,styles,opacity); }
++        for (id,styles,opacity,section) in metadata.into_iter().flatten() { doc.restore_native_appearance(id,styles,opacity,section); }
 +    }
 +    if !doc.layers().iter().any(|l| l.overlay_read_only && l.smart_object.is_none()) { return; }
 +    let base = dir.join(BASE);
@@ -2769,7 +2769,7 @@ index 4389efe..fc2703f 100644
  /// would come out longer than `limit`.
  fn blocks(data: &[u8], limit: usize) -> Option<(Vec<Block<'_>>, usize)> {
 diff --git a/crates/engine/src/document.rs b/crates/engine/src/document.rs
-index 41a2aa3..d7d2134 100644
+index 41a2aa3..5b7b99a 100644
 --- a/crates/engine/src/document.rs
 +++ b/crates/engine/src/document.rs
 @@ -393,6 +393,44 @@ impl LayerText {
@@ -2817,7 +2817,7 @@ index 41a2aa3..d7d2134 100644
  #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
  pub struct Layer {
      pub id: LayerId,
-@@ -436,12 +474,49 @@ pub struct Layer {
+@@ -436,12 +474,51 @@ pub struct Layer {
      /// a plugin's filter.
      #[serde(default, skip_serializing_if = "Option::is_none")]
      pub filter: Option<LayerFilter>,
@@ -2831,6 +2831,8 @@ index 41a2aa3..d7d2134 100644
 +    pub edges: EdgeStyles,
 +    #[serde(default)]
 +    pub native_appearance_loaded: bool,
++    #[serde(default, skip_serializing_if="Option::is_none")]
++    pub section_blend: Option<[u8;4]>,
      /// Numbers plugins keep with the layer, each by the plugin's id (a colour label's, say): saved
      /// and undone with it, gone with it, and kept as they are while their plugin is off or gone.
      #[serde(default, deserialize_with = "or_default", skip_serializing_if = "BTreeMap::is_empty")]
@@ -2867,17 +2869,17 @@ index 41a2aa3..d7d2134 100644
  /// What makes a layer a filter layer: the filter it runs over what is below it, as
  /// `<plugin id>.<key>`, and the filter's values, each by its control's key. The layer's own pixels
  /// stay empty; its mask, opacity, blend mode and clipping say where and how much the filtered
-@@ -556,6 +631,9 @@ impl Layer {
+@@ -556,6 +633,9 @@ impl Layer {
              assisted: false,
              plugin: None,
              filter: None,
 +            color_overlay: None,
-+            smart_object: None, edges: Default::default(), native_appearance_loaded: false,
++            smart_object: None, edges: Default::default(), native_appearance_loaded: false, section_blend: None,
 +            overlay_read_only: false,
              marks: BTreeMap::new(),
          }
      }
-@@ -569,7 +647,7 @@ impl Layer {
+@@ -569,14 +649,14 @@ impl Layer {
      /// or it has none (a filter layer): only that changes them, so edits to its pixels alone (a
      /// fill, an adjustment, a transform) wait until it is rasterized.
      pub fn drawn_from_data(&self) -> bool {
@@ -2886,7 +2888,15 @@ index 41a2aa3..d7d2134 100644
      }
  
      /// A group as groups are made (normal, fully opaque): its members blend with what is below
-@@ -624,23 +702,29 @@ static BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
+     /// it as they would ungrouped. A group given another mode or opacity (by Layer Opacity or a
+     /// file) is composited on its own first, then blended.
+     pub fn passes_through(&self) -> bool {
+-        self.kind == LayerKind::Group && self.blend == BlendMode::Normal && self.opacity >= 1.0
++        self.kind == LayerKind::Group && self.blend == BlendMode::Normal && self.opacity >= 1.0 && self.section_blend.is_none_or(|b|b==*b"pass")
+     }
+ }
+ 
+@@ -624,23 +704,29 @@ static BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
  /// layers list and each save grow slow for little use.
  pub const MOST_LAYERS: usize = 1000;
  
@@ -2919,7 +2929,7 @@ index 41a2aa3..d7d2134 100644
  /// kept back for the canvas's own work: none when it can't hold even those, so that a canvas this
  /// size can't be worked on with the memory there is.
  pub fn layer_room_within(budget: u64, width: u32, height: u32) -> usize {
-@@ -802,7 +886,7 @@ fn default_dpi() -> f32 {
+@@ -802,7 +888,7 @@ fn default_dpi() -> f32 {
  }
  
  impl Document {
@@ -2928,7 +2938,7 @@ index 41a2aa3..d7d2134 100644
      /// background and one empty layer.
      pub fn new(width: u32, height: u32) -> Document {
          let mut doc = Document {
-@@ -827,7 +911,7 @@ impl Document {
+@@ -827,7 +913,7 @@ impl Document {
          doc
      }
  
@@ -2937,7 +2947,7 @@ index 41a2aa3..d7d2134 100644
      /// it is one of them; what doesn't fit the rules (masks away from their layers, parents that
      /// aren't groups...) is put right as [`Document::repaired`] does. With no layers it has one.
      pub fn from_layers(width: u32, height: u32, layers: Vec<Layer>, current: LayerId) -> Document {
-@@ -867,7 +951,7 @@ impl Document {
+@@ -867,7 +953,7 @@ impl Document {
          self.pixel_layer_ids().count() + more <= self.layer_cap()
      }
  
@@ -2946,7 +2956,7 @@ index 41a2aa3..d7d2134 100644
      /// 1..=[`MAX_CANVAS_EDGE`]); the drawing guide is centred on it again.
      pub fn resized(&self, width: u32, height: u32) -> Document {
          let mut d = self.clone();
-@@ -1067,6 +1151,46 @@ impl Document {
+@@ -1067,6 +1153,47 @@ impl Document {
          self.layers.iter().find(|l| l.id == id)
      }
  
@@ -2967,9 +2977,10 @@ index 41a2aa3..d7d2134 100644
 +        true
 +    }
 +
-+    pub fn restore_native_appearance(&mut self, id: LayerId, styles: EdgeStyles, opacity: f32) {
++    pub fn restore_native_appearance(&mut self, id: LayerId, styles: EdgeStyles, opacity: f32, section:Option<[u8;4]>) {
 +        if let Some(l) = self.layer_mut(id).filter(|l| !l.native_appearance_loaded) {
 +            if l.kind == LayerKind::Group && l.opacity == 1.0 { l.opacity = opacity; }
++            l.section_blend=section;
 +            l.edges = styles;
 +            l.native_appearance_loaded = true;
 +        }
@@ -2993,7 +3004,7 @@ index 41a2aa3..d7d2134 100644
      fn layer_mut(&mut self, id: LayerId) -> Option<&mut Layer> {
          self.layers.iter_mut().find(|l| l.id == id)
      }
-@@ -1230,8 +1354,7 @@ impl Document {
+@@ -1230,8 +1357,7 @@ impl Document {
              }
              let renamed = |old: LayerId| made.get(&old).copied().unwrap_or(old);
              for l in &originals {
@@ -3003,7 +3014,7 @@ index 41a2aa3..d7d2134 100644
                  c.reference = false;
                  c.parent = if l.id == *id { parent } else { l.parent.map(renamed) };
                  if l.kind != LayerKind::Group {
-@@ -1319,8 +1442,7 @@ impl Document {
+@@ -1319,8 +1445,7 @@ impl Document {
          let copies: Vec<Layer> = layers
              .iter()
              .map(|l| {
@@ -3013,7 +3024,7 @@ index 41a2aa3..d7d2134 100644
                  c.reference = false;
                  c.parent = if is_item(l) {
                      items.push(c.id);
-@@ -1916,8 +2038,7 @@ impl Document {
+@@ -1916,8 +2041,7 @@ impl Document {
          let copies: Vec<Layer> = originals
              .iter()
              .map(|l| {
@@ -3083,7 +3094,7 @@ index 8ee9775..2c6af53 100644
      let mut i = 0;
      while i < row.len() {
 diff --git a/crates/engine/src/native.rs b/crates/engine/src/native.rs
-index e49fb26..981635d 100644
+index e49fb26..14f444d 100644
 --- a/crates/engine/src/native.rs
 +++ b/crates/engine/src/native.rs
 @@ -652,6 +652,9 @@ fn add_item(
@@ -3091,7 +3102,7 @@ index e49fb26..981635d 100644
                  plugin: None,
                  filter: None,
 +                color_overlay: None,
-+                smart_object: None, edges: Default::default(), native_appearance_loaded: false,
++                smart_object: None, edges: Default::default(), native_appearance_loaded: false, section_blend: None,
 +                overlay_read_only: false,
                  marks: Default::default(),
              });
@@ -3101,7 +3112,7 @@ index e49fb26..981635d 100644
                  plugin: None,
                  filter: None,
 +                color_overlay: None,
-+                smart_object: None, edges: Default::default(), native_appearance_loaded: false,
++                smart_object: None, edges: Default::default(), native_appearance_loaded: false, section_blend: None,
 +                overlay_read_only: false,
                  marks: Default::default(),
              });
@@ -3111,13 +3122,13 @@ index e49fb26..981635d 100644
                      plugin: None,
                      filter: None,
 +                    color_overlay: None,
-+                    smart_object: None, edges: Default::default(), native_appearance_loaded: false,
++                    smart_object: None, edges: Default::default(), native_appearance_loaded: false, section_blend: None,
 +                    overlay_read_only: false,
                      marks: Default::default(),
                  });
                  if let Some(m) = mask.string("UUID") {
 diff --git a/crates/engine/src/psd.rs b/crates/engine/src/psd.rs
-index c7166a4..77e7eaf 100644
+index c7166a4..60f9860 100644
 --- a/crates/engine/src/psd.rs
 +++ b/crates/engine/src/psd.rs
 @@ -15,6 +15,13 @@
@@ -3252,7 +3263,15 @@ index c7166a4..77e7eaf 100644
      rect: Rect,
      /// Each channel (0.. colours, -1 alpha, -2 mask) and where its data is.
      channels: Vec<Channel>,
-@@ -586,9 +641,14 @@ fn head<S: Source + ?Sized>(src: &S) -> Result<Head, PsdError> {
+@@ -483,6 +538,7 @@ struct Record {
+     name: String,
+     /// A group's marker: 1 open, 2 closed, 3 the end of one (below its layers).
+     section: Option<u32>,
++    section_blend: Option<[u8;4]>,
+     /// What is locked: bit 0 transparency, bit 1 pixels, bit 2 position; past 6 all of it.
+     protection: u32,
+     /// A text layer's text, if it can be edited as text.
+@@ -586,9 +642,14 @@ fn head<S: Source + ?Sized>(src: &S) -> Result<Head, PsdError> {
      let mut data = c.sub(n).ok_or(damaged("colour data"))?;
      let table = if mode == 2 { data.bytes(n.min(768)).unwrap_or_default() } else { Vec::new() };
      let (colour, sample, palette) = format_of(mode, depth, &table)?;
@@ -3268,7 +3287,7 @@ index c7166a4..77e7eaf 100644
      // the layers' section; cut short, what of it there is (and no flattened picture after it)
      let n = c.len(big).ok_or(damaged("layers"))?;
      let from = c.at;
-@@ -636,6 +696,7 @@ fn layer_info<S: Source + ?Sized>(mut c: Cursor<'_, S>, f: &Format) -> Result<Ve
+@@ -636,6 +697,7 @@ fn layer_info<S: Source + ?Sized>(mut c: Cursor<'_, S>, f: &Format) -> Result<Ve
      let count = usize::from(c.i16().ok_or(damaged("layers"))?.unsigned_abs());
      let mut records = Vec::with_capacity(count.min(1024));
      for _ in 0..count {
@@ -3276,7 +3295,7 @@ index c7166a4..77e7eaf 100644
          let (top, left, bottom, right) = (c.i32(), c.i32(), c.i32(), c.i32());
          let (Some(top), Some(left), Some(bottom), Some(right)) = (top, left, bottom, right) else {
              return Err(damaged("layer"));
-@@ -660,6 +721,10 @@ fn layer_info<S: Source + ?Sized>(mut c: Cursor<'_, S>, f: &Format) -> Result<Ve
+@@ -660,6 +722,10 @@ fn layer_info<S: Source + ?Sized>(mut c: Cursor<'_, S>, f: &Format) -> Result<Ve
          let extra = c.sub(extra).ok_or(damaged("layer"))?;
          let rect = Rect { top, left, bottom, right };
          let mut record = Record {
@@ -3287,7 +3306,16 @@ index c7166a4..77e7eaf 100644
              rect,
              channels,
              blend,
-@@ -715,7 +780,25 @@ fn read_extra<S: Source + ?Sized>(mut x: Cursor<'_, S>, f: &Format, record: &mut
+@@ -669,7 +735,7 @@ fn layer_info<S: Source + ?Sized>(mut c: Cursor<'_, S>, f: &Format) -> Result<Ve
+             flagged_lock: flags & 1 != 0,
+             mask: None,
+             name: String::new(),
+-            section: None,
++            section: None, section_blend:None,
+             protection: 0,
+             text: None,
+         };
+@@ -715,7 +781,25 @@ fn read_extra<S: Source + ?Sized>(mut x: Cursor<'_, S>, f: &Format, record: &mut
      record.name = String::from_utf8_lossy(&pascal).replace('\u{FFFD}', "");
      let _ = x.skip(u64::from((4 - (u32::from(len) + 1) % 4) % 4));
      while let Some(mut b) = next_block(&mut x, f.big) {
@@ -3313,7 +3341,19 @@ index c7166a4..77e7eaf 100644
              b"luni" if b.data.remaining() <= MOST_NAME => {
                  let data = b.data.bytes(b.data.remaining()).unwrap_or_default();
                  let mut d = Reader::new(&data);
-@@ -762,9 +845,9 @@ fn next_block<'s, S: Source + ?Sized>(c: &mut Cursor<'s, S>, big: bool) -> Optio
+@@ -727,7 +811,10 @@ fn read_extra<S: Source + ?Sized>(mut x: Cursor<'_, S>, f: &Format, record: &mut
+                 }
+             }
+             // a group's marker, or (a group in a group, as some write it) a nested one's
+-            b"lsct" | b"lsdk" => record.section = b.data.u32(),
++            b"lsct" | b"lsdk" => {
++                record.section=b.data.u32();
++                if b.data.array::<4>()==Some(*b"8BIM") {record.section_blend=b.data.array::<4>();}
++            },
+             b"lspf" => record.protection = b.data.u32().unwrap_or(0),
+             b"TySh" if b.data.remaining() <= MOST_TEXT => {
+                 record.text = b.data.bytes(b.data.remaining()).and_then(|data| text::layer_text(&data));
+@@ -762,9 +849,9 @@ fn next_block<'s, S: Source + ?Sized>(c: &mut Cursor<'s, S>, big: bool) -> Optio
      }
      let key = c.array::<4>()?;
      // in a PSB these keep eight-byte lengths
@@ -3325,7 +3365,7 @@ index c7166a4..77e7eaf 100644
      ];
      let n = if big && LONG.contains(&&key) { c.u64()? } else { u64::from(c.u32()?) };
      let data = c.sub(n)?;
-@@ -790,15 +873,23 @@ impl<S: Source + ?Sized> Parsed<'_, S> {
+@@ -790,15 +877,23 @@ impl<S: Source + ?Sized> Parsed<'_, S> {
          let (w, h) = f.canvas();
          let mut out = vec![0u8; w * h * 4];
          let ww = win.width();
@@ -3350,7 +3390,7 @@ index c7166a4..77e7eaf 100644
                  *px = premultiply([r, g, b, a]);
              }
          }
-@@ -830,7 +921,7 @@ impl<S: Source + ?Sized> Parsed<'_, S> {
+@@ -830,7 +925,7 @@ impl<S: Source + ?Sized> Parsed<'_, S> {
      /// The colour of a layer that shows as one opaque colour over the whole canvas: a background.
      fn uniform(&self, r: &Record) -> Option<[u8; 3]> {
          let f = &self.format;
@@ -3359,7 +3399,7 @@ index c7166a4..77e7eaf 100644
          let unmasked = r.mask().is_none_or(|m| m.hidden);
          let win = r.window(f).filter(|w| w.whole(f) && shown_as_is && unmasked)?;
          let alpha = r.channel(-1).map(|ch| channel_window(self.src, ch, r.rect, win, f, false, 0));
-@@ -1112,6 +1203,13 @@ fn merged_rows<S: Source + ?Sized>(
+@@ -1112,6 +1207,13 @@ fn merged_rows<S: Source + ?Sized>(
      f: &Format,
      channels: u16,
      mut row: impl FnMut(usize, &[u8]),
@@ -3373,7 +3413,7 @@ index c7166a4..77e7eaf 100644
  ) -> bool {
      let (w, h) = f.canvas();
      let colours = f.colour.channels();
-@@ -1187,23 +1285,32 @@ fn merged_rows<S: Source + ?Sized>(
+@@ -1187,23 +1289,32 @@ fn merged_rows<S: Source + ?Sized>(
      let mut lines: Vec<Vec<u8>> = (0..wanted).map(|_| Vec::with_capacity(bytes)).collect();
      let mut samples: Vec<Vec<u8>> = (0..wanted).map(|_| vec![0u8; w]).collect();
      let mut rgba = vec![0u8; w * 4];
@@ -3409,7 +3449,7 @@ index c7166a4..77e7eaf 100644
      }
      any
  }
-@@ -1257,6 +1364,11 @@ fn rgb(f: &Format, s: impl Fn(usize) -> u8) -> [u8; 3] {
+@@ -1257,6 +1368,11 @@ fn rgb(f: &Format, s: impl Fn(usize) -> u8) -> [u8; 3] {
          Colour::Lab => lab_to_srgb(s(0), s(1), s(2)),
          Colour::Rgb => [s(0), s(1), s(2)],
          Colour::Cmyk => {
@@ -3421,17 +3461,17 @@ index c7166a4..77e7eaf 100644
              let k = u16::from(s(3));
              [0, 1, 2].map(|c| ((u16::from(s(c)) * k + 127) / 255) as u8)
          }
-@@ -1311,6 +1423,9 @@ fn paint_layer(id: LayerId, name: String, parent: Option<LayerId>) -> Layer {
+@@ -1311,6 +1427,9 @@ fn paint_layer(id: LayerId, name: String, parent: Option<LayerId>) -> Layer {
          assisted: false,
          plugin: None,
          filter: None,
 +        color_overlay: None,
-+        smart_object: None, edges: Default::default(), native_appearance_loaded: false,
++        smart_object: None, edges: Default::default(), native_appearance_loaded: false, section_blend: None,
 +        overlay_read_only: false,
          marks: Default::default(),
      }
  }
-@@ -1324,6 +1439,10 @@ struct Plan {
+@@ -1324,6 +1443,10 @@ struct Plan {
  
  /// The document's layers from the records; the bottom one left out if it is the `background`.
  fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
@@ -3442,8 +3482,13 @@ index c7166a4..77e7eaf 100644
      let mut layers = Vec::new();
      let mut pixels = Vec::new();
      let mut next = 1u64;
-@@ -1346,11 +1465,13 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
-             // opacity or clipping
+@@ -1342,15 +1465,17 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
+                 open.push(new_id());
+                 continue;
+             }
+-            // a group keeps its name, whether it is open, hidden or locked; not its blend mode,
+-            // opacity or clipping
++            // Group opacity is stored in the layer header and its blend key in the section divider.
              Some(1 | 2) => {
                  let id = open.pop().unwrap_or_else(&mut new_id);
 +                identified(id, i);
@@ -3452,11 +3497,12 @@ index c7166a4..77e7eaf 100644
                      visible: !r.hidden,
                      locked: r.locked(),
                      collapsed: r.section == Some(2),
-+                    opacity: f32::from(r.opacity)/255., native_appearance_loaded:true,
++                    opacity:f32::from(r.opacity)/255., native_appearance_loaded:true, section_blend:r.section_blend,
++                    blend:r.section_blend.map_or(BlendMode::Normal,|b|blend_mode(&b)),
                      ..paint_layer(id, name, open.last().copied())
                  });
                  continue;
-@@ -1363,10 +1484,11 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
+@@ -1363,10 +1488,11 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
          }
          // nothing on the canvas and no text: left out, its mask too
          let on_canvas = r.window(f).is_some();
@@ -3469,7 +3515,7 @@ index c7166a4..77e7eaf 100644
          layers.push(Layer {
              visible: !r.hidden,
              opacity: f32::from(r.opacity) / 255.0,
-@@ -1375,6 +1497,10 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
+@@ -1375,6 +1501,10 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
              locked: r.locked(),
              alpha_lock: r.alpha_locked(),
              text: r.text.clone(),
@@ -3480,19 +3526,19 @@ index c7166a4..77e7eaf 100644
              ..paint_layer(id, name, open.last().copied())
          });
          if on_canvas {
-@@ -1396,6 +1522,19 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
+@@ -1396,6 +1526,19 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
      Plan { layers, pixels, top }
  }
  
 +/// Read only record metadata for projects imported before native edge styles and group opacity.
-+pub fn original_appearance(src: &impl Source, original: &Document) -> Option<Vec<(LayerId,crate::document::EdgeStyles,f32)>> {
++pub fn original_appearance(src: &impl Source, original: &Document) -> Option<Vec<(LayerId,crate::document::EdgeStyles,f32,Option<[u8;4]>)>> {
 +    let psd = parse(src).ok()?;
 +    for background in [false,true] {
 +        let mut mapping=Vec::new();
 +        let plan=plan_with_record_ids(&psd.records,&psd.format,background,|id,i|mapping.push((id,i)));
 +        if plan.layers.len()!=original.layers().len() || !plan.layers.iter().all(|l|
 +            original.layer(l.id).is_some_and(|o| o.kind==l.kind && o.parent==l.parent && o.name==l.name)) { continue; }
-+        return Some(mapping.into_iter().map(|(id,i)| (id,psd.records[i].edges.clone(),f32::from(psd.records[i].opacity)/255.)).collect());
++        return Some(mapping.into_iter().map(|(id,i)| (id,psd.records[i].edges.clone(),f32::from(psd.records[i].opacity)/255.,psd.records[i].section_blend)).collect());
 +    }
 +    None
 +}
@@ -5392,7 +5438,7 @@ index 0000000..b95a983
 +    }
 +}
 diff --git a/crates/engine/src/psd/tests.rs b/crates/engine/src/psd/tests.rs
-index 1c22fd2..27c38bb 100644
+index 1c22fd2..95cb8ae 100644
 --- a/crates/engine/src/psd/tests.rs
 +++ b/crates/engine/src/psd/tests.rs
 @@ -1,6 +1,70 @@
@@ -5540,6 +5586,24 @@ index 1c22fd2..27c38bb 100644
  /// A layer record for a PSD made by hand: its rectangle (top, left, bottom, right), channels
  /// (id and 8-bit samples, packed as the file is), mask data and additional information.
  struct Raw<'a> {
+@@ -507,7 +638,7 @@ fn locks_groups_masks_and_names_come_in_as_the_file_has_them() {
+             ..Raw::default()
+         }
+         .filled([6, 6, 6, 255]),
+-        // its blend mode and opacity are left out
++        // The folder has its own opacity even when the section omits its group blend key.
+         Raw {
+             blend: b"mul ",
+             opacity: 51,
+@@ -540,7 +671,7 @@ fn locks_groups_masks_and_names_come_in_as_the_file_has_them() {
+     assert_eq!(&got.pixels[2].1[0..8], &[255, 255, 255, 255, 0, 0, 0, 255]);
+     assert!(feathered.locked && feathered.alpha_lock);
+     assert!(folder.collapsed && !folder.visible && folder.locked);
+-    assert_eq!((folder.blend, folder.opacity), (BlendMode::Normal, 1.0));
++    assert_eq!((folder.blend, folder.opacity), (BlendMode::Normal, 51.0/255.0));
+     assert_eq!((unnamed.parent, feathered.parent), (Some(folder.id), Some(folder.id)));
+ }
+ 
 @@ -1019,7 +1150,7 @@ fn past_the_layer_cap_the_whole_file_is_turned_away() {
      // five with pixels: the base, three layers and a mask; four when the base is the background
      for (bottom, count) in [(two, 5), (plain, 4)] {
@@ -5660,7 +5724,7 @@ index 0000000..d942d0d
 +                    &BTreeMap::from([(ix, style)]), &BTreeMap::new(), |_| Ok(std::mem::take(&mut px)), &merged).unwrap();
 +}
 diff --git a/crates/gpu/src/canvas.rs b/crates/gpu/src/canvas.rs
-index 4efaa63..47d0500 100644
+index 4efaa63..f04ef92 100644
 --- a/crates/gpu/src/canvas.rs
 +++ b/crates/gpu/src/canvas.rs
 @@ -11,19 +11,22 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
@@ -5725,7 +5789,15 @@ index 4efaa63..47d0500 100644
      brush_layout: wgpu::BindGroupLayout,
      sampled_layout: wgpu::BindGroupLayout,
      uniform_layout: wgpu::BindGroupLayout,
-@@ -4050,6 +4061,10 @@ pub struct Canvas {
+@@ -3727,6 +3738,7 @@ pub struct Canvas {
+     /// Where a clipping group (a layer and those clipped to it) is composited before it goes onto
+     /// the stack, and the other half of its pair, for a layer of a blend mode in it; each made the
+     /// first time it is wanted. One pair serves every depth: a clipping group holds no group.
++    edge_backdrop: OnDemand,
+     clip_group: OnDemand,
+     clip_group_second: OnDemand,
+     /// The filters filter layers run, by their names (`<plugin id>.<key>`), as the app gives them;
+@@ -4050,6 +4062,10 @@ pub struct Canvas {
      cache_composites: bool,
      /// A layer whose settings are being dragged (see [`Canvas::settings_dragged`]).
      dragged: Option<LayerId>,
@@ -5736,7 +5808,7 @@ index 4efaa63..47d0500 100644
      caches: Option<Caches>,
      /// Caches being remade a little each render (more layers than fit), and the composite left
      /// as it was until they are ready.
-@@ -4059,6 +4074,7 @@ pub struct Canvas {
+@@ -4059,6 +4075,7 @@ pub struct Canvas {
      spare_caches: Option<Caches>,
      /// Layers' pixels kept compressed off the GPU: those parked (no texture), and copies of
      /// resident ones unchanged since, so that letting them go again costs nothing.
@@ -5744,7 +5816,15 @@ index 4efaa63..47d0500 100644
      parked: HashMap<LayerId, Parked>,
      /// Small pictures of the parked layers, so their thumbnails need no texture.
      pictures: HashMap<LayerId, Pictures>,
-@@ -4507,9 +4523,13 @@ impl Canvas {
+@@ -4354,6 +4371,7 @@ impl Canvas {
+             composite_view,
+             composite_second: OnDemand::new("composite 2", width, height, LAYER_FORMAT),
+             groups: Vec::new(),
++            edge_backdrop: OnDemand::new("edge backdrop", width, height, LAYER_FORMAT),
+             clip_group: OnDemand::new("clip group", width, height, LAYER_FORMAT),
+             clip_group_second: OnDemand::new("clip group 2", width, height, LAYER_FORMAT),
+             layer_filters: HashMap::new(),
+@@ -4507,9 +4525,13 @@ impl Canvas {
              ops: Vec::new(),
              cache_composites: false,
              dragged: None,
@@ -5758,7 +5838,7 @@ index 4efaa63..47d0500 100644
              parked: HashMap::new(),
              pictures: HashMap::new(),
              changed: HashSet::new(),
-@@ -7213,6 +7233,23 @@ impl Canvas {
+@@ -7213,6 +7235,23 @@ impl Canvas {
          self.parked.keys().filter(|id| !self.layers.contains_key(*id)).count()
      }
  
@@ -5782,7 +5862,7 @@ index 4efaa63..47d0500 100644
      /// Gives layer `id` its texture again from its compressed pixels, if it is parked; whether
      /// it has one now. Its pixels go up before any work recorded in this render.
      fn restore(&mut self, gpu: &Gpu, id: LayerId) -> bool {
-@@ -7389,6 +7426,27 @@ impl Canvas {
+@@ -7389,6 +7428,27 @@ impl Canvas {
          self.dirty = self.full();
      }
  
@@ -5810,7 +5890,7 @@ index 4efaa63..47d0500 100644
      /// The paper every stroke takes from now on, and the background shows (see [`CanvasPaper`]);
      /// none: none, every stroke laid as it would be without one. A tile not `TEXTURE_SIZE` square
      /// is none.
-@@ -8156,6 +8214,11 @@ impl Canvas {
+@@ -8156,6 +8216,11 @@ impl Canvas {
      /// Undoing a structural step puts the earlier document into `doc`.
      pub fn render(&mut self, gpu: &Gpu, doc: &mut Document, target: Option<Target<'_>>) {
          let shown = target.is_some();
@@ -5822,7 +5902,7 @@ index 4efaa63..47d0500 100644
          (self.render_laid, self.render_sent) = ((0, 0), 0);
          let pieces = self.pieces_sent;
          // the work held back from a render goes on in renders of its own after it, one after
-@@ -11915,14 +11978,53 @@ impl Canvas {
+@@ -11915,14 +11980,53 @@ impl Canvas {
          if doc.animation.is_some() {
              return None;
          }
@@ -5877,7 +5957,7 @@ index 4efaa63..47d0500 100644
              match doc.group_of(top) {
                  Some(g) => top = g,
                  None => break,
-@@ -11944,14 +12046,6 @@ impl Canvas {
+@@ -11944,14 +12048,6 @@ impl Canvas {
          let live: HashSet<LayerId> = tops.get(start..end)?.iter().flat_map(|t| item_layers(doc, *t)).collect();
          // what is being worked on (a stroke, a smudge, a transform or adjustment, a held edit)
          // must be among them
@@ -5892,7 +5972,7 @@ index 4efaa63..47d0500 100644
          if worked.into_iter().any(|id| !live.contains(&id)) {
              return None;
          }
-@@ -11971,7 +12065,7 @@ impl Canvas {
+@@ -11971,7 +12067,7 @@ impl Canvas {
          let device = &gpu.device;
          let live = self.live_items(doc).filter(|_| self.cache_composites);
          // nothing below or above what is worked on: no picture of it would save any compositing
@@ -5901,7 +5981,7 @@ index 4efaa63..47d0500 100644
          if alone {
              self.remake = None;
          }
-@@ -12630,14 +12724,26 @@ impl Canvas {
+@@ -12630,14 +12726,26 @@ impl Canvas {
                  // is, though it has no paint
                  let filters =
                      item_layers(doc, item).iter().any(|id| doc.layer(*id).is_some_and(|l| l.filter.is_some()));
@@ -5930,7 +6010,7 @@ index 4efaa63..47d0500 100644
                  // brought back now (the slow part, so the time taken counts), the staged pixels sent
                  // on now and then so they don't pile up
                  staged += more.len();
-@@ -12763,6 +12869,14 @@ impl Canvas {
+@@ -12763,6 +12871,14 @@ impl Canvas {
          self.invalidate();
      }
  
@@ -5945,7 +6025,45 @@ index 4efaa63..47d0500 100644
      /// The most uniform slots `op` takes in a render (among `ops`, the render's work): a liquify
      /// drag's stamps one each, a transform one for each layer it moves (those the same render adds
      /// too), a filter one for each halving of a wide blur and its passes; the rest one or none.
-@@ -13042,6 +13156,41 @@ impl Canvas {
+@@ -12937,6 +13053,19 @@ impl Canvas {
+                         self.composite_items(gpu, doc, encoder, uniforms, rect, &members, false, stack, current);
+                         continue;
+                     }
++                    if layer.section_blend==Some(*b"pass") && layer.blend==BlendMode::Normal && layer.opacity<1. && look.tint[3]==0. {
++                        if let Some((textures,views))=self.groups.get(doc.depth(id)){
++                            // Draw the children against the actual backdrop. Interpolate once at
++                            // the boundary so child Multiply/Screen interactions pass through.
++                            let src=if *current==0 {stack.first.0}else{stack.second().0};
++                            gpu.copy_texture_to_texture(encoder,copy_at(src,rect.x0,rect.y0),copy_at(&textures[0],rect.x0,rect.y0),extent(rect.width(),rect.height()));
++                            let members=doc.members(Some(id));
++                            self.composite_items(gpu,doc,encoder,uniforms,rect,&members,false,stack,current);
++                            let mix=LayerUniform{grain:-10,opacity:layer.opacity*look.opacity,..Default::default()};
++                            self.draw_onto(gpu,encoder,uniforms,rect,&views[0],None,&self.stroke_view,mix,BlendMode::Multiply,stack,current);
++                        }
++                        continue;
++                    }
+                     let Some(view) = self.composite_group(gpu, doc, encoder, uniforms, rect, id) else { continue };
+                     let uniform = LayerUniform {
+                         opacity: layer.opacity.clamp(0.0, 1.0) * look.opacity,
+@@ -13027,21 +13156,56 @@ impl Canvas {
+         }
+         let view = if at == 0 { view } else { inner.second().1 };
+         let uniform = LayerUniform { opacity, blend: base.blend.id(), tint: look.tint, ..Default::default() };
+-        self.draw_onto(
++        self.draw_styled(
+             gpu,
+             encoder,
+             uniforms,
+             rect,
+-            view,
++            base, view,
+             None,
+             &self.stroke_view,
+-            uniform,
++            uniform, None,
+             base.blend,
+             stack,
+             current,
          );
      }
  
@@ -5980,19 +6098,16 @@ index 4efaa63..47d0500 100644
 +        let uniform = LayerUniform { opacity: base.opacity.clamp(0.0,1.0), blend: base.blend.id(), ..Default::default() };
 +        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("finish paged clip") });
 +        let mut uniforms = UniformData::default();
-+        self.draw_onto(gpu,&mut encoder,&mut uniforms,rect,view,None,&self.stroke_view,uniform,base.blend,&stack,destination);
++        self.draw_styled(gpu,&mut encoder,&mut uniforms,rect,base,view,None,&self.stroke_view,uniform,None,base.blend,&stack,destination);
 +        self.send_now(gpu,&mut encoder,&mut uniforms);
 +    }
 +
      /// One paint layer (through its mask, with the stroke being drawn on it or its mask) onto a
      /// stack whose result is in its first texture (`current` 0) or its second (1). `role`: in a
      /// clipping group, its base (CLIP_BASE: at full, the group taking its opacity and mode) or a
-@@ -13087,8 +13236,13 @@ impl Canvas {
-         let fill = self
-             .fill_preview
+@@ -13089,6 +13253,11 @@ impl Canvas {
              .filter(|f| stroke.is_none() && self.selection.is_some() && (f.layer == layer.id || Some(f.layer) == mask));
--        let uniform = LayerUniform {
-+        let mut uniform = LayerUniform {
+         let uniform = LayerUniform {
              opacity: opacity * look.opacity,
 +            color_overlay: (if self.showing_overlay_preview { self.picker_overlay(layer) } else { layer.color_overlay.as_ref() })
 +                .filter(|s| s.enabled).map_or([0.;4], |s| {
@@ -6002,19 +6117,54 @@ index 4efaa63..47d0500 100644
              tint: look.tint,
              stroke_mode: match stroke.map(|s| s.style.tool) {
                  None => STROKE_NONE,
-@@ -13114,7 +13268,35 @@ impl Canvas {
+@@ -13114,19 +13283,56 @@ impl Canvas {
          .with_dual(stroke.as_ref())
          .with_fill(fill, mask);
          let mask_view = mask_view.unwrap_or(&self.stroke_view);
 -        self.draw_onto(
+-            gpu,
+-            encoder,
+-            uniforms,
+-            rect,
+-            &gpu_layer.view,
+-            Some((clip_view, clip_mask_view.unwrap_or(&self.stroke_view))),
+-            mask_view,
+-            uniform,
+-            blend,
+-            stack,
+-            current,
+-        );
 +        let style = if self.showing_overlay_preview { self.picker_overlay(layer) } else { layer.color_overlay.as_ref() };
 +        let printing = style.filter(|s| s.enabled && s.percent > 0. && s.percent < 100.)
 +            .and_then(|s| self.print_proof.as_ref()?.appearance(layer.id, s));
++        self.draw_styled(gpu,encoder,uniforms,rect,layer,&gpu_layer.view,
++            Some((clip_view,clip_mask_view.unwrap_or(&self.stroke_view))),mask_view,uniform,printing,blend,stack,current);
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    fn draw_styled(&self,gpu:&Gpu,encoder:&mut wgpu::CommandEncoder,uniforms:&mut UniformData,rect:IRect,
++        layer:&Layer,view:&wgpu::TextureView,clipping:Option<(&wgpu::TextureView,&wgpu::TextureView)>,
++        mask_view:&wgpu::TextureView,mut uniform:LayerUniform,printing:Option<print_overlay::Appearance<'_>>,
++        blend:BlendMode,stack:&Stack<'_>,current:&mut usize){
++        // A clipped run builds its base from the original silhouette; its styles are
++        // applied once after the clipped contents have been composed.
++        if uniform.clipped==CLIP_BASE {
++            self.draw_onto_with_print(gpu,encoder,uniforms,rect,view,clipping,mask_view,uniform,printing,blend,stack,current);
++            return;
++        }
 +        let stroke_fx=layer.edges.stroke.as_ref().filter(|s|s.color.enabled && s.size>0. && s.color.percent>0.);
 +        let glow_fx=layer.edges.glow.as_ref().filter(|s|s.color.enabled && s.size>0. && s.color.percent>0.);
 +        let radius=stroke_fx.into_iter().chain(glow_fx).map(|s|s.size).fold(0.,f64::max);
-+        let edge=(radius>0.).then(||self.edges_cache.get(self,gpu,encoder,layer.id,radius)).flatten();
-+        let clipping=Some((clip_view,clip_mask_view.unwrap_or(&self.stroke_view)));
++        let edge=(radius>0.).then(||self.edges_cache.get(self,gpu,encoder,layer.id,radius,view)).flatten();
++        let total_opacity=uniform.opacity;
++        let original=if edge.is_some() && total_opacity<1. {
++            // Interpolate the fully composed result with its original backdrop once.
++            // This preserves the relative density of overlapping stroke/glow/colour.
++            let (scratch,view)=self.edge_backdrop.get(gpu);
++            let src=if *current==0 {stack.first.0}else{stack.second().0};
++            gpu.copy_texture_to_texture(encoder,copy_at(src,rect.x0,rect.y0),copy_at(scratch,rect.x0,rect.y0),extent(rect.width(),rect.height()));
++            uniform.opacity=1.;Some(view)
++        }else{None};
 +        let draw_edge=|encoder:&mut wgpu::CommandEncoder,uniforms:&mut UniformData,current:&mut usize,
 +                      fx:&procraft_engine::document::EdgeEffect,mode:i32,role:u32|{
 +            let Some(field)=&edge else{return};
@@ -6025,36 +6175,19 @@ index 4efaa63..47d0500 100644
 +                print_origin:[field.origin[0],field.origin[1],field.scale,mode],..Default::default()};
 +            self.draw_onto(gpu,encoder,uniforms,rect,&field.view,clipping,mask_view,u,fx.blend,stack,current);
 +        };
-+        let mut edge_role=uniform.clipped;
-+        if let Some(fx)=glow_fx.filter(|_|edge.is_some()){
-+            draw_edge(encoder,uniforms,current,fx,1,edge_role);
-+            if edge_role==CLIP_BASE {edge_role=CLIP_NONE;}
-+        }
-+        if let Some(fx)=stroke_fx.filter(|s|s.position==0 && edge.is_some()){
-+            draw_edge(encoder,uniforms,current,fx,2,edge_role);
-+            if edge_role==CLIP_BASE {edge_role=CLIP_NONE;}
-+        }
-+        uniform.clipped=edge_role;
-+        self.draw_onto_with_print(
-             gpu,
-             encoder,
-             uniforms,
-@@ -13123,10 +13305,11 @@ impl Canvas {
-             Some((clip_view, clip_mask_view.unwrap_or(&self.stroke_view))),
-             mask_view,
-             uniform,
--            blend,
--            stack,
--            current,
-+            printing, blend, stack, current,
-         );
-+        if let Some(fx)=stroke_fx.filter(|s|s.position!=0) {
-+            draw_edge(encoder,uniforms,current,fx,2,if edge_role==CLIP_BASE {CLIP_NONE}else{edge_role});
++        let role=uniform.clipped;
++        if let Some(fx)=glow_fx {draw_edge(encoder,uniforms,current,fx,1,role);}
++        if let Some(fx)=stroke_fx.filter(|s|s.position==0){draw_edge(encoder,uniforms,current,fx,2,role);}
++        self.draw_onto_with_print(gpu,encoder,uniforms,rect,view,clipping,mask_view,uniform,printing,blend,stack,current);
++        if let Some(fx)=stroke_fx.filter(|s|s.position!=0){draw_edge(encoder,uniforms,current,fx,2,role);}
++        if let Some(original)=original {
++            let mix=LayerUniform{grain:-10,opacity:total_opacity,..Default::default()};
++            self.draw_onto(gpu,encoder,uniforms,rect,original,None,&self.stroke_view,mix,BlendMode::Multiply,stack,current);
 +        }
      }
  
      /// `view` (a layer or a group's result) drawn onto a stack: "over" for normal (atop for a
-@@ -13147,6 +13330,32 @@ impl Canvas {
+@@ -13147,6 +13353,32 @@ impl Canvas {
          stack: &Stack<'_>,
          current: &mut usize,
      ) {
@@ -6087,7 +6220,7 @@ index 4efaa63..47d0500 100644
          let offset = uniforms.push(&uniform);
          // the base clipped to and its mask
          let (clip, clip_mask) = clip.unwrap_or((&self.stroke_view, &self.stroke_view));
-@@ -13163,12 +13372,15 @@ impl Canvas {
+@@ -13163,12 +13395,15 @@ impl Canvas {
              scissor(&mut pass, rect);
              pass.set_pipeline(match uniform.clipped {
                  // nothing below read (the backdrop bound is any)
@@ -6106,7 +6239,7 @@ index 4efaa63..47d0500 100644
              pass.draw(0..3, 0..1);
          } else {
              let second = stack.second().1;
-@@ -13176,9 +13388,12 @@ impl Canvas {
+@@ -13176,9 +13411,12 @@ impl Canvas {
              let bind = self.quad_masked(gpu, [view, stroke, clip, backdrop], mask, clip_mask);
              let mut pass = render_pass(encoder, "blend", target, wgpu::LoadOp::Load);
              scissor(&mut pass, rect);
@@ -6120,7 +6253,7 @@ index 4efaa63..47d0500 100644
              pass.draw(0..3, 0..1);
              *current = 1 - *current;
          }
-@@ -14722,6 +14937,7 @@ impl Canvas {
+@@ -14722,6 +14960,7 @@ impl Canvas {
          all.extend(self.tip_backup.as_ref());
          all.extend(self.second_tip_backup.as_ref());
          all.extend(self.fragments.textures());
@@ -6128,7 +6261,7 @@ index 4efaa63..47d0500 100644
          all.extend(self.composite_second.made());
          all.extend(self.trace.as_ref().map(|t| &t.texture));
          all.extend(self.scratch.made());
-@@ -14917,6 +15133,7 @@ impl Pipelines {
+@@ -14917,6 +15156,7 @@ impl Pipelines {
          };
          let stamp_layout = layout("stamp", &[Some(&uniform_layout), Some(&brush_layout)]);
          let composite_layout = layout("composite", &[Some(&quad_layout), Some(&uniform_layout)]);
@@ -6136,7 +6269,7 @@ index 4efaa63..47d0500 100644
          let display_pipeline_layout = layout("display", &[Some(&sampled_layout), Some(&uniform_layout)]);
          let lut_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
              label: Some("colour table"),
-@@ -15388,6 +15605,8 @@ impl Pipelines {
+@@ -15388,6 +15628,8 @@ impl Pipelines {
              )
          };
          Pipelines {
@@ -6145,7 +6278,7 @@ index 4efaa63..47d0500 100644
              layer: full("layer", "fs_layer", Some(PREMULTIPLIED_OVER)),
              layer_atop: full("layer atop", "fs_layer", Some(ATOP)),
              blend: full("blend", "fs_blend", None),
-@@ -16195,6 +16414,47 @@ pub struct ReadyToPark {
+@@ -16195,6 +16437,47 @@ pub struct ReadyToPark {
  }
  
  impl ReadyToPark {
@@ -6193,18 +6326,21 @@ index 4efaa63..47d0500 100644
      /// Of a layer's pixels (premultiplied RGBA, `width` x `height`).
      pub fn of(rgba: &[u8], width: u32, height: u32) -> ReadyToPark {
          let pictures = Pictures::of(rgba, width, height);
-@@ -16616,7 +16876,7 @@ fn group_levels(doc: &Document) -> usize {
+@@ -16616,9 +16899,9 @@ fn group_levels(doc: &Document) -> usize {
  fn plain(doc: &Document, id: LayerId) -> bool {
      match doc.layer(id) {
          Some(l) if l.kind == LayerKind::Mask => true,
 -        Some(l) if l.blend != BlendMode::Normal => false,
 +        Some(l) if l.blend != BlendMode::Normal || [l.edges.stroke.as_ref(),l.edges.glow.as_ref()].into_iter().flatten().any(|s|s.color.enabled && s.blend!=BlendMode::Normal) => false,
          // a filter layer runs its filter over what is below it
-         Some(l) if l.filter.is_some() => false,
+-        Some(l) if l.filter.is_some() => false,
++        Some(l) if l.filter.is_some() || (l.section_blend==Some(*b"pass") && l.opacity<1.) => false,
          Some(l) if l.passes_through() => doc.members(Some(id)).iter().all(|m| plain(doc, *m)),
+         _ => true,
+     }
 diff --git a/crates/gpu/src/canvas/edge_field.rs b/crates/gpu/src/canvas/edge_field.rs
 new file mode 100644
-index 0000000..4d1777a
+index 0000000..0ee0d37
 --- /dev/null
 +++ b/crates/gpu/src/canvas/edge_field.rs
 @@ -0,0 +1,58 @@
@@ -6220,7 +6356,7 @@ index 0000000..4d1777a
 +pub(super) struct Field {pub view:wgpu::TextureView,pub origin:[i32;2],pub scale:i32}
 +
 +impl EdgeFields {
-+    pub fn get(&self,canvas:&Canvas,gpu:&Gpu,encoder:&mut wgpu::CommandEncoder,id:LayerId,radius:f64)->Option<Field>{
++    pub fn get(&self,canvas:&Canvas,gpu:&Gpu,encoder:&mut wgpu::CommandEncoder,id:LayerId,radius:f64,source:&wgpu::TextureView)->Option<Field>{
 +        let version=canvas.layer_version(id);
 +        let pad=((radius.ceil().clamp(1.,256.) as u32+2).next_power_of_two()) as i32;
 +        let mut cache=self.fields.lock().unwrap_or_else(PoisonError::into_inner);
@@ -6243,7 +6379,7 @@ index 0000000..4d1777a
 +        };
 +        let ping=[view(wgpu::TextureFormat::Rg32Uint),view(wgpu::TextureFormat::Rg32Uint)];
 +        let result=view(wgpu::TextureFormat::Rgba8Unorm);
-+        let source=&canvas.layers.get(&id)?.view;
++
 +        let mut dispatch=|i:usize,jump:i32,bindings:&[(u32,&wgpu::TextureView)]|{
 +            let cfg=[b.x0,b.y0,scale as i32,jump];
 +            let uniform=buffer_init(&gpu.device,"edge region",bytemuck::bytes_of(&cfg),wgpu::BufferUsages::UNIFORM);
@@ -6708,7 +6844,7 @@ index ab4a245..87b1ba7 100644
      GpuMemory, best_gpu, choose_gpu, gpu_memory, gpus_to_choose, know_gpu_memory, passed_over, prefer_gpu,
      preferred_gpu,
 diff --git a/crates/gpu/src/shaders/composite.wgsl b/crates/gpu/src/shaders/composite.wgsl
-index a10eb34..2f11eb2 100644
+index a10eb34..546f3c0 100644
 --- a/crates/gpu/src/shaders/composite.wgsl
 +++ b/crates/gpu/src/shaders/composite.wgsl
 @@ -61,6 +61,9 @@ struct LayerUniform {
@@ -6779,11 +6915,12 @@ index a10eb34..2f11eb2 100644
  // Normal layers: blended "over" by the pipeline
  @fragment
  fn fs_layer(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-@@ -368,7 +406,10 @@ fn fs_layer(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+@@ -368,7 +406,11 @@ fn fs_layer(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
  @fragment
  fn fs_blend(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
      let p = vec2<i32>(pos.xy);
 -    let c = layer_color(p);
++    if(lu.grain == -10){return mix(textureLoad(layer_tex,p,0),textureLoad(backdrop_tex,p,0),lu.opacity);}
 +    return blend_layer_color(p, layer_color(p));
 +}
 +
@@ -8816,10 +8953,10 @@ index bd6174e..ee18473 100644
      func duplicate(_ l: LayerInfo) {
 diff --git a/ios/ProCraft/LayerEffectsEditor.swift b/ios/ProCraft/LayerEffectsEditor.swift
 new file mode 100644
-index 0000000..5232dce
+index 0000000..21f74b2
 --- /dev/null
 +++ b/ios/ProCraft/LayerEffectsEditor.swift
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,138 @@
 +import SwiftUI
 +
 +private enum EffectTab: Hashable {
@@ -8876,6 +9013,14 @@ index 0000000..5232dce
 +    @State var value: EdgeSettings
 +    let onClose: () -> Void
 +    @State private var finished = false
++
++    init(model: CanvasModel, layer: UInt64, tab: EffectTab, value: EdgeSettings, onClose: @escaping () -> Void) {
++        self.model = model
++        self.layer = layer
++        self.tab = tab
++        self.onClose = onClose
++        _value = State(initialValue: value)
++    }
 +
 +    private func set(_ change: (inout EdgeSettings) -> Void, enable: Bool = true) {
 +        var next = value
@@ -8945,7 +9090,7 @@ index 0000000..5232dce
 +                }.font(.subheadline).padding(12)
 +            }
 +        }.foregroundStyle(Pc.panelTitle).onDisappear {
-+            if !finished { model.session.finishEdgeEffect(commit:false); model.refresh() }
++            if !finished { model.session.finishEdgeEffect(commit:true); model.refresh() }
 +        }
 +    }
 +}
