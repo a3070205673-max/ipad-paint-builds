@@ -7370,10 +7370,11 @@ index 0000000..13e8061
 +}
 diff --git a/ios/ProCraft/OverlayPickerLayout.swift b/ios/ProCraft/OverlayPickerLayout.swift
 new file mode 100644
-index 0000000..2609bf3
+index 0000000..58d6b90
 --- /dev/null
 +++ b/ios/ProCraft/OverlayPickerLayout.swift
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,45 @@
++import CoreGraphics
 +import Foundation
 +
 +enum OverlayPickerLayout {
@@ -7409,9 +7410,13 @@ index 0000000..2609bf3
 +
 +    static func rgb(_ inks: [Double]) -> UInt32? {
 +        guard inks.count == 4, inks.allSatisfy({ (0...100).contains($0) }) else { return nil }
-+        return inks.prefix(3).reduce(UInt32(0)) {
-+            ($0 << 8) | UInt32(((1 - $1 / 100) * (1 - inks[3] / 100) * 255).rounded())
++        let light = (1.0 - inks[3] / 100.0) * 255.0
++        var result: UInt32 = 0
++        for ink in inks.prefix(3) {
++            let channel = UInt32(((1.0 - ink / 100.0) * light).rounded())
++            result = (result << 8) | channel
 +        }
++        return result
 +    }
 +}
 diff --git a/ios/ProCraft/PanelLayoutModel.swift b/ios/ProCraft/PanelLayoutModel.swift
@@ -8069,10 +8074,11 @@ index 0000000..e180db3
 +}
 diff --git a/ios/tests/OverlayPickerTests.swift b/ios/tests/OverlayPickerTests.swift
 new file mode 100644
-index 0000000..9a34145
+index 0000000..f12ab90
 --- /dev/null
 +++ b/ios/tests/OverlayPickerTests.swift
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,37 @@
++import CoreGraphics
 +import Foundation
 +
 +@main
