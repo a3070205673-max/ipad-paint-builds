@@ -5624,7 +5624,7 @@ index 68a4edb..f76dc2d 100644
              }
          }
 diff --git a/ios/ProCraft/CanvasScreen.swift b/ios/ProCraft/CanvasScreen.swift
-index d81d75c..de8b511 100644
+index d81d75c..226a9f1 100644
 --- a/ios/ProCraft/CanvasScreen.swift
 +++ b/ios/ProCraft/CanvasScreen.swift
 @@ -91,6 +91,7 @@ struct CanvasScreen: View {
@@ -5649,7 +5649,7 @@ index d81d75c..de8b511 100644
                          ),
                          initial: true
                      ) { _, room in model.layoutRoom(room) }
-@@ -444,6 +446,40 @@ struct CanvasScreen: View {
+@@ -444,6 +446,41 @@ struct CanvasScreen: View {
              .sized(screen)
          }
          .ignoresSafeArea()
@@ -5679,6 +5679,7 @@ index d81d75c..de8b511 100644
 +            }
 +        }
 +        .accessibilityHidden(model.layerRename != nil)
++        .allowsHitTesting(model.layerRename == nil)
 +        .overlay {
 +            if let target = model.layerRename {
 +                LayerRenameDialog(original: target.name, cancel: { model.layerRename = nil }) { name in
@@ -5690,7 +5691,7 @@ index d81d75c..de8b511 100644
          // a video's frames come in too, but not on a model, where a picture is placed on the surface
          .filePicker(isPresented: asked(.file), types: model.scene.open ? [UTType.image] : [UTType.image, UTType.movie]) { urls in
              if let url = urls.first {
-@@ -612,14 +648,14 @@ private struct PanelHost: View {
+@@ -612,14 +649,14 @@ private struct PanelHost: View {
      /// where it always is. None from a half where it always is.
      private func moved(_ left: Bool, _ index: Int, _ width: CGFloat, nudge: CGFloat = 0) -> BarHang? {
          let half: LayoutBar = left ? .topLeft : .topRight
@@ -5707,7 +5708,7 @@ index d81d75c..de8b511 100644
              gap: Float(Pc.popoverGap), arrowHeight: Float(Pc.arrowHeight * k)
          )
      }
-@@ -773,6 +809,7 @@ final class CanvasViewController: UIViewController, UIPencilInteractionDelegate
+@@ -773,6 +810,7 @@ final class CanvasViewController: UIViewController, UIPencilInteractionDelegate
          leave = model.onClose
          canvas = CanvasView(session: model.session)
          super.init(nibName: nil, bundle: nil)
@@ -6546,10 +6547,10 @@ index 0000000..7f622e8
 +}
 diff --git a/ios/ProCraft/LayerRenameDialog.swift b/ios/ProCraft/LayerRenameDialog.swift
 new file mode 100644
-index 0000000..d120995
+index 0000000..dda6c17
 --- /dev/null
 +++ b/ios/ProCraft/LayerRenameDialog.swift
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,134 @@
 +import SwiftUI
 +import UIKit
 +
@@ -6616,7 +6617,6 @@ index 0000000..d120995
 +            .shadow(color: .black.opacity(0.25), radius: 12, y: 3)
 +            .padding(.horizontal, 12)
 +            .accessibilityElement(children: .contain)
-+            .accessibilityAddTraits(.isModal)
 +        }
 +        .environment(\.colorScheme, Look.shared.light ? .light : .dark)
 +    }
@@ -8401,10 +8401,10 @@ index 0000000..96d1202
 +}
 diff --git a/ios/tests/RenameDialog/Host.swift b/ios/tests/RenameDialog/Host.swift
 new file mode 100644
-index 0000000..2c511ff
+index 0000000..30d494c
 --- /dev/null
 +++ b/ios/tests/RenameDialog/Host.swift
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,42 @@
 +import SwiftUI
 +
 +// Only the app theme is substituted. Text selection, keyboard, buttons and layout
@@ -8427,11 +8427,16 @@ index 0000000..2c511ff
 +    var body: some View {
 +        VStack {
 +            Text(verbatim: name).accessibilityIdentifier("saved-layer")
-+            Button("Rename") { editing = true }
++            Text("Rename").frame(width: 144, height: 48)
++                .contentShape(Rectangle())
++                .onTapGesture(count: 2) { editing = true }
++                .accessibilityIdentifier("layer-name")
 +        }
-+        .frame(maxWidth: .infinity, maxHeight: .infinity)
++        .padding(30)
++        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
 +        .ignoresSafeArea()
 +        .accessibilityHidden(editing)
++        .allowsHitTesting(!editing)
 +        .overlay {
 +            if editing {
 +                LayerRenameDialog(original: name, cancel: { editing = false }) {
@@ -8444,10 +8449,10 @@ index 0000000..2c511ff
 +}
 diff --git a/ios/tests/RenameDialog/Tests.swift b/ios/tests/RenameDialog/Tests.swift
 new file mode 100644
-index 0000000..36ca099
+index 0000000..970c9e1
 --- /dev/null
 +++ b/ios/tests/RenameDialog/Tests.swift
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,41 @@
 +import XCTest
 +
 +final class RenameDialogUITests: XCTestCase {
@@ -8463,8 +8468,10 @@ index 0000000..36ca099
 +            XCTAssertFalse(field.exists, app.debugDescription)
 +        }
 +        let open = {
-+            app.buttons["Rename"].tap()
-+            XCTAssertTrue(field.waitForExistence(timeout: 8))
++            let name = app.staticTexts["layer-name"]
++            XCTAssertTrue(name.waitForExistence(timeout: 8), app.debugDescription)
++            name.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).doubleTap()
++            XCTAssertTrue(field.waitForExistence(timeout: 8), app.debugDescription)
 +            XCTAssertTrue(keyboard.waitForExistence(timeout: 8))
 +            XCTAssertLessThan(field.frame.maxY, keyboard.frame.minY)
 +        }

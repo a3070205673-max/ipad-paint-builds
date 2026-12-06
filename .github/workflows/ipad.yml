@@ -234,7 +234,13 @@ jobs:
           device=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for r,ds in json.load(sys.stdin)["devices"].items() if ".iOS-" in r for d in ds if d["name"].startswith("iPad")))')
           defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false
           xcrun simctl bootstatus "$device" -b
-          xcodebuild test -project RenameDialogTest.xcodeproj -scheme DialogHost -destination "platform=iOS Simulator,id=$device" -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO
+          xcodebuild test -project RenameDialogTest.xcodeproj -scheme DialogHost -destination "platform=iOS Simulator,id=$device" -parallel-testing-enabled NO -resultBundlePath "$RUNNER_TEMP/rename.xcresult" CODE_SIGNING_ALLOWED=NO
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: failure()
+        with:
+          name: Rename-keyboard-diagnostics
+          path: ${{ runner.temp }}/rename.xcresult
+          retention-days: 3
 
   procraft:
     if: inputs.app == 'ProCraft' || inputs.app == 'both'
