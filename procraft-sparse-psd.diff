@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 72087c9..27779f3 100644
+index 72087c9..8cf2332 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -2068,6 +2068,29 @@ version = "1.5.1"
@@ -32,7 +32,15 @@ index 72087c9..27779f3 100644
  [[package]]
  name = "leb128fmt"
  version = "0.1.0"
-@@ -3171,6 +3194,7 @@ dependencies = [
+@@ -3099,6 +3122,7 @@ version = "0.0.1"
+ dependencies = [
+  "android_logger",
+  "cosmic-text",
++ "crc32fast",
+  "dhat",
+  "image",
+  "jni-sys 0.3.1",
+@@ -3171,6 +3195,7 @@ dependencies = [
  name = "procraft-engine"
  version = "0.0.1"
  dependencies = [
@@ -41,10 +49,10 @@ index 72087c9..27779f3 100644
   "serde",
   "serde_json",
 diff --git a/crates/core/Cargo.toml b/crates/core/Cargo.toml
-index b09833b..f279c04 100644
+index b09833b..4ab912c 100644
 --- a/crates/core/Cargo.toml
 +++ b/crates/core/Cargo.toml
-@@ -26,7 +26,8 @@ thiserror = { workspace = true }
+@@ -26,8 +26,10 @@ thiserror = { workspace = true }
  # waits for the GPU to say whether the window's surface took its configuration
  pollster = { workspace = true }
  serde = { workspace = true }
@@ -52,8 +60,10 @@ index b09833b..f279c04 100644
 +# Preserve Photoshop's binary64 effect percentages through the gallery's JSON save/reopen.
 +serde_json = { workspace = true, features = ["float_roundtrip"] }
  png = { workspace = true }
++crc32fast = "1"
  # what plugins hand the app to unpack (see plugin_commands.rs)
  miniz_oxide = { workspace = true }
+ # the time-lapse's frames, kept as JPEG; a model's textures, PNG or JPEG
 diff --git a/crates/core/src/bars.rs b/crates/core/src/bars.rs
 index 093fee3..b0db40f 100644
 --- a/crates/core/src/bars.rs
@@ -391,7 +401,7 @@ index 2a583da..bc302ad 100644
          }
          let fit = Fit::new(&bundle, st.doc.width(), st.doc.height());
 diff --git a/crates/core/src/layers.rs b/crates/core/src/layers.rs
-index c0d9c44..b50eff6 100644
+index c0d9c44..31f5d97 100644
 --- a/crates/core/src/layers.rs
 +++ b/crates/core/src/layers.rs
 @@ -1,12 +1,238 @@
@@ -678,7 +688,17 @@ index c0d9c44..b50eff6 100644
              let pages = d.animation.as_ref().is_some_and(|a| a.pages);
              // the frame the current layer is drawn in: its outermost group, or itself
              let mut frame = d.current();
-@@ -681,7 +913,7 @@ impl CanvasSession {
+@@ -637,6 +869,9 @@ impl CanvasSession {
+         // the onion skins follow the current frame
+         let mut guard = self.shared.lock();
+         let st = &mut *guard;
++        if ok && let (Some(canvas), Some(gpu)) = (st.canvas.as_mut(), st.gpu.as_ref()) {
++            canvas.prefer_opened_layer(gpu, id);
++        }
+         if ok
+             && st.doc.animation.is_some()
+             && let Some(c) = st.canvas.as_mut()
+@@ -681,7 +916,7 @@ impl CanvasSession {
          let before = st.doc.clone();
          let mut trial = st.doc.clone();
          let Some(pairs) = trial.duplicate_chosen() else { return false };
@@ -687,7 +707,7 @@ index c0d9c44..b50eff6 100644
              return false;
          }
          st.doc = trial;
-@@ -755,8 +987,7 @@ impl CanvasSession {
+@@ -755,8 +990,7 @@ impl CanvasSession {
  
      /// Gives paint layer `id` a mask (white: showing all of it), made current; returns its id.
      pub fn add_mask(&self, id: u64) -> Option<u64> {
@@ -697,7 +717,7 @@ index c0d9c44..b50eff6 100644
          let mut guard = self.shared.lock();
          let st = &mut *guard;
          let white = vec![255u8; st.doc.width() as usize * st.doc.height() as usize * 4];
-@@ -1408,7 +1639,7 @@ impl CanvasSession {
+@@ -1408,7 +1642,7 @@ impl CanvasSession {
                  })
                  .count()
          });
@@ -706,7 +726,7 @@ index c0d9c44..b50eff6 100644
              return None;
          }
          let (copy, pairs) = st.doc.duplicate(LayerId(id))?;
-@@ -1546,10 +1777,17 @@ impl CanvasSession {
+@@ -1546,10 +1780,17 @@ impl CanvasSession {
      /// An undoable change to the document, called `name` by undo and redo; `f` returns `Some`
      /// when it changed something (and must leave the document alone otherwise).
      pub(crate) fn change<T>(&self, name: &str, f: impl FnOnce(&mut Document) -> Option<T>) -> Option<T> {
@@ -724,7 +744,7 @@ index c0d9c44..b50eff6 100644
          let before = st.doc.clone();
          let out = f(&mut st.doc)?;
          if let Some(canvas) = st.canvas.as_mut() {
-@@ -1602,6 +1840,21 @@ impl CanvasSession {
+@@ -1602,6 +1843,21 @@ impl CanvasSession {
  }
  
  impl crate::State {
@@ -746,7 +766,7 @@ index c0d9c44..b50eff6 100644
      /// The layers an edit of what is chosen works on (a transform, Liquify): with several chosen
      /// or a group current, every paint layer chosen or in a chosen group; else the current layer.
      /// Only those that can change: unlocked, shown, and not drawn from data (`also` lets one of
-@@ -1758,7 +2011,7 @@ impl CanvasSession {
+@@ -1758,7 +2014,7 @@ impl CanvasSession {
      /// plugin: for the core's own work that makes one (a picture of a model, a selection copied to a
      /// layer, a plugin's own).
      pub(crate) fn add_layer_quietly(&self) -> u64 {
@@ -1044,9 +1064,18 @@ index 09f70d6..05c8dc9 100644
      fn a_window_against_a_side_collapses_into_it_and_gives_its_room_back() {
          let layout = laid_out(COLLAPSING);
 diff --git a/crates/core/src/lib.rs b/crates/core/src/lib.rs
-index b44e162..cfb27df 100644
+index b44e162..fe944e9 100644
 --- a/crates/core/src/lib.rs
 +++ b/crates/core/src/lib.rs
+@@ -1554,7 +1554,7 @@ impl State {
+         let Some(gpu) = self.gpu.clone() else { return };
+         let pending = std::mem::take(&mut self.pending_pixels);
+         let ids: Vec<_> = pending.iter().map(|(id, _)| *id).collect();
+-        let made = canvas_of_opened(&gpu, &self.doc, &ids, |i| pending.get(i).map(|(_, p)| p.clone()), |_, _| {});
++        let made = canvas_of_opened(&gpu, &self.doc, &ids, |i| pending.get(i).map(|(_, p)| p.clone()), || self.doc.current(), |_, _| {});
+         match made {
+             Ok((c, hashes, unread)) => {
+                 self.layers_unread(unread);
 @@ -1880,6 +1880,9 @@ pub(crate) struct Shared {
      projection: Mutex<Option<JoinHandle<()>>>,
      /// Held while the artwork is saved: one save at a time, so two never write the same files.
@@ -1057,7 +1086,86 @@ index b44e162..cfb27df 100644
      /// The artwork's edits as the last save that worked found them, [`project::NOT_SAVED`]
      /// before one (read without waiting on a save).
      pub(crate) edits_saved: std::sync::atomic::AtomicU64,
-@@ -2815,6 +2818,7 @@ impl CanvasSession {
+@@ -2360,11 +2363,15 @@ impl Shared {
+                 saved.read(id, hash);
+             }
+         };
+-        let made = canvas_of_opened(&gpu, &doc, &ids, opened, read);
++        let made = canvas_of_opened(&gpu, &doc, &ids, opened, || self.lock().doc.current(), read);
+         let mut st = self.lock();
+         if st.canvas.is_some() {
+             return Ok(());
+         }
++        let mut doc = doc;
++        doc.set_current(st.doc.current());
++        doc.clear_picks();
++        for id in st.doc.picked() { doc.toggle_pick(id); }
+         let same = st.doc == doc && st.pending_pixels.iter().map(|(id, _)| *id).eq(ids.iter().copied());
+         match made {
+             Ok((c, hashes, unread)) if same => {
+@@ -2418,6 +2425,7 @@ fn canvas_of_opened(
+     doc: &Document,
+     ids: &[procraft_engine::document::LayerId],
+     opened: impl Fn(usize) -> Option<project::Opened> + Sync,
++    priority: impl Fn() -> procraft_engine::document::LayerId + Sync,
+     mut read: impl FnMut(procraft_engine::document::LayerId, u64),
+ ) -> Result<MadeCanvas, procraft_gpu::GpuError> {
+     /// A layer read, for the GPU or (past what fits) to keep compressed.
+@@ -2443,8 +2451,23 @@ fn canvas_of_opened(
+         // none is likely to be let go (one that is is read back then)
+         let layers_bytes = ids.len() as u64 * u64::from(w) * u64::from(h) * 4;
+         let copying = budget > 0 && layers_bytes.saturating_mul(2) >= budget;
+-        let decode = |i: usize| {
++        let paged = first_resident > 0 && ids.len() > 24 && u64::from(w) * u64::from(h) >= 4_000_000;
++        let indices: HashMap<_,_> = ids.iter().enumerate().map(|(i,id)| (*id,i)).collect();
++        let waiting = parking_lot::Mutex::new((0..ids.len()).collect::<std::collections::BTreeSet<_>>());
++        let decode = |slot: usize| {
++            let i = if paged {
++                let selected = priority();
++                let mut waiting = waiting.lock();
++                match indices.get(&selected).copied().filter(|i| waiting.remove(i)) {
++                    Some(i) => i,
++                    None => waiting.pop_first().expect("one entry per reader slot"),
++                }
++            } else { slot };
++            let result =
+             opened(i).map(|layer| {
++                if paged && let project::Opened::File(path) = &layer {
++                    return project::open_parked(path,w,h).map(|(ready,hash)| (Read::Park(ready),hash));
++                }
+                 layer.pixels(w, h).map(|px| {
+                     let hash = project::pixels_hash(&px);
+                     if i >= first_resident {
+@@ -2458,7 +2481,8 @@ fn canvas_of_opened(
+                         (Read::Park(procraft_gpu::ReadyToPark::of(&px, w, h)), hash)
+                     }
+                 })
+-            })
++            });
++            (i,result)
+         };
+         // the canvas made as the first layer comes (its textures take a while, and the next
+         // layers are read meanwhile)
+@@ -2466,7 +2490,7 @@ fn canvas_of_opened(
+         let mut failed = None;
+         let mut hashes = HashMap::new();
+         let mut unread = Vec::new();
+-        project::read_in_order(ids.len(), layers_at_once(budget, w, h), decode, |i, layer| {
++        project::read_in_order(ids.len(), layers_at_once(budget, w, h), decode, |_, (i, layer)| {
+             let Some(id) = ids.get(i) else { return true };
+             if canvas.is_none() {
+                 match Canvas::unfilled(gpu, doc) {
+@@ -2523,6 +2547,9 @@ fn canvas_of_opened(
+             }
+         };
+         c.fill_rest(gpu, doc);
++        if paged {
++            c.prefer_opened_layer(gpu, priority());
++        }
+         // as read: not changed
+         c.take_changed();
+         // the buffers the layers went up through let go (two layers' worth, kept to be quicker)
+@@ -2815,6 +2842,7 @@ impl CanvasSession {
                  thread: Mutex::new(None),
                  projection: Mutex::new(None),
                  saving: Mutex::new(project::Saved::default()),
@@ -1065,6 +1173,21 @@ index b44e162..cfb27df 100644
                  edits_saved: std::sync::atomic::AtomicU64::new(project::NOT_SAVED),
                  export_progress: std::sync::atomic::AtomicU32::new(0),
                  exports: export_run::Exports::default(),
+@@ -3716,6 +3744,14 @@ impl CanvasSession {
+         self.shared.lock().canvas.is_some()
+     }
+ 
++    /// Keep the saved gallery picture on screen until a complete live frame can replace it.
++    /// Poll without waiting on a render or blocking the layer panel.
++    pub fn opening_frame_ready(&self) -> bool {
++        self.shared.state.try_lock().is_some_and(|st| {
++            st.error.is_some() || st.canvas_failed || (st.frames > 0 && st.canvas.as_ref().is_some_and(|c| !c.busy()))
++        })
++    }
++
+     /// The frosted panels open over the canvas, five numbers each (left, top, right, bottom and
+     /// corner radius, window pixels): what is behind them is drawn blurred.
+     pub fn set_backdrops(&self, regions: Vec<f32>) {
 diff --git a/crates/core/src/plugin_layers.rs b/crates/core/src/plugin_layers.rs
 index 0fd0e13..371380b 100644
 --- a/crates/core/src/plugin_layers.rs
@@ -1085,7 +1208,7 @@ index 0fd0e13..371380b 100644
              .unwrap_or(0);
          if id != 0 {
 diff --git a/crates/core/src/project.rs b/crates/core/src/project.rs
-index 1e26bae..b44ec8d 100644
+index 1e26bae..a8b3674 100644
 --- a/crates/core/src/project.rs
 +++ b/crates/core/src/project.rs
 @@ -19,6 +19,8 @@ use procraft_engine::document::{BlendMode, Document, LayerId, LayerKind};
@@ -1097,7 +1220,62 @@ index 1e26bae..b44ec8d 100644
  
  /// The gallery thumbnail's longest side, pixels.
  pub const THUMBNAIL_SIDE: u32 = 512;
-@@ -3226,6 +3228,8 @@ pub fn import_pages(
+@@ -2839,6 +2841,54 @@ pub(crate) enum Opened {
+     Png(Vec<u8>),
+ }
+ 
++/// A disposable acceleration file, paired with the exact authoritative PNG it was generated
++/// from. Changes, corruption or eviction always fall back to the normal gallery layer.
++fn parked_cache_path(layer: &Path) -> Option<PathBuf> {
++    let gallery = layer.parent()?.parent()?;
++    Some(gallery.join(".park-v1").join(layer.file_name()?))
++}
++
++fn read_parked_cache(path: &Path, png: &[u8], w: u32, h: u32) -> Option<(procraft_gpu::ReadyToPark, u64)> {
++    let cache = parked_cache_path(path)?;
++    let size = fs::metadata(&cache).ok()?.len();
++    let limit = (w as u64 * h as u64 * 5).saturating_add(png.len() as u64 + 512 * 1024);
++    if size > limit { return None; }
++    let bytes = fs::read(cache).ok()?;
++    let (checksum, body) = bytes.split_at_checked(4)?;
++    if crc32fast::hash(body) != u32::from_le_bytes(checksum.try_into().ok()?) { return None; }
++    let (header, body) = body.split_at_checked(24)?;
++    if &header[..4] != b"PRK1" || header[4..8] != w.to_le_bytes() || header[8..12] != h.to_le_bytes()
++        || header[12..16] != u32::try_from(png.len()).ok()?.to_le_bytes() { return None; }
++    let (source, packed) = body.split_at_checked(png.len())?;
++    if source != png { return None; }
++    Some((procraft_gpu::ReadyToPark::unpack(packed, w, h)?, u64::from_le_bytes(header[16..].try_into().ok()?)))
++}
++
++fn keep_parked_cache(path: &Path, png: &[u8], w: u32, h: u32, ready: &procraft_gpu::ReadyToPark, hash: u64) {
++    let Some(cache) = parked_cache_path(path) else { return };
++    let Ok(len) = u32::try_from(png.len()) else { return };
++    if cache.parent().is_none_or(|p| fs::create_dir_all(p).is_err()) { return; }
++    let mut bytes = vec![0; 4];
++    bytes.extend_from_slice(b"PRK1");
++    for n in [w,h,len] { bytes.extend_from_slice(&n.to_le_bytes()); }
++    bytes.extend_from_slice(&hash.to_le_bytes());
++    bytes.extend_from_slice(png);
++    ready.pack_into(&mut bytes);
++    let crc = crc32fast::hash(&bytes[4..]);
++    bytes[..4].copy_from_slice(&crc.to_le_bytes());
++    let _ = write_atomically(&cache, |tmp| fs::write(tmp, bytes).map_err(|e| file_error(crate::message!("saving"), e)));
++}
++
++pub(crate) fn open_parked(path: &Path, w: u32, h: u32) -> Result<(procraft_gpu::ReadyToPark,u64),MobileError> {
++    let png = fs::read(path).map_err(|e| file_error(crate::message!("opening a layer"), e))?;
++    if let Some(ready) = read_parked_cache(path, &png, w, h) { return Ok(ready); }
++    let pixels = decode_png_into(std::io::Cursor::new(&png), w, h, true)?;
++    let hash = pixels_hash(&pixels);
++    let ready = procraft_gpu::ReadyToPark::of(&pixels, w, h);
++    keep_parked_cache(path, &png, w, h, &ready, hash);
++    Ok((ready,hash))
++}
++
+ impl Opened {
+     /// The pixels, `width` × `height`: a layer's file of another size (one a crop's save left as
+     /// it was) comes in from its top left corner, cut or with clear pixels to fill, rather than
+@@ -3226,6 +3276,8 @@ pub fn import_pages(
              assisted: false,
              plugin: None,
              filter: None,
@@ -1106,7 +1284,7 @@ index 1e26bae..b44ec8d 100644
              marks: Default::default(),
          });
      }
-@@ -3332,14 +3336,25 @@ const PACKAGE_PREVIEW: &str = "QuickLook/Thumbnail.png";
+@@ -3332,14 +3384,25 @@ const PACKAGE_PREVIEW: &str = "QuickLook/Thumbnail.png";
  #[uniffi::export]
  pub fn import_psd(path: String, dir: String, name: String) -> PsdOutcome {
      use procraft_engine::psd::{self, FileSource, PsdError};
@@ -1134,7 +1312,7 @@ index 1e26bae..b44ec8d 100644
          Ok(a) => a,
          Err(PsdError::TooManyLayers(most)) => {
              return PsdOutcome::TooManyLayers { most: u32::try_from(most).unwrap_or(u32::MAX) };
-@@ -3361,7 +3376,6 @@ pub fn import_psd(path: String, dir: String, name: String) -> PsdOutcome {
+@@ -3361,7 +3424,6 @@ pub fn import_psd(path: String, dir: String, name: String) -> PsdOutcome {
          art.document.layers().len()
      );
      // the folder isn't an artwork until it is whole (taken away if the app stops meanwhile)
@@ -1142,7 +1320,40 @@ index 1e26bae..b44ec8d 100644
      match write_psd_artwork(&art, Path::new(&dir), name) {
          Ok(()) => {
              importing.done();
-@@ -3410,6 +3424,7 @@ fn write_psd_artwork<S: procraft_engine::psd::Source + ?Sized>(
+@@ -3386,10 +3448,21 @@ fn write_psd_artwork<S: procraft_engine::psd::Source + ?Sized>(
+     let (w, h) = (art.document.width(), art.document.height());
+     fs::create_dir_all(dir.join("layers")).map_err(|e| file_error(crate::message!("making the folder"), e))?;
+     let ids = art.layers_with_pixels();
++    // Publish the entire composition as soon as it is available to the import sheet.
++    if let Some((tw, th, thumb)) = art.thumbnail(THUMBNAIL_SIDE)
++        && let Err(e) = write_atomically(&dir.join("thumbnail.png"), |p| write_png(p, tw, th, &thumb, &[]))
++    {
++        log::error!("an imported PSD's thumbnail: {e}");
++    }
+     let each = w as usize * h as usize * 4 * 3;
+     let written = procraft_engine::par::side_by_side_within(&ids, each, |&id| -> Result<bool, MobileError> {
+         let Some(rgba) = art.pixels(id) else { return Ok(false) };
+-        write_atomically(&layer_path(dir, id), |p| write_layer_file(p, w, h, &rgba))?;
++        let path = layer_path(dir, id);
++        write_atomically(&path, |p| write_layer_file(p, w, h, &rgba))?;
++        if ids.len() > 24 && u64::from(w) * u64::from(h) >= 4_000_000 && let Ok(png) = fs::read(&path) {
++            let ready = procraft_gpu::ReadyToPark::of(&rgba, w, h);
++            keep_parked_cache(&path, &png, w, h, &ready, pixels_hash(&rgba));
++        }
+         Ok(true)
+     });
+     let mut files = Vec::with_capacity(ids.len());
+@@ -3400,16 +3473,10 @@ fn write_psd_artwork<S: procraft_engine::psd::Source + ?Sized>(
+             Err(e) => return Err(e),
+         }
+     }
+-    // the gallery's thumbnail until it is opened: the flattened picture on the white of a new
+-    // canvas, made small as it is read
+-    if let Some((tw, th, thumb)) = art.thumbnail(THUMBNAIL_SIDE)
+-        && let Err(e) = write_atomically(&dir.join("thumbnail.png"), |p| write_png(p, tw, th, &thumb, &[]))
+-    {
+-        log::error!("an imported PSD's thumbnail: {e}");
+-    }
      // the document last, its layers the files just written
      let name = if name.trim().is_empty() { "Untitled Artwork".to_owned() } else { name };
      let session = CanvasSession::with_document(art.document.clone(), name, Vec::new());
@@ -1150,6 +1361,42 @@ index 1e26bae..b44ec8d 100644
      session.shared.lock().pending_pixels = files;
      session.save(dir.to_string_lossy().into_owned())
  }
+@@ -3477,6 +3544,35 @@ fn thumbnail_row(rgba: &[u8], width: u32, height: u32, tw: u32, th: u32, ty: u32
+ mod signature_tests {
+     use super::*;
+ 
++    #[test]
++    fn a_parked_cache_requires_the_exact_png_and_intact_payload() {
++        let root = std::env::temp_dir().join(format!("procraft-park-test-{}-{}", std::process::id(), next_write()));
++        let layer = root.join("layers/1.png");
++        fs::create_dir_all(layer.parent().unwrap()).unwrap();
++        let mut rgba = vec![0; 32 * 16 * 4];
++        rgba[160..164].copy_from_slice(&[10, 20, 30, 255]);
++        write_layer_file(&layer, 32, 16, &rgba).unwrap();
++        let source = fs::read(&layer).unwrap();
++        let (ready, hash) = open_parked(&layer, 32, 16).unwrap();
++        let (again, reopened_hash) = read_parked_cache(&layer, &source, 32, 16).unwrap();
++        let (mut first, mut second) = (Vec::new(), Vec::new());
++        ready.pack_into(&mut first);
++        again.pack_into(&mut second);
++        assert_eq!((first,hash),(second,reopened_hash));
++        assert!(read_parked_cache(&layer,&source,16,32).is_none());
++        let cache = parked_cache_path(&layer).unwrap();
++        let mut damaged = fs::read(&cache).unwrap();
++        *damaged.last_mut().unwrap() ^= 0xff;
++        fs::write(&cache,damaged).unwrap();
++        assert!(read_parked_cache(&layer, &source,32,16).is_none());
++        assert_eq!(open_parked(&layer,32,16).unwrap().1,hash);
++        rgba[160..164].copy_from_slice(&[30,20,10,255]);
++        write_layer_file(&layer,32,16,&rgba).unwrap();
++        assert!(read_parked_cache(&layer,&fs::read(&layer).unwrap(),32,16).is_none());
++        assert_eq!(open_parked(&layer,32,16).unwrap().1,pixels_hash(&rgba));
++        fs::remove_dir_all(root).unwrap();
++    }
++
+     #[test]
+     fn a_package_s_preview_is_kept_as_the_thumbnail_until_opened() {
+         let root = std::env::temp_dir().join(format!("procraft-package-preview-{}", std::process::id()));
 diff --git a/crates/core/src/project/preserved_psd.rs b/crates/core/src/project/preserved_psd.rs
 new file mode 100644
 index 0000000..5722ff7
@@ -1710,6 +1957,55 @@ index 0000000..90f90f7
 +        profile=args.cmyk_profile.read_bytes()
 +        resources=b"8BIM"+pack(">H",1039)+bytes(2)+pack(">I",len(profile))+profile+bytes(len(profile)%2)
 +    f.write(bytes(4)+pack(">I",len(resources))+resources+pack(">I",len(groupdata))+groupdata+pack(">H",1)+counts+merged)
+diff --git a/crates/core/tests/open_to_stroke.rs b/crates/core/tests/open_to_stroke.rs
+new file mode 100644
+index 0000000..463bada
+--- /dev/null
++++ b/crates/core/tests/open_to_stroke.rs
+@@ -0,0 +1,43 @@
++//! End-to-end timing on a private local gallery copy. Verify the resulting stroke in Photoshop.
++use procraft_core::{CanvasSession, PenSample, PointerKind, keep_device, set_layer_budget, set_resident_budget};
++use procraft_gpu::Gpu;
++use std::{env, path::Path, time::Instant};
++
++#[test]
++#[ignore = "requires a local layered gallery test copy, a GPU and output path"]
++fn open_select_and_paint() {
++    let project = env::var("PC_BENCH_PROJECT").unwrap();
++    let target_name = env::var("PC_BENCH_LAYER").unwrap();
++    let output = env::var("PC_BENCH_RETURN").unwrap();
++    assert!(!Path::new(&output).exists());
++    let gpu = Gpu::headless().unwrap();
++    keep_device(&gpu);
++    set_layer_budget(8 << 30);
++    set_resident_budget(768 << 20);
++    let start = Instant::now();
++    let session = CanvasSession::open(project.clone()).unwrap();
++    let target = session.layers().into_iter().find(|l| l.name == target_name).unwrap();
++    assert!(session.select_layer(target.id));
++    eprintln!("OPEN_BENCH layer_selected={:?}", start.elapsed());
++    session.use_gpu(gpu.clone());
++    assert!(session.canvas_made());
++    let dimensions: u32 = env::var("PC_BENCH_SIDE").unwrap().parse().unwrap();
++    session.resize_window(dimensions, dimensions);
++    session.fit_view();
++    session.set_color(0.2, 0.42, 0.82);
++    session.set_brush_size(0.06);
++    session.set_brush_opacity(1.);
++    let x: f32 = env::var("PC_BENCH_X").unwrap().parse().unwrap();
++    let y: f32 = env::var("PC_BENCH_Y").unwrap().parse().unwrap();
++    let sample = |d: f32| PenSample { x: x+d, y, pressure:1., tilt:0., orientation:0., time_ms:500.+f64::from(d), roll:0. };
++    session.stroke_begin(PointerKind::Stylus, vec![sample(0.)]);
++    session.stroke_add(vec![sample(7.), sample(14.)]);
++    session.stroke_end(vec![sample(21.)]);
++    // A synchronous layer read flushes pending brush operations in a headless session.
++    assert!(session.layer_thumbnail(target.id, 128).is_some());
++    gpu.flush();
++    gpu.wait().unwrap();
++    eprintln!("OPEN_BENCH first_stroke_committed={:?}", start.elapsed());
++    session.save(project.clone()).unwrap();
++    session.export_original_psd(project, output).unwrap();
++}
 diff --git a/crates/core/tests/preserved_psd.rs b/crates/core/tests/preserved_psd.rs
 new file mode 100644
 index 0000000..9758633
@@ -1959,6 +2255,57 @@ index f0dd594..9b6f805 100644
  serde = { workspace = true }
  serde_json = { workspace = true }
  miniz_oxide = { workspace = true }
+diff --git a/crates/engine/src/applz4.rs b/crates/engine/src/applz4.rs
+index 4389efe..fc2703f 100644
+--- a/crates/engine/src/applz4.rs
++++ b/crates/engine/src/applz4.rs
+@@ -79,6 +79,46 @@ pub fn decode(data: &[u8], limit: usize) -> Option<Vec<u8>> {
+     Some(out)
+ }
+ 
++/// Check the lengths and every match reference without expanding the pixels. A verified
++/// parked stream can stay compact until a layer is selected or used by the compositor.
++pub fn valid_for_size(data: &[u8], size: usize) -> bool {
++    let Some((blocks, total)) = blocks(data, size) else { return false };
++    if total != size { return false; }
++    let mut at = 0usize;
++    for block in blocks {
++        let end = at + block.raw();
++        if let Block::Packed(src, _) = block {
++            let mut i = 0;
++            while i < src.len() {
++                let token = src[i];
++                i += 1;
++                let mut literals = usize::from(token >> 4);
++                if literals == 15 {
++                    let Some(n) = run(src, &mut i) else { return false };
++                    literals = literals.saturating_add(n);
++                }
++                if literals > src.len() - i || literals > end - at { return false; }
++                i += literals;
++                at += literals;
++                if i == src.len() || at == end { break; }
++                let Some(offset) = src[i..].first_chunk::<2>() else { return false };
++                let offset = usize::from(u16::from_le_bytes(*offset));
++                i += 2;
++                let mut length = usize::from(token & 15) + 4;
++                if token & 15 == 15 {
++                    let Some(n) = run(src, &mut i) else { return false };
++                    length = length.saturating_add(n);
++                }
++                if offset == 0 || offset > at || length > end - at { return false; }
++                at += length;
++            }
++            if at != end { return false; }
++        }
++        at = end;
++    }
++    true
++}
++
+ /// A stream's blocks and how long they come out together; none if its framing is damaged or it
+ /// would come out longer than `limit`.
+ fn blocks(data: &[u8], limit: usize) -> Option<(Vec<Block<'_>>, usize)> {
 diff --git a/crates/engine/src/document.rs b/crates/engine/src/document.rs
 index 41a2aa3..1fa26cf 100644
 --- a/crates/engine/src/document.rs
@@ -3970,7 +4317,7 @@ index 0000000..d942d0d
 +                    &BTreeMap::from([(ix, style)]), &BTreeMap::new(), |_| Ok(std::mem::take(&mut px)), &merged).unwrap();
 +}
 diff --git a/crates/gpu/src/canvas.rs b/crates/gpu/src/canvas.rs
-index 4efaa63..4f84fa9 100644
+index 4efaa63..2fd0217 100644
 --- a/crates/gpu/src/canvas.rs
 +++ b/crates/gpu/src/canvas.rs
 @@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
@@ -4152,7 +4499,22 @@ index 4efaa63..4f84fa9 100644
              match doc.group_of(top) {
                  Some(g) => top = g,
                  None => break,
-@@ -13089,6 +13171,11 @@ impl Canvas {
+@@ -12763,6 +12845,14 @@ impl Canvas {
+         self.invalidate();
+     }
+ 
++    /// Bring a selected layer to the GPU, retaining its pristine compressed backing for paging.
++    pub fn prefer_opened_layer(&mut self, gpu: &Gpu, id: LayerId) {
++        if self.layers.len() < self.most_resident() && self.parked.contains_key(&id) && !self.layers.contains_key(&id) {
++            self.restore(gpu, id);
++            self.needed_at.insert(id, self.renders);
++        }
++    }
++
+     /// The most uniform slots `op` takes in a render (among `ops`, the render's work): a liquify
+     /// drag's stamps one each, a transform one for each layer it moves (those the same render adds
+     /// too), a filter one for each halving of a wide blur and its passes; the rest one or none.
+@@ -13089,6 +13179,11 @@ impl Canvas {
              .filter(|f| stroke.is_none() && self.selection.is_some() && (f.layer == layer.id || Some(f.layer) == mask));
          let uniform = LayerUniform {
              opacity: opacity * look.opacity,
@@ -4164,7 +4526,7 @@ index 4efaa63..4f84fa9 100644
              tint: look.tint,
              stroke_mode: match stroke.map(|s| s.style.tool) {
                  None => STROKE_NONE,
-@@ -13114,7 +13201,10 @@ impl Canvas {
+@@ -13114,7 +13209,10 @@ impl Canvas {
          .with_dual(stroke.as_ref())
          .with_fill(fill, mask);
          let mask_view = mask_view.unwrap_or(&self.stroke_view);
@@ -4176,7 +4538,7 @@ index 4efaa63..4f84fa9 100644
              gpu,
              encoder,
              uniforms,
-@@ -13123,6 +13213,7 @@ impl Canvas {
+@@ -13123,6 +13221,7 @@ impl Canvas {
              Some((clip_view, clip_mask_view.unwrap_or(&self.stroke_view))),
              mask_view,
              uniform,
@@ -4184,7 +4546,7 @@ index 4efaa63..4f84fa9 100644
              blend,
              stack,
              current,
-@@ -13147,6 +13238,32 @@ impl Canvas {
+@@ -13147,6 +13246,32 @@ impl Canvas {
          stack: &Stack<'_>,
          current: &mut usize,
      ) {
@@ -4217,7 +4579,7 @@ index 4efaa63..4f84fa9 100644
          let offset = uniforms.push(&uniform);
          // the base clipped to and its mask
          let (clip, clip_mask) = clip.unwrap_or((&self.stroke_view, &self.stroke_view));
-@@ -13163,12 +13280,15 @@ impl Canvas {
+@@ -13163,12 +13288,15 @@ impl Canvas {
              scissor(&mut pass, rect);
              pass.set_pipeline(match uniform.clipped {
                  // nothing below read (the backdrop bound is any)
@@ -4236,7 +4598,7 @@ index 4efaa63..4f84fa9 100644
              pass.draw(0..3, 0..1);
          } else {
              let second = stack.second().1;
-@@ -13176,9 +13296,12 @@ impl Canvas {
+@@ -13176,9 +13304,12 @@ impl Canvas {
              let bind = self.quad_masked(gpu, [view, stroke, clip, backdrop], mask, clip_mask);
              let mut pass = render_pass(encoder, "blend", target, wgpu::LoadOp::Load);
              scissor(&mut pass, rect);
@@ -4250,7 +4612,7 @@ index 4efaa63..4f84fa9 100644
              pass.draw(0..3, 0..1);
              *current = 1 - *current;
          }
-@@ -14722,6 +14845,7 @@ impl Canvas {
+@@ -14722,6 +14853,7 @@ impl Canvas {
          all.extend(self.tip_backup.as_ref());
          all.extend(self.second_tip_backup.as_ref());
          all.extend(self.fragments.textures());
@@ -4258,7 +4620,7 @@ index 4efaa63..4f84fa9 100644
          all.extend(self.composite_second.made());
          all.extend(self.trace.as_ref().map(|t| &t.texture));
          all.extend(self.scratch.made());
-@@ -14917,6 +15041,7 @@ impl Pipelines {
+@@ -14917,6 +15049,7 @@ impl Pipelines {
          };
          let stamp_layout = layout("stamp", &[Some(&uniform_layout), Some(&brush_layout)]);
          let composite_layout = layout("composite", &[Some(&quad_layout), Some(&uniform_layout)]);
@@ -4266,7 +4628,7 @@ index 4efaa63..4f84fa9 100644
          let display_pipeline_layout = layout("display", &[Some(&sampled_layout), Some(&uniform_layout)]);
          let lut_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
              label: Some("colour table"),
-@@ -15388,6 +15513,8 @@ impl Pipelines {
+@@ -15388,6 +15521,8 @@ impl Pipelines {
              )
          };
          Pipelines {
@@ -4275,6 +4637,54 @@ index 4efaa63..4f84fa9 100644
              layer: full("layer", "fs_layer", Some(PREMULTIPLIED_OVER)),
              layer_atop: full("layer atop", "fs_layer", Some(ATOP)),
              blend: full("blend", "fs_blend", None),
+@@ -16195,6 +16330,47 @@ pub struct ReadyToPark {
+ }
+ 
+ impl ReadyToPark {
++    /// Portable cache of the already computed painted bounds, thumbnails and compressed rows.
++    /// The caller binds these bytes to the original layer and verifies their checksum.
++    pub fn pack_into(&self, out: &mut Vec<u8>) {
++        let b = self.pictures.bounds.unwrap_or(IRect::EMPTY);
++        for n in [b.x0, b.y0, b.x1, b.y1] {
++            out.extend_from_slice(&n.to_le_bytes());
++        }
++        for t in [Some(&self.pictures.whole), self.pictures.drawn.as_ref()].into_iter().flatten() {
++            out.extend_from_slice(&t.width.to_le_bytes());
++            out.extend_from_slice(&t.height.to_le_bytes());
++            out.extend_from_slice(&t.rgba);
++        }
++        out.extend_from_slice(&self.parked.lz4);
++    }
++
++    pub fn unpack(mut data: &[u8], width: u32, height: u32) -> Option<Self> {
++        fn word(bytes: &mut &[u8]) -> Option<u32> {
++            Some(u32::from_le_bytes(*bytes.split_off(..4)?.as_array()?))
++        }
++        fn thumbnail(bytes: &mut &[u8]) -> Option<Thumbnail> {
++            let (width, height) = (word(bytes)?, word(bytes)?);
++            if width == 0 || height == 0 || width.max(height) > PARKED_PICTURE_SIDE {
++                return None;
++            }
++            let rgba = bytes.split_off(..(width * height * 4) as usize)?.to_vec();
++            Some(Thumbnail { width, height, rgba })
++        }
++        let b = IRect { x0: word(&mut data)? as i32, y0: word(&mut data)? as i32,
++                        x1: word(&mut data)? as i32, y1: word(&mut data)? as i32 };
++        let bounds = (!b.is_empty()).then_some(b);
++        if bounds.is_some() && (b.x0 < 0 || b.y0 < 0 || b.x1 as u32 > width || b.y1 as u32 > height) {
++            return None;
++        }
++        let whole = thumbnail(&mut data)?;
++        let drawn = if bounds.is_some() { Some(thumbnail(&mut data)?) } else { None };
++        let parked = Parked { rect: bounds, lz4: Arc::from(data) };
++        // A damaged stream must fall back to its PNG before any brush can use this backing.
++        let size = bounds.map_or(0, |r| r.width() as usize * r.height() as usize * 4);
++        if !procraft_engine::applz4::valid_for_size(data, size) { return None; }
++        Some(Self { pictures: Pictures { whole, drawn, bounds }, parked })
++    }
+     /// Of a layer's pixels (premultiplied RGBA, `width` x `height`).
+     pub fn of(rgba: &[u8], width: u32, height: u32) -> ReadyToPark {
+         let pictures = Pictures::of(rgba, width, height);
 diff --git a/crates/gpu/src/canvas/print_overlay.rs b/crates/gpu/src/canvas/print_overlay.rs
 new file mode 100644
 index 0000000..13aa5a0
@@ -5086,6 +5496,35 @@ index 9e5aa87..7d10d4d 100644
                      .act(tr("PDF"), action: { model.pdfAsking = .pdf }),
                      .act(tr("JPEG"), action: { model.share(.jpeg) }),
                      .act(tr("PNG"), action: { model.share(.png) }),
+diff --git a/ios/ProCraft/Alert.swift b/ios/ProCraft/Alert.swift
+index d467ede..ca4bf1f 100644
+--- a/ios/ProCraft/Alert.swift
++++ b/ios/ProCraft/Alert.swift
+@@ -147,6 +147,7 @@ struct ProgressCard: View {
+     let title: String
+     let glyph: PcIcon
+     let onCancel: (() -> Void)?
++    var preview: UIImage? = nil
+ 
+     /// The last one shown, kept while it goes.
+     @State private var kept: ProgressShown?
+@@ -210,7 +211,15 @@ struct ProgressCard: View {
+             } else {
+                 Spacer().frame(height: 40)
+             }
+-            pie(c)
++            if let preview, !c.done {
++                Image(uiImage: preview).resizable().scaledToFit()
++                    .frame(maxWidth: 210, maxHeight: 130)
++                    .overlay(alignment: .bottomTrailing) {
++                        pie(c).scaleEffect(0.28).frame(width: 24, height: 24)
++                    }
++            } else {
++                pie(c)
++            }
+             Spacer().frame(height: onCancel != nil ? 22 : 7)
+             if let onCancel {
+                 AlertButton(label: tr("Cancel"), fill: cancelFill, ink: cancelInk) {
 diff --git a/ios/ProCraft/BrushLibraries.swift b/ios/ProCraft/BrushLibraries.swift
 index d7508a3..a1d7a92 100644
 --- a/ios/ProCraft/BrushLibraries.swift
@@ -5624,7 +6063,7 @@ index 68a4edb..f76dc2d 100644
              }
          }
 diff --git a/ios/ProCraft/CanvasScreen.swift b/ios/ProCraft/CanvasScreen.swift
-index d81d75c..226a9f1 100644
+index d81d75c..f8bf73d 100644
 --- a/ios/ProCraft/CanvasScreen.swift
 +++ b/ios/ProCraft/CanvasScreen.swift
 @@ -91,6 +91,7 @@ struct CanvasScreen: View {
@@ -5708,35 +6147,95 @@ index d81d75c..226a9f1 100644
              gap: Float(Pc.popoverGap), arrowHeight: Float(Pc.arrowHeight * k)
          )
      }
-@@ -773,6 +810,7 @@ final class CanvasViewController: UIViewController, UIPencilInteractionDelegate
+@@ -773,6 +810,8 @@ final class CanvasViewController: UIViewController, UIPencilInteractionDelegate
          leave = model.onClose
          canvas = CanvasView(session: model.session)
          super.init(nibName: nil, bundle: nil)
++        canvas.showOpeningPicture(in: model.dir)
 +        canvas.onCanvasReady = { [weak model] in model?.prepareVisiblePrintStyles() }
          CanvasLife.made(.screen)
          // the top bar's Gallery keeps the artwork first
          model.onClose = { [weak self] in self?.close() }
 diff --git a/ios/ProCraft/CanvasView.swift b/ios/ProCraft/CanvasView.swift
-index 166f704..70dd264 100644
+index 166f704..54b058d 100644
 --- a/ios/ProCraft/CanvasView.swift
 +++ b/ios/ProCraft/CanvasView.swift
-@@ -15,6 +15,8 @@ final class CanvasView: UIView {
+@@ -15,6 +15,50 @@ final class CanvasView: UIView {
      let session: CanvasSession
      /// What the touches asked of the app (undo, redo, fit, ...).
      var onCommands: ([TouchCommand]) -> Void = { _ in }
 +    var onCanvasReady: () -> Void = {}
 +    private var awaitCanvas: Task<Void, Never>?
++    private var openingPicture: UIImageView?
++    private let openingSpinner = UIActivityIndicatorView(style: .medium)
++    private var openingTurns = 0
++    private var openingTime: TimeInterval?
++
++    private func noteOpening(_ event: String) {
++        if let openingTime {
++            let ms = Int((ProcessInfo.processInfo.systemUptime - openingTime) * 1000)
++            AppLog.info("opening", "\(event) at \(ms) ms")
++        }
++    }
++
++    func showOpeningPicture(in dir: String) {
++        if let open = GalleryModel.shared.lastOpened, open.dir == dir { openingTime = open.uptime }
++        let path = (dir as NSString).appendingPathComponent("thumbnail.png")
++        guard let image = UIImage(contentsOfFile: path) else { return }
++        let picture = UIImageView(image: image)
++        picture.isUserInteractionEnabled = false
++        openingTurns = Int(session.shownTurns())
++        openingPicture = picture
++        insertSubview(picture, at: 0)
++        openingSpinner.backgroundColor = UIColor.secondarySystemBackground.withAlphaComponent(0.9)
++        openingSpinner.layer.cornerRadius = 16
++        openingSpinner.isUserInteractionEnabled = false
++        addSubview(openingSpinner)
++        openingSpinner.startAnimating()
++        setNeedsLayout()
++    }
++
++    private func positionOpeningPicture(width: UInt32, height: UInt32) {
++        guard let picture = openingPicture else { return }
++        let info = session.info()
++        let matrix = session.openingViewMatrix(width: width, height: height)
++        guard let p = CanvasPlace(width: info.width, height: info.height, matrix: matrix, pixels: scale) else { return }
++        let sideways = openingTurns % 2 != 0
++        picture.bounds.size = sideways ? CGSize(width: p.size.height, height: p.size.width) : p.size
++        picture.center = p.centre
++        picture.transform = CGAffineTransform(rotationAngle: p.angle)
++            .scaledBy(x: p.mirrored ? -1 : 1, y: 1)
++            .rotated(by: -CGFloat(openingTurns) * .pi / 2)
++        openingSpinner.frame = CGRect(x: bounds.midX - 16, y: bounds.maxY - safeAreaInsets.bottom - 46, width: 32, height: 32)
++    }
      /// A touch is coming down with none on the canvas: the touches are told how things stand.
      var beforeTouches: () -> Void = {}
      /// The touches moved, or the last of them went.
-@@ -198,6 +200,15 @@ final class CanvasView: UIView {
+@@ -144,6 +188,7 @@ final class CanvasView: UIView {
+         let width = UInt32(max(1, (bounds.width * scale).rounded()))
+         let height = UInt32(max(1, (bounds.height * scale).rounded()))
+         let turn = quarterTurns
++        positionOpeningPicture(width: width, height: height)
+         if attached {
+             // the canvas stays put on the glass as the bars turn upright
+             if turn != windowTurn {
+@@ -198,6 +243,24 @@ final class CanvasView: UIView {
          do {
              try session.attachWindow(window: id, width: width, height: height)
              attached = true
 +            awaitCanvas = Task { @MainActor [weak self] in
++                var preparedStyles = false
 +                while !Task.isCancelled, let view = self, view.attached {
-+                    if view.session.canvasMade() {
++                    if !preparedStyles && view.session.canvasMade() {
++                        preparedStyles = true
 +                        view.onCanvasReady()
++                    }
++                    if (preparedStyles && view.openingPicture == nil) || view.session.openingFrameReady() {
++                        view.noteOpening("canvas ready")
++                        view.openingPicture?.removeFromSuperview()
++                        view.openingPicture = nil
++                        view.openingSpinner.stopAnimating()
++                        view.openingSpinner.removeFromSuperview()
 +                        return
 +                    }
 +                    try? await Task.sleep(for: .milliseconds(100))
@@ -5745,7 +6244,7 @@ index 166f704..70dd264 100644
          } catch {
              releaseLayer(id: id)
              AppLog.error("canvas", "attaching the canvas: \(error)")
-@@ -206,6 +217,8 @@ final class CanvasView: UIView {
+@@ -206,6 +269,8 @@ final class CanvasView: UIView {
  
      /// Stops drawing: returns once the core's render thread has let go of the layer.
      func detach() {
@@ -5754,6 +6253,26 @@ index 166f704..70dd264 100644
          tick?.invalidate()
          tick = nil
          _ = pencil.cancel()
+@@ -219,7 +284,7 @@ final class CanvasView: UIView {
+ 
+     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+         // (none while Edit Layout moves the bars: nothing picked, nothing painted)
+-        guard takesTouches() else { return }
++        guard takesTouches(), openingPicture == nil else { return }
+         // painting, the hovering outline goes (Brush cursor may show one as it paints)
+         cursor.hide()
+         // a stroke may begin: the strokes' sound wakes if it rests
+@@ -306,6 +371,10 @@ final class CanvasView: UIView {
+     }
+ 
+     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
++        if openingTime != nil, openingPicture == nil, touches.contains(where: { $0.type == .pencil && ids[ObjectIdentifier($0)] != nil }) {
++            noteOpening("first pencil lift")
++            openingTime = nil
++        }
+         var out: [TouchCommand] = []
+         for touch in touches {
+             guard let id = ids.removeValue(forKey: ObjectIdentifier(touch)) else { continue }
 diff --git a/ios/ProCraft/Chrome.swift b/ios/ProCraft/Chrome.swift
 index 9edec89..b8e550c 100644
 --- a/ios/ProCraft/Chrome.swift
@@ -6393,10 +6912,36 @@ index 5c7c30e..909802a 100644
                      done(url, false, url == nil ? CocoaError(.fileWriteUnknown) : nil)
                  }
 diff --git a/ios/ProCraft/GalleryModel.swift b/ios/ProCraft/GalleryModel.swift
-index 9d03ec3..7faafa7 100644
+index 9d03ec3..60597e5 100644
 --- a/ios/ProCraft/GalleryModel.swift
 +++ b/ios/ProCraft/GalleryModel.swift
-@@ -981,9 +981,9 @@ final class GalleryModel {
+@@ -102,6 +102,8 @@ final class GalleryModel {
+     private(set) var editingPreset: Int?
+     private(set) var exportShown: ProgressShown?
+     private(set) var importShown: ProgressShown?
++    private(set) var psdPreviewDir: String?
++    @ObservationIgnored private(set) var lastOpened: (dir: String, uptime: TimeInterval)?
+     /// An artwork whose opening closed the app last time, asked about before it opens again, and the
+     /// animated export it was being opened for.
+     private(set) var endedOpening: (artwork: GalleryArtwork, animated: AnimatedFormat?)?
+@@ -310,6 +312,7 @@ final class GalleryModel {
+     func open(_ a: GalleryArtwork, animated: AnimatedFormat? = nil, anyway: Bool = false) {
+         // one at a time: a second session on it would leave the screen on the first
+         guard !loadingArtwork else { return }
++        lastOpened = (a.dir, ProcessInfo.processInfo.systemUptime)
+         loadingArtwork = true
+         // off the main thread: a large artwork takes a while to read, and the gallery says so
+         opener.async { [weak self] in
+@@ -825,6 +828,8 @@ final class GalleryModel {
+ 
+     private func bringPsd(_ copy: URL, title: String, folder: String?) -> Imported {
+         let dir = Gallery.store.newFolder(folder: folder)
++        DispatchQueue.main.async { self.psdPreviewDir = dir }
++        defer { DispatchQueue.main.async { if self.psdPreviewDir == dir { self.psdPreviewDir = nil } } }
+         let outcome = importPsd(path: copy.path, dir: dir, name: title)
+         switch outcome {
+         case .imported:
+@@ -981,9 +986,9 @@ final class GalleryModel {
          }
      }
  
@@ -6408,7 +6953,7 @@ index 9d03ec3..7faafa7 100644
          case "PDF": ".pdf"
          case "JPEG": ".jpg"
          case "PNG": ".png"
-@@ -1013,7 +1013,7 @@ final class GalleryModel {
+@@ -1013,7 +1018,7 @@ final class GalleryModel {
          do {
              switch format {
              case "PDF": try session.exportPdf(path: url.path, layers: false, quality: quality)
@@ -6417,7 +6962,7 @@ index 9d03ec3..7faafa7 100644
              case "TIFF": try session.exportTiff(path: url.path)
              case "PNG": try session.exportPng(path: url.path)
              case "JPEG": try session.exportJpeg(path: url.path)
-@@ -1029,7 +1029,7 @@ final class GalleryModel {
+@@ -1029,7 +1034,7 @@ final class GalleryModel {
  
      /// The artwork as a file for a drag out of the gallery, made when the other app asks for it.
      func fileForDrag(_ a: GalleryArtwork, format: String, done: @escaping (URL?) -> Void) {
@@ -6426,7 +6971,7 @@ index 9d03ec3..7faafa7 100644
          let url = Sharing.exportsDir.appendingPathComponent(name)
          work.async {
              done(onBigStack { Self.write(a, format: format, to: url, quality: PdfQuality.best) } ? url : nil)
-@@ -1076,13 +1076,12 @@ final class GalleryModel {
+@@ -1076,13 +1081,12 @@ final class GalleryModel {
          open.begin()
          exportShown = ProgressShown(progress: 0)
          let dir = Sharing.exportsDir
@@ -6441,7 +6986,7 @@ index 9d03ec3..7faafa7 100644
                  if onBigStack({ self?.book(list, to: url, quality: quality, run: run) }) == true {
                      files.append(url)
                  }
-@@ -1098,7 +1097,7 @@ final class GalleryModel {
+@@ -1098,7 +1102,7 @@ final class GalleryModel {
                      name = "\(base) \(n)"
                      n += 1
                  }
@@ -6450,6 +6995,52 @@ index 9d03ec3..7faafa7 100644
                  if onBigStack({ Self.write(a, format: format, to: url, quality: quality, open: open) }) {
                      files.append(url)
                  } else if !self.cancelled {
+diff --git a/ios/ProCraft/GalleryView.swift b/ios/ProCraft/GalleryView.swift
+index 228803d..61ac81b 100644
+--- a/ios/ProCraft/GalleryView.swift
++++ b/ios/ProCraft/GalleryView.swift
+@@ -147,6 +147,7 @@ struct GalleryView: View {
+     @State private var recovery: ProgressShown?
+     /// The artwork being opened has taken long enough to say so.
+     @State private var slowOpening = false
++    @State private var importPreview: UIImage?
+ 
+     init(onOpen: @escaping (OpenArtwork) -> Void) {
+         self.onOpen = onOpen
+@@ -750,7 +751,19 @@ struct GalleryView: View {
+                 ProgressCard(shown: model.exportShown, title: tr("Exporting"), glyph: PcIcons.tabShare, onCancel: model.cancelExport)
+             }
+             .overlay {
+-                ProgressCard(shown: model.importShown, title: tr("Importing"), glyph: PcIcons.tabImport, onCancel: model.cancelImport)
++                ProgressCard(shown: model.importShown, title: tr("Importing"), glyph: PcIcons.tabImport, onCancel: model.cancelImport, preview: importPreview)
++                    .task(id: model.psdPreviewDir) {
++                        importPreview = nil
++                        guard let dir = model.psdPreviewDir else { return }
++                        let path = (dir as NSString).appendingPathComponent("thumbnail.png")
++                        while !Task.isCancelled, model.psdPreviewDir == dir {
++                            if let image = await Task.detached(priority: .utility, operation: { UIImage(contentsOfFile: path) }).value {
++                                if !Task.isCancelled && model.psdPreviewDir == dir { importPreview = image }
++                                return
++                            }
++                            try? await Task.sleep(for: .milliseconds(180))
++                        }
++                    }
+             }
+             .overlay {
+                 ProgressCard(shown: recovery, title: tr("Gallery Recovery"), glyph: PcIcons.tabImport, onCancel: nil)
+diff --git a/ios/ProCraft/GalleryZoom.swift b/ios/ProCraft/GalleryZoom.swift
+index 442737a..cba6077 100644
+--- a/ios/ProCraft/GalleryZoom.swift
++++ b/ios/ProCraft/GalleryZoom.swift
+@@ -18,7 +18,7 @@ private let openFadeAfter = Duration.milliseconds(240)
+ private let openFadeTime = 0.16
+ /// A canvas not drawn when the gallery would fade keeps the grown artwork over it until it is, for
+ /// at most this long; then that fades.
+-private let drawnWait = Duration.seconds(4)
++private let drawnWait = Duration.milliseconds(240)
+ private let coverFade = 0.15
+ /// Closing, how long the gallery has to lay the artwork's cell out before the canvas's picture
+ /// just fades where it is.
 diff --git a/ios/ProCraft/Icons.swift b/ios/ProCraft/Icons.swift
 index ce7f94c..1a1d6d3 100644
 --- a/ios/ProCraft/Icons.swift
