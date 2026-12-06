@@ -4253,7 +4253,7 @@ index 0000000..561f5fd
 +    }
 +}
 diff --git a/crates/engine/src/psd/tests.rs b/crates/engine/src/psd/tests.rs
-index 1c22fd2..29582c7 100644
+index 1c22fd2..27c38bb 100644
 --- a/crates/engine/src/psd/tests.rs
 +++ b/crates/engine/src/psd/tests.rs
 @@ -1,6 +1,70 @@
@@ -4327,7 +4327,7 @@ index 1c22fd2..29582c7 100644
  /// A `w` x `h` picture of one straight RGBA colour.
  fn solid(w: u32, h: u32, px: [u8; 4]) -> Vec<u8> {
      std::iter::repeat_n(px, (w * h) as usize).flatten().collect()
-@@ -105,6 +169,70 @@ fn a_file_without_layers_is_one_layer_and_bad_files_are_turned_away() {
+@@ -105,6 +169,73 @@ fn a_file_without_layers_is_one_layer_and_bad_files_are_turned_away() {
      assert!(read(&bytes).is_err());
  }
  
@@ -4368,7 +4368,10 @@ index 1c22fd2..29582c7 100644
 +        let base = Raw { name:"Same", rect:[0,0,2,2], ..Raw::default() }.filled([110,70,20,215]);
 +        let upper = Raw { name:"Same", rect:[0,0,2,2], flags:0x19 | if initially_clipped {0} else {2},
 +            clipping:u8::from(initially_clipped), blocks:vec![(b"tEsT",vec![9,8,7])],pad:4,..Raw::default() }.filled([10,20,30,170]);
-+        let file = raw_psd(4,4,&[base,upper],[50,55,60,255]);
++        let mut file = raw_psd(4,4,&[base,upper],[50,55,60,255]);
++        // This fixture writes RGBA. Mark its fourth composite channel as transparency.
++        let count_at = head(file.as_slice()).unwrap().section.0 as usize + 4;
++        file[count_at..count_at+2].copy_from_slice(&(-2i16).to_be_bytes());
 +        let art=open(file.as_slice()).unwrap();
 +        let mut edited=art.document.clone();
 +        let target=edited.layers()[1].id;
@@ -4398,7 +4401,7 @@ index 1c22fd2..29582c7 100644
  /// A layer record for a PSD made by hand: its rectangle (top, left, bottom, right), channels
  /// (id and 8-bit samples, packed as the file is), mask data and additional information.
  struct Raw<'a> {
-@@ -1019,7 +1147,7 @@ fn past_the_layer_cap_the_whole_file_is_turned_away() {
+@@ -1019,7 +1150,7 @@ fn past_the_layer_cap_the_whole_file_is_turned_away() {
      // five with pixels: the base, three layers and a mask; four when the base is the background
      for (bottom, count) in [(two, 5), (plain, 4)] {
          let bytes = raw_psd(w, h, &records(bottom), [0; 4]);
@@ -4407,7 +4410,7 @@ index 1c22fd2..29582c7 100644
          let doc = opened(count).unwrap();
          assert_eq!(doc.pixel_layer_ids().count(), count);
          assert_eq!(opened(count - 1).err(), Some(PsdError::TooManyLayers(count - 1)));
-@@ -1027,6 +1155,41 @@ fn past_the_layer_cap_the_whole_file_is_turned_away() {
+@@ -1027,6 +1158,41 @@ fn past_the_layer_cap_the_whole_file_is_turned_away() {
      }
  }
  

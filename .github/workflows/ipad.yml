@@ -127,6 +127,7 @@ jobs:
           cargo test --locked -p procraft-core --lib layout::tests::
           cargo test --locked -p procraft-core --lib bars::tests::
           cargo test --locked -p procraft-core --lib gallery_json_preserves_binary64_ink_percentages
+          cargo test --locked -p procraft-engine --lib native_clipping_and_visibility_keep_all_other_record_bytes_in_both_directions
           cargo test --locked -p procraft-gpu --test layers nested_pass_through_groups_page_their_members_without_changing_the_composite -- --exact
           cargo test --locked -p procraft-gpu --test canvas overlay_picker_changes_the_screen_before_commit_and_keeps_exports_clean -- --exact
       - name: Round-trip both print-size 320-layer files through the editor
