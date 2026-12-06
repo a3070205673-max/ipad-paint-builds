@@ -2123,7 +2123,7 @@ index 0000000..b45a6f2
 +}
 diff --git a/crates/core/tests/preserved_psd.rs b/crates/core/tests/preserved_psd.rs
 new file mode 100644
-index 0000000..452a772
+index 0000000..837e1d9
 --- /dev/null
 +++ b/crates/core/tests/preserved_psd.rs
 @@ -0,0 +1,88 @@
@@ -2208,7 +2208,7 @@ index 0000000..452a772
 +    let toggled = project.join("toggled.psd");
 +    reopened.export_original_psd(path.clone(),toggled.to_str().unwrap().into()).unwrap();
 +    let bytes=fs::read(&toggled).unwrap();
-+    let art=procraft_engine::psd::open(bytes.as_slice()).unwrap();
++    let art=procraft_engine::psd::open_with_layer_cache(bytes.as_slice(), 4 * per).unwrap();
 +    let target=art.document.layers().iter().find(|l|l.name=="Inset-159").unwrap();
 +    assert!(!target.clipped && !target.visible);
 +    assert!(fs::read(&fixture).unwrap() == fs::read(&unedited).unwrap());
