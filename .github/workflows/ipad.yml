@@ -282,7 +282,7 @@ jobs:
           "$RUNNER_TEMP/overlay-picker"
       - name: Build and verify the Chinese resources
         run: |
-          BUILD=819 bash ios/build-ipa.sh
+          BUILD=820 bash ios/build-ipa.sh
           python3 - <<'PY'
           import glob, plistlib, zipfile
           [ipa] = glob.glob("dist/*-ipados-unsigned.ipa")

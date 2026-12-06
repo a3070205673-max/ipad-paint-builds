@@ -401,10 +401,10 @@ index 2a583da..bc302ad 100644
          }
          let fit = Fit::new(&bundle, st.doc.width(), st.doc.height());
 diff --git a/crates/core/src/layers.rs b/crates/core/src/layers.rs
-index c0d9c44..043a2be 100644
+index c0d9c44..ead6c30 100644
 --- a/crates/core/src/layers.rs
 +++ b/crates/core/src/layers.rs
-@@ -1,12 +1,303 @@
+@@ -1,12 +1,335 @@
  //! Layers: the list the layers panel shows and every change to it, each one undoable. A slider
  //! drag (opacity, background colour) is one undo step from where it began to `done`.
  
@@ -421,6 +421,11 @@ index c0d9c44..043a2be 100644
 +    pub spread: f64,
 +    pub position: u32,
 +    pub blend: u32,
++}
++#[derive(Clone,Debug,uniffi::Record)]
++pub struct LightingSettings {
++    pub enabled: bool, pub size:f64, pub angle:f64, pub altitude:f64, pub depth:f64,
++    pub soften:f64, pub distance:f64, pub spread:f64, pub noise:f64, pub shadow_percent:f64, pub highlight_percent:f64,
 +}
 +const EDGE_STEP: &str = "Layer edge effect";
 +fn can_edit_edge(d: &Document, l: &Layer, glow: bool) -> bool {
@@ -634,6 +639,33 @@ index c0d9c44..043a2be 100644
 +        })
 +    }
 +
++    pub fn lighting_effect(&self, id:u64, bevel:bool)->Option<LightingSettings>{
++        let st=self.shared.lock();
++        let l=st.doc.layer(LayerId(id))?;
++        if st.doc.is_locked(l.id){return None}
++        let s=if bevel{l.edges.bevel.as_ref()}else{l.edges.shadow.as_ref()}?;
++        Some(LightingSettings{enabled:s.enabled,size:s.size,angle:s.angle,altitude:s.altitude,depth:s.depth,soften:s.soften,
++            distance:s.distance,spread:s.spread,noise:s.noise,shadow_percent:s.dark.percent,
++            highlight_percent:s.light.as_ref().map_or(0.,|l|l.percent)})
++    }
++
++    pub fn preview_lighting(&self,id:u64,bevel:bool,value:LightingSettings)->bool{
++        let id=LayerId(id);
++        let valid=[(value.size,0.,250.),(value.angle,-180.,180.),(value.altitude,0.,90.),(value.depth,0.,1000.),
++            (value.soften,0.,16.),(value.distance,0.,30000.),(value.spread,0.,100.),(value.noise,0.,100.),
++            (value.shadow_percent,0.,100.),(value.highlight_percent,0.,100.)];
++        if valid.iter().any(|(v,lo,hi)|!(lo..=hi).contains(&v)){return false}
++        self.change_live_of(EDGE_STEP,false,Some(id),|d|{
++            let Some(l)=d.layer(id).filter(|_|!d.is_locked(id)) else{return false};
++            let mut edges=l.edges.clone();
++            let Some(s)=(if bevel {edges.bevel.as_mut()}else{edges.shadow.as_mut()}) else{return false};
++            s.enabled=value.enabled;s.size=value.size;s.angle=value.angle;s.dark.percent=value.shadow_percent;
++            if bevel {s.altitude=value.altitude;s.depth=value.depth;s.soften=value.soften;
++                if let Some(h)=s.light.as_mut(){h.percent=value.highlight_percent;}
++            } else {s.distance=value.distance;s.spread=value.spread;s.noise=value.noise;}
++            d.set_edge_styles(id,edges)
++        })
++    }
 +    pub fn finish_edge_effect(&self, commit:bool) {
 +        let mut st=self.shared.lock();
 +        if st.pending_name.as_deref()!=Some(EDGE_STEP){return}
@@ -709,7 +741,7 @@ index c0d9c44..043a2be 100644
  #[derive(Clone, Debug, PartialEq, uniffi::Record)]
  pub struct LayerInfo {
      pub id: u64,
-@@ -17,6 +308,18 @@ pub struct LayerInfo {
+@@ -17,6 +340,18 @@ pub struct LayerInfo {
      pub blend: u32,
      pub alpha_lock: bool,
      pub clipped: bool,
@@ -728,7 +760,7 @@ index c0d9c44..043a2be 100644
      pub locked: bool,
      pub current: bool,
      /// Picked to act on together with the current layer.
-@@ -262,10 +565,63 @@ fn lock_name(d: &Document, id: LayerId, on: bool) -> &'static str {
+@@ -262,10 +597,63 @@ fn lock_name(d: &Document, id: LayerId, on: bool) -> &'static str {
      }
  }
  
@@ -749,8 +781,8 @@ index c0d9c44..043a2be 100644
 +        smart_object: l.smart_object.is_some(),
 +        can_embed: l.can_embed() && !st.doc.is_locked(l.id),
 +        can_edit_color_overlay: can_edit_overlay(&st.doc, l),
-+        can_edit_edges: can_edit_edge(&st.doc,l,false) || can_edit_edge(&st.doc,l,true),
-+        has_edges: [false,true].into_iter().any(|g|l.edges.get(g).is_some_and(|e|e.color.enabled)),
++        can_edit_edges: can_edit_edge(&st.doc,l,false) || can_edit_edge(&st.doc,l,true) || (!st.doc.is_locked(l.id) && (l.edges.bevel.is_some() || l.edges.shadow.is_some())),
++        has_edges: l.edges.bevel.as_ref().is_some_and(|s|s.enabled) || l.edges.shadow.as_ref().is_some_and(|s|s.enabled) || [false,true].into_iter().any(|g|l.edges.get(g).is_some_and(|e|e.color.enabled)),
 +        has_color_overlay: l.color_overlay.is_some(),
 +        overlay_appearance: l.color_overlay.as_ref().map(|s| overlay_settings(&st.doc, s)),
 +        // a plugin's layer its plugin can't take strokes on (off, say) shows locked
@@ -796,7 +828,7 @@ index c0d9c44..043a2be 100644
  fn layer_options(l: &LayerInfo, masked: bool, guided: bool) -> Vec<LayerOptionRow> {
      use LayerOption as O;
      let unlocked = !l.locked;
-@@ -308,7 +664,7 @@ fn layer_options(l: &LayerInfo, masked: bool, guided: bool) -> Vec<LayerOptionRo
+@@ -308,7 +696,7 @@ fn layer_options(l: &LayerInfo, masked: bool, guided: bool) -> Vec<LayerOptionRo
              row(O::Copy, crate::message!("Copy"), None);
              // a text layer's pixels come from its text, a plugin's layer's from its items: nothing to
              // fill, clear, lock or invert
@@ -805,7 +837,7 @@ index c0d9c44..043a2be 100644
              if !drawn_from_data && unlocked {
                  row(O::Fill, crate::message!("Fill Layer"), None);
                  row(O::Clear, crate::message!("Clear"), None);
-@@ -337,7 +693,7 @@ fn layer_options(l: &LayerInfo, masked: bool, guided: bool) -> Vec<LayerOptionRo
+@@ -337,7 +725,7 @@ fn layer_options(l: &LayerInfo, masked: bool, guided: bool) -> Vec<LayerOptionRo
                      row(O::ApplyBrush, crate::message!("Apply Brush"), None);
                      row(O::Rasterize, crate::message!("Rasterize"), None);
                  }
@@ -814,7 +846,7 @@ index c0d9c44..043a2be 100644
                  // offered once the canvas's drawing guide has been on (on or off since), or while
                  // the layer has it
                  if guided || l.assisted {
-@@ -497,7 +853,7 @@ impl CanvasSession {
+@@ -497,7 +885,7 @@ impl CanvasSession {
          let all = |of: &dyn Fn(&Document) -> usize| count(docs.iter().map(|d| of(d)).sum());
          let kind = |k: LayerKind| all(&|d| d.layers().iter().filter(|l| l.kind == k).count());
          LayerStats {
@@ -823,7 +855,7 @@ index c0d9c44..043a2be 100644
              used: all(&|d| d.pixel_layer_ids().count()),
              assisted: all(&|d| d.layers().iter().filter(|l| l.assisted).count()),
              clipping: all(&|d| d.layers().iter().filter(|l| l.clipped).count()),
-@@ -508,70 +864,17 @@ impl CanvasSession {
+@@ -508,70 +896,17 @@ impl CanvasSession {
  
      /// The rows of layer `id`'s options menu; none if there is no such layer.
      pub fn layer_options(&self, id: u64) -> Vec<LayerOptionRow> {
@@ -900,7 +932,7 @@ index c0d9c44..043a2be 100644
      }
  
      pub fn background(&self) -> BackgroundInfo {
-@@ -596,10 +899,7 @@ impl CanvasSession {
+@@ -596,10 +931,7 @@ impl CanvasSession {
      /// "Frame N" ("Page N") by the frames there are with it. With a layer inside a group current,
      /// it goes above that group's frame, at the top level, not into the group.
      pub fn add_frame(&self) -> u64 {
@@ -912,7 +944,7 @@ index c0d9c44..043a2be 100644
              let pages = d.animation.as_ref().is_some_and(|a| a.pages);
              // the frame the current layer is drawn in: its outermost group, or itself
              let mut frame = d.current();
-@@ -637,6 +937,9 @@ impl CanvasSession {
+@@ -637,6 +969,9 @@ impl CanvasSession {
          // the onion skins follow the current frame
          let mut guard = self.shared.lock();
          let st = &mut *guard;
@@ -922,7 +954,7 @@ index c0d9c44..043a2be 100644
          if ok
              && st.doc.animation.is_some()
              && let Some(c) = st.canvas.as_mut()
-@@ -681,7 +984,7 @@ impl CanvasSession {
+@@ -681,7 +1016,7 @@ impl CanvasSession {
          let before = st.doc.clone();
          let mut trial = st.doc.clone();
          let Some(pairs) = trial.duplicate_chosen() else { return false };
@@ -931,7 +963,7 @@ index c0d9c44..043a2be 100644
              return false;
          }
          st.doc = trial;
-@@ -755,8 +1058,7 @@ impl CanvasSession {
+@@ -755,8 +1090,7 @@ impl CanvasSession {
  
      /// Gives paint layer `id` a mask (white: showing all of it), made current; returns its id.
      pub fn add_mask(&self, id: u64) -> Option<u64> {
@@ -941,7 +973,7 @@ index c0d9c44..043a2be 100644
          let mut guard = self.shared.lock();
          let st = &mut *guard;
          let white = vec![255u8; st.doc.width() as usize * st.doc.height() as usize * 4];
-@@ -1408,7 +1710,7 @@ impl CanvasSession {
+@@ -1408,7 +1742,7 @@ impl CanvasSession {
                  })
                  .count()
          });
@@ -950,7 +982,7 @@ index c0d9c44..043a2be 100644
              return None;
          }
          let (copy, pairs) = st.doc.duplicate(LayerId(id))?;
-@@ -1546,10 +1848,17 @@ impl CanvasSession {
+@@ -1546,10 +1880,17 @@ impl CanvasSession {
      /// An undoable change to the document, called `name` by undo and redo; `f` returns `Some`
      /// when it changed something (and must leave the document alone otherwise).
      pub(crate) fn change<T>(&self, name: &str, f: impl FnOnce(&mut Document) -> Option<T>) -> Option<T> {
@@ -968,7 +1000,7 @@ index c0d9c44..043a2be 100644
          let before = st.doc.clone();
          let out = f(&mut st.doc)?;
          if let Some(canvas) = st.canvas.as_mut() {
-@@ -1602,6 +1911,21 @@ impl CanvasSession {
+@@ -1602,6 +1943,21 @@ impl CanvasSession {
  }
  
  impl crate::State {
@@ -990,7 +1022,7 @@ index c0d9c44..043a2be 100644
      /// The layers an edit of what is chosen works on (a transform, Liquify): with several chosen
      /// or a group current, every paint layer chosen or in a chosen group; else the current layer.
      /// Only those that can change: unlocked, shown, and not drawn from data (`also` lets one of
-@@ -1758,7 +2082,7 @@ impl CanvasSession {
+@@ -1758,7 +2114,7 @@ impl CanvasSession {
      /// plugin: for the core's own work that makes one (a picture of a model, a selection copied to a
      /// layer, a plugin's own).
      pub(crate) fn add_layer_quietly(&self) -> u64 {
@@ -1288,7 +1320,7 @@ index 09f70d6..05c8dc9 100644
      fn a_window_against_a_side_collapses_into_it_and_gives_its_room_back() {
          let layout = laid_out(COLLAPSING);
 diff --git a/crates/core/src/lib.rs b/crates/core/src/lib.rs
-index b44e162..36a28bb 100644
+index b44e162..80178f9 100644
 --- a/crates/core/src/lib.rs
 +++ b/crates/core/src/lib.rs
 @@ -275,7 +275,7 @@ pub use i18n::{app_language, configure_app_language, tr, trf};
@@ -1296,7 +1328,7 @@ index b44e162..36a28bb 100644
  pub use keys::{KEY_ZOOM, KeyCombo, KeyDrag, KeyShortcut, ShortcutGroup, ShortcutRow, key_shortcut, key_shortcut_list};
  pub use layer_bundle::{LayerBundle, LayerDrop};
 -pub use layers::{
-+pub use layers::{EdgeSettings,
++pub use layers::{LightingSettings,EdgeSettings,
      BlendModeInfo, Blocked, HiddenBy, LayerInfo, LayerOption, LayerOptionRow, LayerType, ROW_HOLD_SECONDS, RowDrop,
      ShownRow, ThumbnailImage, blend_modes, brush_blend_modes, combine_blend_modes, grain_blend_modes, layers_for,
      row_hold_seconds, set_layer_budget, set_resident_budget,
@@ -1722,7 +1754,7 @@ index 1e26bae..394b7a7 100644
          let root = std::env::temp_dir().join(format!("procraft-package-preview-{}", std::process::id()));
 diff --git a/crates/core/src/project/preserved_psd.rs b/crates/core/src/project/preserved_psd.rs
 new file mode 100644
-index 0000000..0205f6e
+index 0000000..c884c23
 --- /dev/null
 +++ b/crates/core/src/project/preserved_psd.rs
 @@ -0,0 +1,295 @@
@@ -1802,8 +1834,8 @@ index 0000000..0205f6e
 +/// Old galleries still reference the import's native record numbers. Upgrade layer identity
 +/// from the immutable PSD, caching the small index separately from autosaved artwork.
 +pub(super) fn recognize_legacy(dir: &Path, doc: &mut Document) {
-+    if doc.layers().iter().any(|l| l.kind != LayerKind::Mask && !l.native_appearance_loaded) {
-+        let index=dir.join(BASE).join("edge-appearance-v2.json");
++    if dir.join("photoshop-source.psd").is_file() && doc.layers().iter().any(|l| l.kind != LayerKind::Mask && (!l.native_appearance_loaded || !l.edges.lighting_loaded)) {
++        let index=dir.join(BASE).join("edge-appearance-v3.json");
 +        let metadata: Option<Vec<(LayerId,procraft_engine::document::EdgeStyles,f32,Option<[u8;4]>)>> =
 +            fs::read(&index).ok().and_then(|b|serde_json::from_slice(&b).ok()).or_else(|| {
 +                let baseline: Baseline=serde_json::from_slice(&fs::read(dir.join(BASE).join("index.json")).ok()?).ok()?;
@@ -2775,10 +2807,10 @@ index 4389efe..fc2703f 100644
  /// would come out longer than `limit`.
  fn blocks(data: &[u8], limit: usize) -> Option<(Vec<Block<'_>>, usize)> {
 diff --git a/crates/engine/src/document.rs b/crates/engine/src/document.rs
-index 41a2aa3..5b7b99a 100644
+index 41a2aa3..443bc72 100644
 --- a/crates/engine/src/document.rs
 +++ b/crates/engine/src/document.rs
-@@ -393,6 +393,44 @@ impl LayerText {
+@@ -393,6 +393,71 @@ impl LayerText {
      }
  }
  
@@ -2810,8 +2842,35 @@ index 41a2aa3..5b7b99a 100644
 +    pub glow: Option<EdgeEffect>,
 +    pub stroke_blocked: bool,
 +    pub glow_blocked: bool,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub bevel: Option<NativeLighting>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub shadow: Option<NativeLighting>,
++    #[serde(default)]
++    pub lighting_loaded: bool,
 +}
 +
++/// Numeric controls exposed by the original single Photoshop lighting effect.
++#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
++pub struct NativeLighting {
++    pub enabled: bool,
++    pub size: f64,
++    pub angle: f64,
++    pub altitude: f64,
++    pub depth: f64,
++    pub soften: f64,
++    pub distance: f64,
++    pub spread: f64,
++    pub noise: f64,
++    pub dark: ColorOverlay,
++    pub light: Option<ColorOverlay>,
++    pub dark_blend: BlendMode,
++    pub light_blend: BlendMode,
++    pub down: bool,
++}
++impl NativeLighting {
++    pub fn radius(&self) -> f64 { if self.enabled { self.size + self.distance + self.soften } else { 0. } }
++}
 +impl EdgeStyles {
 +    pub fn is_empty(&self) -> bool { self == &Self::default() }
 +    pub fn get(&self, glow: bool) -> Option<&EdgeEffect> {
@@ -2823,7 +2882,7 @@ index 41a2aa3..5b7b99a 100644
  #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
  pub struct Layer {
      pub id: LayerId,
-@@ -436,12 +474,51 @@ pub struct Layer {
+@@ -436,12 +501,51 @@ pub struct Layer {
      /// a plugin's filter.
      #[serde(default, skip_serializing_if = "Option::is_none")]
      pub filter: Option<LayerFilter>,
@@ -2875,7 +2934,7 @@ index 41a2aa3..5b7b99a 100644
  /// What makes a layer a filter layer: the filter it runs over what is below it, as
  /// `<plugin id>.<key>`, and the filter's values, each by its control's key. The layer's own pixels
  /// stay empty; its mask, opacity, blend mode and clipping say where and how much the filtered
-@@ -556,6 +633,9 @@ impl Layer {
+@@ -556,6 +660,9 @@ impl Layer {
              assisted: false,
              plugin: None,
              filter: None,
@@ -2885,7 +2944,7 @@ index 41a2aa3..5b7b99a 100644
              marks: BTreeMap::new(),
          }
      }
-@@ -569,14 +649,14 @@ impl Layer {
+@@ -569,14 +676,14 @@ impl Layer {
      /// or it has none (a filter layer): only that changes them, so edits to its pixels alone (a
      /// fill, an adjustment, a transform) wait until it is rasterized.
      pub fn drawn_from_data(&self) -> bool {
@@ -2902,7 +2961,7 @@ index 41a2aa3..5b7b99a 100644
      }
  }
  
-@@ -624,23 +704,29 @@ static BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
+@@ -624,23 +731,29 @@ static BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
  /// layers list and each save grow slow for little use.
  pub const MOST_LAYERS: usize = 1000;
  
@@ -2935,7 +2994,7 @@ index 41a2aa3..5b7b99a 100644
  /// kept back for the canvas's own work: none when it can't hold even those, so that a canvas this
  /// size can't be worked on with the memory there is.
  pub fn layer_room_within(budget: u64, width: u32, height: u32) -> usize {
-@@ -802,7 +888,7 @@ fn default_dpi() -> f32 {
+@@ -802,7 +915,7 @@ fn default_dpi() -> f32 {
  }
  
  impl Document {
@@ -2944,7 +3003,7 @@ index 41a2aa3..5b7b99a 100644
      /// background and one empty layer.
      pub fn new(width: u32, height: u32) -> Document {
          let mut doc = Document {
-@@ -827,7 +913,7 @@ impl Document {
+@@ -827,7 +940,7 @@ impl Document {
          doc
      }
  
@@ -2953,7 +3012,7 @@ index 41a2aa3..5b7b99a 100644
      /// it is one of them; what doesn't fit the rules (masks away from their layers, parents that
      /// aren't groups...) is put right as [`Document::repaired`] does. With no layers it has one.
      pub fn from_layers(width: u32, height: u32, layers: Vec<Layer>, current: LayerId) -> Document {
-@@ -867,7 +953,7 @@ impl Document {
+@@ -867,7 +980,7 @@ impl Document {
          self.pixel_layer_ids().count() + more <= self.layer_cap()
      }
  
@@ -2962,7 +3021,7 @@ index 41a2aa3..5b7b99a 100644
      /// 1..=[`MAX_CANVAS_EDGE`]); the drawing guide is centred on it again.
      pub fn resized(&self, width: u32, height: u32) -> Document {
          let mut d = self.clone();
-@@ -1067,6 +1153,47 @@ impl Document {
+@@ -1067,6 +1180,56 @@ impl Document {
          self.layers.iter().find(|l| l.id == id)
      }
  
@@ -2984,10 +3043,19 @@ index 41a2aa3..5b7b99a 100644
 +    }
 +
 +    pub fn restore_native_appearance(&mut self, id: LayerId, styles: EdgeStyles, opacity: f32, section:Option<[u8;4]>) {
-+        if let Some(l) = self.layer_mut(id).filter(|l| !l.native_appearance_loaded) {
++        if let Some(l) = self.layer_mut(id) {
++            if l.native_appearance_loaded {
++                if !l.edges.lighting_loaded {
++                    l.edges.bevel = styles.bevel;
++                    l.edges.shadow = styles.shadow;
++                    l.edges.lighting_loaded = true;
++                }
++                return;
++            }
 +            if l.kind == LayerKind::Group && l.opacity == 1.0 { l.opacity = opacity; }
 +            l.section_blend=section;
 +            l.edges = styles;
++            l.edges.lighting_loaded = true;
 +            l.native_appearance_loaded = true;
 +        }
 +    }
@@ -3010,7 +3078,7 @@ index 41a2aa3..5b7b99a 100644
      fn layer_mut(&mut self, id: LayerId) -> Option<&mut Layer> {
          self.layers.iter_mut().find(|l| l.id == id)
      }
-@@ -1230,8 +1357,7 @@ impl Document {
+@@ -1230,8 +1393,7 @@ impl Document {
              }
              let renamed = |old: LayerId| made.get(&old).copied().unwrap_or(old);
              for l in &originals {
@@ -3020,7 +3088,7 @@ index 41a2aa3..5b7b99a 100644
                  c.reference = false;
                  c.parent = if l.id == *id { parent } else { l.parent.map(renamed) };
                  if l.kind != LayerKind::Group {
-@@ -1319,8 +1445,7 @@ impl Document {
+@@ -1319,8 +1481,7 @@ impl Document {
          let copies: Vec<Layer> = layers
              .iter()
              .map(|l| {
@@ -3030,7 +3098,7 @@ index 41a2aa3..5b7b99a 100644
                  c.reference = false;
                  c.parent = if is_item(l) {
                      items.push(c.id);
-@@ -1916,8 +2041,7 @@ impl Document {
+@@ -1916,8 +2077,7 @@ impl Document {
          let copies: Vec<Layer> = originals
              .iter()
              .map(|l| {
@@ -3643,10 +3711,10 @@ index c7166a4..3bf59d7 100644
      match key {
 diff --git a/crates/engine/src/psd/edges.rs b/crates/engine/src/psd/edges.rs
 new file mode 100644
-index 0000000..8d7f68e
+index 0000000..fff10b9
 --- /dev/null
 +++ b/crates/engine/src/psd/edges.rs
-@@ -0,0 +1,260 @@
+@@ -0,0 +1,332 @@
 +use super::*;
 +use crate::document::{BlendMode, EdgeEffect, EdgeStyles};
 +
@@ -3743,7 +3811,76 @@ index 0000000..8d7f68e
 +    let r = root(b)?;
 +    let s = read_one(b, &r, false, f);
 +    let g = read_one(b, &r, true, f);
-+    Some(EdgeStyles { stroke_blocked: s.is_none(), glow_blocked: g.is_none(), stroke: s.flatten(), glow: g.flatten() })
++    Some(EdgeStyles { bevel: read_light(b,&r,true,f), shadow: read_light(b,&r,false,f), lighting_loaded:true, stroke_blocked: s.is_none(), glow_blocked: g.is_none(), stroke: s.flatten(), glow: g.flatten() })
++}
++use crate::document::NativeLighting;
++
++fn light_object<'a>(b:&'a [u8], root:&Object, bevel:bool)->Option<Object<'a>> {
++    let field = if bevel { root.field(b"ebbl")? } else {
++        match (root.field(b"DrSh"),root.field(b"dropShadowMulti")) {
++            (Some(s),None)=>s,
++            (None,Some(s)) if s.kind==b"VlLs" && b.get(s.data.start..s.data.start+8)?==b"\0\0\0\x01Objc" =>
++                return object(b,s.data.start+8),
++            _=>return None,
++        }
++    };
++    if field.kind != b"Objc" {return None}
++    object(b,field.data.start)
++}
++fn light_mode(b:&[u8],o:&Object,k:&[u8])->Option<BlendMode> {
++    match enum_value(b,o,k)? {
++        b"normal"|b"Nrml"=>Some(BlendMode::Normal),
++        b"multiply"|b"Mltp"=>Some(BlendMode::Multiply),
++        b"screen"|b"Scrn"=>Some(BlendMode::Screen),
++        _=>None
++    }
++}
++fn read_light(b:&[u8],root:&Object,bevel:bool,f:&Format)->Option<NativeLighting>{
++    let o=light_object(b,root,bevel)?;
++    let flag=|k:&[u8]|{let v=o.field(k)?;(v.kind==b"bool").then(||b[v.data.start]!=0)};
++    if !flag(b"present")? || flag(b"uglg")? {return None}
++    let color_at=|k:&[u8],pct:&[u8]|{
++        let (rgb,ink_percent)=color(b,&object(b,o.field(k)?.data.start)?,f)?;
++        Some(ColorOverlay{rgb,ink_percent,percent:unit(b,&o,pct)?,enabled:true})
++    };
++    let val=|k:&[u8]|unit(b,&o,k);
++    let mut s=NativeLighting{enabled:flag(b"enab")?,size:val(b"blur")?,angle:val(b"lagl")?,altitude:0.,depth:0.,soften:0.,
++        distance:0.,spread:0.,noise:0.,dark:if bevel {color_at(b"sdwC",b"sdwO")?} else {color_at(b"Clr ",b"Opct")?},
++        light:None,dark_blend:light_mode(b,&o,if bevel{b"sdwM"}else{b"Md  "})?,light_blend:BlendMode::Normal,down:false};
++    if bevel {
++        if enum_value(b,&o,b"bvlS")? != b"InrB" || enum_value(b,&o,b"bvlT")? != b"SfBL" ||
++            flag(b"useTexture")==Some(true) || flag(b"useShape")==Some(true) {return None}
++        s.altitude=val(b"Lald")?;s.depth=val(b"srgR")?;s.soften=val(b"Sftn")?;
++        s.down=match enum_value(b,&o,b"bvlD")? { b"In  "=>false,b"Out "=>true,_=>return None };
++        s.light=Some(color_at(b"hglC",b"hglO")?);s.light_blend=light_mode(b,&o,b"hglM")?;
++    } else { s.distance=val(b"Dstn")?;s.spread=val(b"Ckmt")?;s.noise=val(b"Nose")?; }
++    Some(s)
++}
++fn write_light(b:&mut [u8], bevel:bool, old:&NativeLighting, new:&NativeLighting)->Option<()> {
++    let o=light_object(b,&root(b)?,bevel)?;
++    let mut edits=Vec::new();
++    if old.enabled!=new.enabled {
++        let fld=o.field(b"enab")?;if fld.kind!=b"bool"{return None}
++        edits.push((fld.data.clone(),vec![new.enabled as u8]));
++    }
++    let mut pairs:Vec<(&[u8],f64,f64)>=vec![(b"blur",old.size,new.size),(b"lagl",old.angle,new.angle)];
++    if bevel {
++        pairs.extend([(b"Lald".as_slice(),old.altitude,new.altitude),(b"srgR",old.depth,new.depth),
++            (b"Sftn",old.soften,new.soften),(b"sdwO",old.dark.percent,new.dark.percent),
++            (b"hglO",old.light.as_ref()?.percent,new.light.as_ref()?.percent)]);
++    } else {
++        pairs.extend([(b"Dstn".as_slice(),old.distance,new.distance),(b"Ckmt",old.spread,new.spread),
++            (b"Nose",old.noise,new.noise),(b"Opct",old.dark.percent,new.dark.percent)]);
++    }
++    for (k,a,z) in pairs {
++        if a!=z {
++            let fld=o.field(k)?;
++            if fld.kind!=b"UntF" || fld.data.len()!=12 || !z.is_finite(){return None}
++            edits.push((fld.data.end-8..fld.data.end,z.to_be_bytes().to_vec()));
++        }
++    }
++    for (r,bytes) in edits { b.get_mut(r)?.copy_from_slice(&bytes); }
++    Some(())
 +}
 +fn enumeration(class: &[u8], value: &[u8]) -> Vec<u8> {
 +    let mut v = Vec::new();
@@ -3849,6 +3986,9 @@ index 0000000..8d7f68e
 +            out = edit_one(&out, old.get(g), next.get(g)?, g, f)?;
 +        }
 +    }
++    for (bevel, before, after) in [(true, &old.bevel, &next.bevel),(false,&old.shadow,&next.shadow)] {
++        if before != after { write_light(&mut out,bevel,before.as_ref()?,after.as_ref()?)?; }
++    }
 +    Some(out)
 +}
 +#[cfg(test)]
@@ -3899,7 +4039,7 @@ index 0000000..8d7f68e
 +        assert!(old.stroke.is_none());
 +        s.size = 7.;
 +        g.color.percent = 47.;
-+        let next = EdgeStyles { stroke: Some(s), glow: Some(g), ..Default::default() };
++        let next = EdgeStyles { stroke: Some(s), glow: Some(g), ..old.clone() };
 +        let saved = update_edges(Some(&source), &old, &next, &f).unwrap();
 +        let parsed = root(&saved).unwrap();
 +        assert_eq!(&saved[parsed.field(b"GrFl").unwrap().data.clone()], sibling);
@@ -6010,7 +6150,7 @@ index 0000000..d942d0d
 +                    &BTreeMap::from([(ix, style)]), &BTreeMap::new(), |_| Ok(std::mem::take(&mut px)), &merged).unwrap();
 +}
 diff --git a/crates/gpu/src/canvas.rs b/crates/gpu/src/canvas.rs
-index 4efaa63..f04ef92 100644
+index 4efaa63..eeefb23 100644
 --- a/crates/gpu/src/canvas.rs
 +++ b/crates/gpu/src/canvas.rs
 @@ -11,19 +11,22 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
@@ -6267,14 +6407,15 @@ index 4efaa63..f04ef92 100644
          if alone {
              self.remake = None;
          }
-@@ -12630,14 +12726,26 @@ impl Canvas {
+@@ -12630,14 +12726,27 @@ impl Canvas {
                  // is, though it has no paint
                  let filters =
                      item_layers(doc, item).iter().any(|id| doc.layer(*id).is_some_and(|l| l.filter.is_some()));
 -                let painted = if filters { full } else { self.painted(&more).intersect(full) };
 +                let mut painted = if filters { full } else { self.painted(&more).intersect(full) };
 +                let radius=more.iter().filter_map(|id|doc.layer(*id)).flat_map(|l|[l.edges.stroke.as_ref(),l.edges.glow.as_ref()])
-+                    .flatten().filter(|s|s.color.enabled).map(|s|s.size.ceil() as i32+1).max().unwrap_or(0);
++                    .flatten().filter(|s|s.color.enabled).map(|s|s.size.ceil() as i32+1)
++                    .chain(more.iter().filter_map(|id|doc.layer(*id)?.edges.shadow.as_ref()).map(|s|s.radius().ceil() as i32+1)).max().unwrap_or(0);
 +                if radius>0 && !painted.is_empty(){painted=IRect::new(painted.x0-radius,painted.y0-radius,painted.x1+radius,painted.y1+radius).intersect(full);}
                  if painted.is_empty() {
                      continue;
@@ -6296,7 +6437,7 @@ index 4efaa63..f04ef92 100644
                  // brought back now (the slow part, so the time taken counts), the staged pixels sent
                  // on now and then so they don't pile up
                  staged += more.len();
-@@ -12763,6 +12871,14 @@ impl Canvas {
+@@ -12763,6 +12872,14 @@ impl Canvas {
          self.invalidate();
      }
  
@@ -6311,7 +6452,7 @@ index 4efaa63..f04ef92 100644
      /// The most uniform slots `op` takes in a render (among `ops`, the render's work): a liquify
      /// drag's stamps one each, a transform one for each layer it moves (those the same render adds
      /// too), a filter one for each halving of a wide blur and its passes; the rest one or none.
-@@ -12937,6 +13053,19 @@ impl Canvas {
+@@ -12937,6 +13054,19 @@ impl Canvas {
                          self.composite_items(gpu, doc, encoder, uniforms, rect, &members, false, stack, current);
                          continue;
                      }
@@ -6331,7 +6472,7 @@ index 4efaa63..f04ef92 100644
                      let Some(view) = self.composite_group(gpu, doc, encoder, uniforms, rect, id) else { continue };
                      let uniform = LayerUniform {
                          opacity: layer.opacity.clamp(0.0, 1.0) * look.opacity,
-@@ -13027,21 +13156,56 @@ impl Canvas {
+@@ -13027,21 +13157,56 @@ impl Canvas {
          }
          let view = if at == 0 { view } else { inner.second().1 };
          let uniform = LayerUniform { opacity, blend: base.blend.id(), tint: look.tint, ..Default::default() };
@@ -6391,7 +6532,7 @@ index 4efaa63..f04ef92 100644
      /// One paint layer (through its mask, with the stroke being drawn on it or its mask) onto a
      /// stack whose result is in its first texture (`current` 0) or its second (1). `role`: in a
      /// clipping group, its base (CLIP_BASE: at full, the group taking its opacity and mode) or a
-@@ -13089,6 +13253,11 @@ impl Canvas {
+@@ -13089,6 +13254,11 @@ impl Canvas {
              .filter(|f| stroke.is_none() && self.selection.is_some() && (f.layer == layer.id || Some(f.layer) == mask));
          let uniform = LayerUniform {
              opacity: opacity * look.opacity,
@@ -6403,7 +6544,7 @@ index 4efaa63..f04ef92 100644
              tint: look.tint,
              stroke_mode: match stroke.map(|s| s.style.tool) {
                  None => STROKE_NONE,
-@@ -13114,19 +13283,56 @@ impl Canvas {
+@@ -13114,19 +13284,80 @@ impl Canvas {
          .with_dual(stroke.as_ref())
          .with_fill(fill, mask);
          let mask_view = mask_view.unwrap_or(&self.stroke_view);
@@ -6440,7 +6581,9 @@ index 4efaa63..f04ef92 100644
 +        }
 +        let stroke_fx=layer.edges.stroke.as_ref().filter(|s|s.color.enabled && s.size>0. && s.color.percent>0.);
 +        let glow_fx=layer.edges.glow.as_ref().filter(|s|s.color.enabled && s.size>0. && s.color.percent>0.);
-+        let radius=stroke_fx.into_iter().chain(glow_fx).map(|s|s.size).fold(0.,f64::max);
++        let bevel=layer.edges.bevel.as_ref().filter(|s|s.enabled && s.size>0.);
++        let shadow=layer.edges.shadow.as_ref().filter(|s|s.enabled && s.dark.percent>0.);
++        let radius=bevel.into_iter().chain(shadow).map(|s|s.radius().max(1.)).chain(stroke_fx.into_iter().chain(glow_fx).map(|s|s.size)).fold(0.,f64::max);
 +        let edge=(radius>0.).then(||self.edges_cache.get(self,gpu,encoder,layer.id,radius,view)).flatten();
 +        let total_opacity=uniform.opacity;
 +        let original=if edge.is_some() && total_opacity<1. {
@@ -6461,11 +6604,33 @@ index 4efaa63..f04ef92 100644
 +                print_origin:[field.origin[0],field.origin[1],field.scale,mode],..Default::default()};
 +            self.draw_onto(gpu,encoder,uniforms,rect,&field.view,clipping,mask_view,u,fx.blend,stack,current);
 +        };
++        let draw_light=|encoder:&mut wgpu::CommandEncoder, uniforms:&mut UniformData,current:&mut usize,
++                        fx:&procraft_engine::document::NativeLighting,mode:i32|{
++            let Some(field)=&edge else{return};
++            let (color,blend)=if mode==5 {
++                let Some(light)=&fx.light else{return};(light,fx.light_blend)
++            }else{(&fx.dark,fx.dark_blend)};
++            if color.percent<=0.{return}
++            let [_,r,g,b]=color.rgb.to_be_bytes();
++            let angle=fx.angle.to_radians();let sign=if fx.down{-1.}else{1.};
++            let u=LayerUniform{opacity:uniform.opacity,blend:blend.id(),clipped:uniform.clipped,clip_masked:uniform.clip_masked,
++                grain:-9,solid:[r as f32/255.,g as f32/255.,b as f32/255.,(color.percent/100.) as f32],
++                grain_start:[fx.size as f32,(fx.spread/100.) as f32,fx.distance as f32,(fx.noise/100.) as f32],
++                print_ink:[(angle.cos()*sign) as f32,(-angle.sin()*sign) as f32,(fx.depth/100.) as f32,fx.altitude.to_radians() as f32],
++                color_overlay:[fx.soften as f32,0.,0.,0.],
++                print_origin:[field.origin[0],field.origin[1],field.scale,mode],..Default::default()};
++            self.draw_onto(gpu,encoder,uniforms,rect,&field.view,clipping,mask_view,u,blend,stack,current);
++        };
++        if let Some(s)=shadow{draw_light(encoder,uniforms,current,s,3);}
 +        let role=uniform.clipped;
 +        if let Some(fx)=glow_fx {draw_edge(encoder,uniforms,current,fx,1,role);}
 +        if let Some(fx)=stroke_fx.filter(|s|s.position==0){draw_edge(encoder,uniforms,current,fx,2,role);}
 +        self.draw_onto_with_print(gpu,encoder,uniforms,rect,view,clipping,mask_view,uniform,printing,blend,stack,current);
 +        if let Some(fx)=stroke_fx.filter(|s|s.position!=0){draw_edge(encoder,uniforms,current,fx,2,role);}
++        if let Some(b)=bevel {
++            draw_light(encoder,uniforms,current,b,4);
++            draw_light(encoder,uniforms,current,b,5);
++        }
 +        if let Some(original)=original {
 +            let mix=LayerUniform{grain:-10,opacity:total_opacity,..Default::default()};
 +            self.draw_onto(gpu,encoder,uniforms,rect,original,None,&self.stroke_view,mix,BlendMode::Multiply,stack,current);
@@ -6473,7 +6638,7 @@ index 4efaa63..f04ef92 100644
      }
  
      /// `view` (a layer or a group's result) drawn onto a stack: "over" for normal (atop for a
-@@ -13147,6 +13353,32 @@ impl Canvas {
+@@ -13147,6 +13378,32 @@ impl Canvas {
          stack: &Stack<'_>,
          current: &mut usize,
      ) {
@@ -6506,7 +6671,7 @@ index 4efaa63..f04ef92 100644
          let offset = uniforms.push(&uniform);
          // the base clipped to and its mask
          let (clip, clip_mask) = clip.unwrap_or((&self.stroke_view, &self.stroke_view));
-@@ -13163,12 +13395,15 @@ impl Canvas {
+@@ -13163,12 +13420,15 @@ impl Canvas {
              scissor(&mut pass, rect);
              pass.set_pipeline(match uniform.clipped {
                  // nothing below read (the backdrop bound is any)
@@ -6525,7 +6690,7 @@ index 4efaa63..f04ef92 100644
              pass.draw(0..3, 0..1);
          } else {
              let second = stack.second().1;
-@@ -13176,9 +13411,12 @@ impl Canvas {
+@@ -13176,9 +13436,12 @@ impl Canvas {
              let bind = self.quad_masked(gpu, [view, stroke, clip, backdrop], mask, clip_mask);
              let mut pass = render_pass(encoder, "blend", target, wgpu::LoadOp::Load);
              scissor(&mut pass, rect);
@@ -6539,7 +6704,7 @@ index 4efaa63..f04ef92 100644
              pass.draw(0..3, 0..1);
              *current = 1 - *current;
          }
-@@ -14722,6 +14960,7 @@ impl Canvas {
+@@ -14722,6 +14985,7 @@ impl Canvas {
          all.extend(self.tip_backup.as_ref());
          all.extend(self.second_tip_backup.as_ref());
          all.extend(self.fragments.textures());
@@ -6547,7 +6712,7 @@ index 4efaa63..f04ef92 100644
          all.extend(self.composite_second.made());
          all.extend(self.trace.as_ref().map(|t| &t.texture));
          all.extend(self.scratch.made());
-@@ -14917,6 +15156,7 @@ impl Pipelines {
+@@ -14917,6 +15181,7 @@ impl Pipelines {
          };
          let stamp_layout = layout("stamp", &[Some(&uniform_layout), Some(&brush_layout)]);
          let composite_layout = layout("composite", &[Some(&quad_layout), Some(&uniform_layout)]);
@@ -6555,7 +6720,7 @@ index 4efaa63..f04ef92 100644
          let display_pipeline_layout = layout("display", &[Some(&sampled_layout), Some(&uniform_layout)]);
          let lut_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
              label: Some("colour table"),
-@@ -15388,6 +15628,8 @@ impl Pipelines {
+@@ -15388,6 +15653,8 @@ impl Pipelines {
              )
          };
          Pipelines {
@@ -6564,7 +6729,7 @@ index 4efaa63..f04ef92 100644
              layer: full("layer", "fs_layer", Some(PREMULTIPLIED_OVER)),
              layer_atop: full("layer atop", "fs_layer", Some(ATOP)),
              blend: full("blend", "fs_blend", None),
-@@ -16195,6 +16437,47 @@ pub struct ReadyToPark {
+@@ -16195,6 +16462,47 @@ pub struct ReadyToPark {
  }
  
  impl ReadyToPark {
@@ -6612,12 +6777,12 @@ index 4efaa63..f04ef92 100644
      /// Of a layer's pixels (premultiplied RGBA, `width` x `height`).
      pub fn of(rgba: &[u8], width: u32, height: u32) -> ReadyToPark {
          let pictures = Pictures::of(rgba, width, height);
-@@ -16616,9 +16899,9 @@ fn group_levels(doc: &Document) -> usize {
+@@ -16616,9 +16924,9 @@ fn group_levels(doc: &Document) -> usize {
  fn plain(doc: &Document, id: LayerId) -> bool {
      match doc.layer(id) {
          Some(l) if l.kind == LayerKind::Mask => true,
 -        Some(l) if l.blend != BlendMode::Normal => false,
-+        Some(l) if l.blend != BlendMode::Normal || [l.edges.stroke.as_ref(),l.edges.glow.as_ref()].into_iter().flatten().any(|s|s.color.enabled && s.blend!=BlendMode::Normal) => false,
++        Some(l) if l.blend != BlendMode::Normal || l.edges.shadow.as_ref().is_some_and(|s| s.enabled && s.dark_blend!=BlendMode::Normal) || l.edges.bevel.as_ref().is_some_and(|s| s.enabled && (s.dark_blend!=BlendMode::Normal || s.light_blend!=BlendMode::Normal)) || [l.edges.stroke.as_ref(),l.edges.glow.as_ref()].into_iter().flatten().any(|s|s.color.enabled && s.blend!=BlendMode::Normal) => false,
          // a filter layer runs its filter over what is below it
 -        Some(l) if l.filter.is_some() => false,
 +        Some(l) if l.filter.is_some() || (l.section_blend==Some(*b"pass") && l.opacity<1.) => false,
@@ -7195,7 +7360,7 @@ index ab4a245..87b1ba7 100644
      GpuMemory, best_gpu, choose_gpu, gpu_memory, gpus_to_choose, know_gpu_memory, passed_over, prefer_gpu,
      preferred_gpu,
 diff --git a/crates/gpu/src/shaders/composite.wgsl b/crates/gpu/src/shaders/composite.wgsl
-index a10eb34..546f3c0 100644
+index a10eb34..f1c052d 100644
 --- a/crates/gpu/src/shaders/composite.wgsl
 +++ b/crates/gpu/src/shaders/composite.wgsl
 @@ -61,6 +61,9 @@ struct LayerUniform {
@@ -7229,20 +7394,38 @@ index a10eb34..546f3c0 100644
      if (lu.tint.a > 0.0) {
          // screen, premultiplied: black leaves the layer as it is
          c = vec4<f32>(mix(c.rgb, c.rgb + lu.tint.rgb * (vec3<f32>(c.a) - c.rgb), lu.tint.a), c.a);
-@@ -356,6 +364,36 @@ fn layer_color(p: vec2<i32>) -> vec4<f32> {
+@@ -356,6 +364,54 @@ fn layer_color(p: vec2<i32>) -> vec4<f32> {
      return c * lu.opacity;
  }
  
 +fn layer_color(p: vec2<i32>) -> vec4<f32> {
 +    if(lu.grain == -9){
-+        let rel=p-lu.print_origin.xy;
++        var rel=p-lu.print_origin.xy;
++        if(lu.print_origin.w==3){rel+=vec2<i32>(round(lu.print_ink.xy*lu.grain_start.z));}
 +        let at=rel/lu.print_origin.z;
 +        if(any(rel<vec2<i32>(0)) || any(at>=vec2<i32>(textureDimensions(layer_tex)))){return vec4<f32>(0.);}
 +        let field=textureLoad(layer_tex,at,0);
 +        let distance=(round(field.r*255.)*256.+round(field.g*255.)-32768.)/32.;
 +        let size=lu.grain_start.x;
 +        var strength=0.;
-+        if(lu.print_origin.w==1){
++        if(lu.print_origin.w==3){
++            let spread=size*lu.grain_start.y;
++            strength=1.-smoothstep(spread-.5,max(spread+.5,size),distance);
++            let noise=fract(sin(dot(vec2<f32>(p),vec2<f32>(12.9898,78.233)))*43758.5453);
++            strength=clamp(strength+(noise-.5)*2.*min(strength,1.-strength)*lu.grain_start.w,0.,1.);
++        }else if(lu.print_origin.w>=4){
++            let step=max(1,i32(ceil((1.+lu.color_overlay.x)/f32(lu.print_origin.z))));
++            let bound=vec2<i32>(textureDimensions(layer_tex))-1;
++            let dx=vec2<i32>(step,0);let dy=vec2<i32>(0,step);
++            let pack=vec2<f32>(65280.,255.)/32.;
++            let gx=dot(textureLoad(layer_tex,clamp(at+dx,vec2<i32>(0),bound),0).rg-textureLoad(layer_tex,clamp(at-dx,vec2<i32>(0),bound),0).rg,pack);
++            let gy=dot(textureLoad(layer_tex,clamp(at+dy,vec2<i32>(0),bound),0).rg-textureLoad(layer_tex,clamp(at-dy,vec2<i32>(0),bound),0).rg,pack);
++            let slope=max(0.,1.+min(0.,distance)/max(size,.5))*lu.print_ink.z;
++            let n=normalize(vec3<f32>(vec2<f32>(gx,gy)*slope/(2.*f32(step*lu.print_origin.z)),1.));
++            let light=vec3<f32>(lu.print_ink.xy*cos(lu.print_ink.w),sin(lu.print_ink.w));
++            let shade=dot(n,light)-light.z;
++            strength=field.b*clamp(select(-shade,shade,lu.print_origin.w==5),0.,1.);
++        }else if(lu.print_origin.w==1){
 +            let spread=size*lu.grain_start.y;
 +            let t=clamp((distance-spread)/max(size-spread,0.5),0.,1.);
 +            strength=(1.-smoothstep(0.,1.,t))*(1.-field.b);
@@ -7266,7 +7449,7 @@ index a10eb34..546f3c0 100644
  // Normal layers: blended "over" by the pipeline
  @fragment
  fn fs_layer(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-@@ -368,7 +406,11 @@ fn fs_layer(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+@@ -368,7 +424,11 @@ fn fs_layer(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
  @fragment
  fn fs_blend(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
      let p = vec2<i32>(pos.xy);
@@ -8251,7 +8434,7 @@ index 68a4edb..725e6b2 100644
              }
          }
 diff --git a/ios/ProCraft/CanvasScreen.swift b/ios/ProCraft/CanvasScreen.swift
-index d81d75c..1ba7e6e 100644
+index d81d75c..af80bea 100644
 --- a/ios/ProCraft/CanvasScreen.swift
 +++ b/ios/ProCraft/CanvasScreen.swift
 @@ -91,6 +91,7 @@ struct CanvasScreen: View {
@@ -8276,7 +8459,7 @@ index d81d75c..1ba7e6e 100644
                          ),
                          initial: true
                      ) { _, room in model.layoutRoom(room) }
-@@ -444,6 +446,41 @@ struct CanvasScreen: View {
+@@ -444,6 +446,42 @@ struct CanvasScreen: View {
              .sized(screen)
          }
          .ignoresSafeArea()
@@ -8298,6 +8481,7 @@ index d81d75c..1ba7e6e 100644
 +                            .id(selection.layer)
 +                            .frame(width: box.width, height: box.height)
 +                            .clipShape(RoundedRectangle(cornerRadius: 17, style: .continuous))
++                            .overlay { RoundedRectangle(cornerRadius: 17, style: .continuous).strokeBorder(Pc.glassMenuEdge, lineWidth: 1).allowsHitTesting(false) }
 +                            .shadow(color: .black.opacity(0.32), radius: 12, y: 3)
 +                            .position(x: box.midX - window.minX, y: box.midY - window.minY)
 +                            .accessibilityAddTraits(.isModal)
@@ -8318,7 +8502,7 @@ index d81d75c..1ba7e6e 100644
          // a video's frames come in too, but not on a model, where a picture is placed on the surface
          .filePicker(isPresented: asked(.file), types: model.scene.open ? [UTType.image] : [UTType.image, UTType.movie]) { urls in
              if let url = urls.first {
-@@ -612,14 +649,14 @@ private struct PanelHost: View {
+@@ -612,14 +650,14 @@ private struct PanelHost: View {
      /// where it always is. None from a half where it always is.
      private func moved(_ left: Bool, _ index: Int, _ width: CGFloat, nudge: CGFloat = 0) -> BarHang? {
          let half: LayoutBar = left ? .topLeft : .topRight
@@ -8335,7 +8519,7 @@ index d81d75c..1ba7e6e 100644
              gap: Float(Pc.popoverGap), arrowHeight: Float(Pc.arrowHeight * k)
          )
      }
-@@ -773,6 +810,11 @@ final class CanvasViewController: UIViewController, UIPencilInteractionDelegate
+@@ -773,6 +811,11 @@ final class CanvasViewController: UIViewController, UIPencilInteractionDelegate
          leave = model.onClose
          canvas = CanvasView(session: model.session)
          super.init(nibName: nil, bundle: nil)
@@ -9304,16 +9488,16 @@ index bd6174e..ee18473 100644
      func duplicate(_ l: LayerInfo) {
 diff --git a/ios/ProCraft/LayerEffectsEditor.swift b/ios/ProCraft/LayerEffectsEditor.swift
 new file mode 100644
-index 0000000..21f74b2
+index 0000000..b52359f
 --- /dev/null
 +++ b/ios/ProCraft/LayerEffectsEditor.swift
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,269 @@
 +import SwiftUI
 +
 +private enum EffectTab: Hashable {
-+    case overlay, stroke, glow
++    case overlay, stroke, glow, bevel, shadow
 +    var title: String {
-+        switch self { case .overlay: "颜色叠加"; case .stroke: "描边"; case .glow: "外发光" }
++        switch self { case .overlay: "颜色叠加"; case .stroke: "描边"; case .glow: "外发光"; case .bevel: "斜面和浮雕"; case .shadow: "投影" }
 +    }
 +}
 +
@@ -9325,6 +9509,7 @@ index 0000000..21f74b2
 +    @State private var tab: EffectTab
 +    private let stroke: EdgeSettings?
 +    private let glow: EdgeSettings?
++    private let available: [EffectTab]
 +
 +    init(model: CanvasModel, layer: UInt64, settings: OverlaySettings?, onClose: @escaping () -> Void) {
 +        self.model = model
@@ -9335,25 +9520,56 @@ index 0000000..21f74b2
 +        let glow = model.session.edgeEffect(id: layer, glow: true)
 +        self.stroke = stroke
 +        self.glow = glow
-+        _tab = State(initialValue: stroke?.color.enabled == true ? .stroke : glow?.color.enabled == true ? .glow : settings != nil ? .overlay : stroke != nil ? .stroke : .glow)
++        let bevel = model.session.lightingEffect(id: layer, bevel: true)
++        let shadow = model.session.lightingEffect(id: layer, bevel: false)
++        var tabs = [EffectTab]()
++        if settings != nil { tabs.append(.overlay) }
++        if stroke != nil { tabs.append(.stroke) }
++        if glow != nil { tabs.append(.glow) }
++        if bevel != nil { tabs.append(.bevel) }
++        if shadow != nil { tabs.append(.shadow) }
++        available = tabs
++        let active: EffectTab? = bevel?.enabled == true ? .bevel : shadow?.enabled == true ? .shadow :
++            stroke?.color.enabled == true ? .stroke : glow?.color.enabled == true ? .glow : nil
++        _tab = State(initialValue: active ?? tabs.first ?? .overlay)
++    }
++
++    private var choices: some View {
++        ForEach(available, id: \.self) { Text($0.title).tag($0) }
 +    }
 +
 +    var body: some View {
 +        VStack(spacing: 0) {
-+            Picker("图层样式", selection: $tab) {
-+                if settings != nil { Text(EffectTab.overlay.title).tag(EffectTab.overlay) }
-+                if stroke != nil { Text(EffectTab.stroke.title).tag(EffectTab.stroke) }
-+                if glow != nil { Text(EffectTab.glow.title).tag(EffectTab.glow) }
-+            }.pickerStyle(.segmented).padding(8)
++            if available.count > 3 {
++                HStack {
++                    Text("图层样式").font(.subheadline)
++                    Spacer()
++                    Picker("图层样式", selection: $tab) { choices }.pickerStyle(.menu)
++                }.padding(.horizontal, 12).frame(minHeight: 40)
++            } else {
++                Picker("图层样式", selection: $tab) { choices }.pickerStyle(.segmented).padding(8)
++            }
 +            switch tab {
 +            case .overlay:
-+                if let settings { PrintOverlayEditor(model: model, layer: layer, settings: settings, onClose: onClose) }
++                if let settings = model.session.colorOverlay(id: layer) { PrintOverlayEditor(model: model, layer: layer, settings: settings, onClose: onClose) }
++            case .bevel, .shadow:
++                if let value = model.session.lightingEffect(id: layer, bevel: tab == .bevel) {
++                    LightingControls(model: model, layer: layer, tab: tab, value: value, onClose: onClose).id(tab)
++                }
 +            case .stroke, .glow:
-+                if let value = tab == .glow ? glow : stroke {
++                if let value = model.session.edgeEffect(id: layer, glow: tab == .glow) {
 +                    EdgeControls(model: model, layer: layer, tab: tab, value: value, onClose: onClose).id(tab)
 +                }
 +            }
-+        }.background(Pc.valueGroup)
++        }
++        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
++        .foregroundStyle(Pc.panelTitle)
++        .tint(Pc.accent)
++        .background {
++            Rectangle().fill(.ultraThinMaterial)
++            Rectangle().fill(Pc.popoverFrost.opacity(0.66))
++        }
++        .environment(\.colorScheme, Look.shared.light ? .light : .dark)
 +    }
 +}
 +
@@ -9362,6 +9578,8 @@ index 0000000..21f74b2
 +    let layer: UInt64
 +    let tab: EffectTab
 +    @State var value: EdgeSettings
++    @State private var picker: OverlayHSB
++    @State private var choosingColor = false
 +    let onClose: () -> Void
 +    @State private var finished = false
 +
@@ -9371,6 +9589,7 @@ index 0000000..21f74b2
 +        self.tab = tab
 +        self.onClose = onClose
 +        _value = State(initialValue: value)
++        _picker = State(initialValue: OverlayHSB(rgb: value.color.srgb))
 +    }
 +
 +    private func set(_ change: (inout EdgeSettings) -> Void, enable: Bool = true) {
@@ -9379,6 +9598,14 @@ index 0000000..21f74b2
 +        change(&next)
 +        if model.session.previewEdgeEffect(id: layer, glow: tab == .glow, value: next, press: model.printPickerPress) { value = next }
 +    }
++    private func pick(_ next: OverlayHSB) {
++        picker = next
++        set {
++            $0.color.srgb = next.rgb
++            $0.color.inkPercent = model.overlayInkValues(srgb: next.rgb)
++        }
++    }
++
 +    private func finish(_ commit: Bool) {
 +        finished = true
 +        model.session.finishEdgeEffect(commit: commit)
@@ -9394,17 +9621,9 @@ index 0000000..21f74b2
 +    }
 +    var body: some View {
 +        VStack(spacing: 0) {
-+            HStack {
-+                Button { set({ $0.color.enabled.toggle() }, enable: false) } label: {
-+                    HStack { CheckBox(checked: value.color.enabled, fill: value.color.enabled ? Pc.accent : Pc.checkFill); Text(tab.title).fontWeight(.semibold) }
-+                }
-+                Spacer()
-+                Button("取消") { finish(false) }
-+                Button { finish(true) } label: {
-+                    Text("完成").fontWeight(.semibold).padding(.horizontal,12).padding(.vertical,5)
-+                        .foregroundStyle(.white).background(Pc.accent,in: Capsule())
-+                }
-+            }.buttonStyle(.plain).padding(.horizontal,12).frame(minHeight:44)
++            StyleHeader(title: tab.title, enabled: value.color.enabled,
++                        toggle: { set({ $0.color.enabled.toggle() }, enable: false) },
++                        cancel: { finish(false) }, done: { finish(true) })
 +            Divider()
 +            ScrollView {
 +                VStack(alignment:.leading,spacing:10) {
@@ -9421,19 +9640,33 @@ index 0000000..21f74b2
 +                        Text("正常").tag(UInt32(0)); Text("正片叠底").tag(UInt32(1)); Text("滤色").tag(UInt32(7))
 +                    }.pickerStyle(.segmented)
 +                    let rgb = value.color.srgb
-+                    ColorPicker("颜色", selection: Binding(get:{
-+                        Color(.sRGB, red:Double((rgb >> 16) & 255)/255, green:Double((rgb >> 8) & 255)/255, blue:Double(rgb & 255)/255)
-+                    },set:{ c in
-+                        let resolved = c.resolve(in: EnvironmentValues())
-+                        let component: (Float) -> UInt32 = { UInt32((min(1,max(0,$0))*255).rounded()) }
-+                        let packed = component(resolved.red) << 16 | component(resolved.green) << 8 | component(resolved.blue)
-+                        set { $0.color.srgb = packed; $0.color.inkPercent = model.overlayInkValues(srgb: packed) }
-+                    }),supportsOpacity:false)
++                    DisclosureGroup(isExpanded: $choosingColor) {
++                        HStack(spacing: 8) {
++                            OverlaySquare(hsb: picker, update: pick).frame(width: 140, height: 140)
++                            OverlayHueStrip(hue: picker.hue) { hue in
++                                var next = picker
++                                next.hue = hue
++                                pick(next)
++                            }.frame(width: 32, height: 140)
++                        }.frame(maxWidth: .infinity)
++                    } label: {
++                        HStack {
++                            Text("颜色").foregroundStyle(Pc.panelTitle)
++                            Spacer()
++                            let proof = value.color.inkPercent.flatMap { model.overlayP3(inkPercent: $0) }
++                            let c = OverlayRGB.components(proof ?? rgb)
++                            RoundedRectangle(cornerRadius: 5)
++                                .fill(Color(proof == nil ? .sRGB : .displayP3, red: Double(c[0]), green: Double(c[1]), blue: Double(c[2])))
++                                .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(Pc.glassMenuEdge) }
++                                .frame(width: 40, height: 22)
++                        }
++                    }
 +                    if let inks = value.color.inkPercent ?? model.overlayInkValues(srgb: rgb), inks.count == 4 {
 +                        ForEach(0..<4) { i in
 +                            slider(["C","M","Y","K"][i],value:inks[i],limit:100,unit:"%") { n in
 +                                var next = inks
 +                                next[i] = n
++                                if let display = model.overlayRGB(inkPercent: next) { picker = OverlayHSB(rgb: display, keepingHue: picker.hue) }
 +                                set { $0.color.inkPercent = next; $0.color.srgb = model.overlayRGB(inkPercent: next) ?? rgb }
 +                            }
 +                        }
@@ -9446,6 +9679,88 @@ index 0000000..21f74b2
 +    }
 +}
 +
++
++private struct StyleHeader: View {
++    let title: String
++    let enabled: Bool
++    let toggle: () -> Void
++    let cancel: () -> Void
++    let done: () -> Void
++    var body: some View {
++        HStack(spacing: 6) {
++            Button(action: toggle) {
++                HStack(spacing: 7) {
++                    CheckBox(checked: enabled, fill: enabled ? Pc.accent : Pc.checkFill)
++                    Text(title).font(.system(size: 16, weight: .semibold))
++                }.frame(minHeight: 44).contentShape(Rectangle())
++            }.accessibilityValue(enabled ? "已启用" : "已停用")
++            Spacer(minLength: 2)
++            Button("取消", action: cancel).foregroundStyle(Pc.menuInk).frame(minWidth: 44, minHeight: 44)
++            Button(action: done) {
++                Text("完成").fontWeight(.semibold).padding(.horizontal, 12).padding(.vertical, 5)
++                    .foregroundStyle(.white).background(Pc.accent, in: Capsule())
++                    .frame(minHeight: 44).contentShape(Rectangle())
++            }
++        }.buttonStyle(.plain).font(.system(size: 15)).padding(.horizontal, 12)
++    }
++}
++private struct LightingControls: View {
++    let model: CanvasModel
++    let layer: UInt64
++    let tab: EffectTab
++    @State var value: LightingSettings
++    let onClose: () -> Void
++    @State private var closed = false
++    private func preview(_ next: LightingSettings) {
++        if model.session.previewLighting(id: layer, bevel: tab == .bevel, value: next) { value = next }
++    }
++    private func finish(_ commit: Bool) {
++        closed = true
++        model.session.finishEdgeEffect(commit: commit)
++        model.refresh()
++        onClose()
++    }
++    private func control(_ title: String, _ key: WritableKeyPath<LightingSettings, Double>,
++                         _ range: ClosedRange<Double>, _ unit: String) -> some View {
++        VStack(spacing: 2) {
++            HStack { Text(title); Spacer(); Text("\(Int(value[keyPath: key].rounded()))\(unit)").monospacedDigit() }
++            Slider(value: Binding(get: { value[keyPath: key] }, set: { n in
++                var next = value
++                next[keyPath: key] = n
++                next.enabled = true
++                preview(next)
++            }), in: range, step: 1).accessibilityLabel(title)
++        }
++    }
++    var body: some View {
++        VStack(spacing: 0) {
++            StyleHeader(title: tab.title, enabled: value.enabled, toggle: {
++                var next = value
++                next.enabled.toggle()
++                preview(next)
++            }, cancel: { finish(false) }, done: { finish(true) })
++            Divider()
++            ScrollView {
++                VStack(alignment: .leading, spacing: 10) {
++                    if tab == .bevel { control("深度", \.depth, 1...1000, "%") }
++                    control("大小", \.size, 0...max(250,value.size), " px")
++                    control("角度", \.angle, -180...180, "°")
++                    if tab == .bevel {
++                        control("高度", \.altitude, 0...90, "°")
++                        control("软化", \.soften, 0...16, " px")
++                        control("高光不透明度", \.highlightPercent, 0...100, "%")
++                        control("阴影不透明度", \.shadowPercent, 0...100, "%")
++                    } else {
++                        control("距离", \.distance, 0...max(250,value.distance), " px")
++                        control("扩展", \.spread, 0...100, "%")
++                        control("不透明度", \.shadowPercent, 0...100, "%")
++                        control("杂色", \.noise, 0...100, "%")
++                    }
++                }.font(.subheadline).padding(12)
++            }
++        }.onDisappear { if !closed { model.session.finishEdgeEffect(commit: true); model.refresh() } }
++    }
++}
 diff --git a/ios/ProCraft/LayerListMetrics.swift b/ios/ProCraft/LayerListMetrics.swift
 new file mode 100644
 index 0000000..7f622e8
@@ -10880,10 +11195,10 @@ index 0000000..a25e251
 +}
 diff --git a/ios/ProCraft/PrintOverlayEditor.swift b/ios/ProCraft/PrintOverlayEditor.swift
 new file mode 100644
-index 0000000..6832ed7
+index 0000000..90733bd
 --- /dev/null
 +++ b/ios/ProCraft/PrintOverlayEditor.swift
-@@ -0,0 +1,406 @@
+@@ -0,0 +1,405 @@
 +import SwiftUI
 +
 +struct OverlayEditorSelection {
@@ -11035,7 +11350,6 @@ index 0000000..6832ed7
 +        }
 +        .foregroundStyle(Pc.panelTitle)
 +        .tint(Pc.accent)
-+        .background(Pc.popoverSolid)
 +        .environment(\.colorScheme, Look.shared.light ? .light : .dark)
 +        .onChange(of: focused) { old, _ in
 +            if let old, inputStart?.field == old { finishInput() }
