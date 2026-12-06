@@ -2032,7 +2032,7 @@ index 0000000..463bada
 +}
 diff --git a/crates/core/tests/paged_clipping.rs b/crates/core/tests/paged_clipping.rs
 new file mode 100644
-index 0000000..af15dc8
+index 0000000..b45a6f2
 --- /dev/null
 +++ b/crates/core/tests/paged_clipping.rs
 @@ -0,0 +1,47 @@
@@ -2044,7 +2044,7 @@ index 0000000..af15dc8
 +
 +#[test]
 +fn paged_clipping_matches_unlimited_render() {
-+    let Ok(gpu) = Gpu::headless() else { return };
++    let gpu = Gpu::headless().unwrap();
 +    keep_device(&gpu);
 +    set_layer_budget(8 << 30);
 +    let dir = std::env::temp_dir().join(format!("procraft-clip-{}",std::process::id()));
@@ -2060,7 +2060,7 @@ index 0000000..af15dc8
 +    let mut read=|n:usize| {
 +        let mut rgba=Vec::new();
 +        for y in 0..side { for x in 0..side {
-+            let alpha=if n==0 {0} else if n==6 {255} else if (x+2*y+11*n as u32)%64<32 {167} else {38};
++            let alpha=if n==0 {u8::from(x==0 && y==0)*255} else if n==6 {255} else if (x+2*y+11*n as u32)%64<32 {167} else {38};
 +            rgba.extend_from_slice(&[(x+21*n as u32) as u8,(2*y+3*n as u32) as u8,173,alpha]);
 +        }}
 +        Ok(PsdPixels{rgba,mask:None})
