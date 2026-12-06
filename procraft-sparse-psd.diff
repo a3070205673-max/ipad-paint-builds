@@ -4664,10 +4664,10 @@ index 0000000..561f5fd
 +}
 diff --git a/crates/engine/src/psd/smart.rs b/crates/engine/src/psd/smart.rs
 new file mode 100644
-index 0000000..ebed047
+index 0000000..b95a983
 --- /dev/null
 +++ b/crates/engine/src/psd/smart.rs
-@@ -0,0 +1,448 @@
+@@ -0,0 +1,459 @@
 +//! Photoshop embedded raster documents. The parent retains its native mask, effects, channels
 +//! and layer ID. Only its placement tags and the global embedded-file table are extended.
 +use super::preserve::{copy_range, decode, set_length, write_tag_data};
@@ -4815,6 +4815,17 @@ index 0000000..ebed047
 +    set_length(out, at, end - start, big)?;
 +    out.seek(SeekFrom::Start(end))?;
 +    Ok(())
++}
++
++// Photoshop advances by the declared tag size. The placement descriptor's own trailing
++// alignment must be counted, including when another tag immediately follows it.
++fn layer_tag(out: &mut impl Write, key: &[u8; 4], data: &[u8]) -> io::Result<()> {
++    out.write_all(b"8BIM")?;
++    out.write_all(key)?;
++    let size = u32::try_from(data.len().next_multiple_of(4)).map_err(|_| bad())?;
++    out.write_all(&size.to_be_bytes())?;
++    out.write_all(data)?;
++    pad(out, data.len() as u64, 4)
 +}
 +
 +fn resource(out: &mut impl Write, id: u16, data: &[u8]) -> io::Result<()> {
@@ -5010,13 +5021,10 @@ index 0000000..ebed047
 +                        r.rect
 +                    };
 +                    let (legacy, modern) = tags(bounds, p, h.resources.dpi.unwrap_or(72.));
-+                    out.write_all(b"8BIMPlLd")?;
-+                    write_tag_data(out, &legacy)?;
-+                    out.write_all(b"8BIMSoLd")?;
-+                    write_tag_data(out, &modern)?;
++                    layer_tag(out, b"PlLd", &legacy)?;
++                    layer_tag(out, b"SoLd", &modern)?;
 +                    if let Some(style) = p.style.as_ref().filter(|_| !r.modern_fx) {
-+                        out.write_all(b"8BIMlfx2")?;
-+                        write_tag_data(out, &overlay::update(None, style, f).ok_or_else(bad)?)?;
++                        layer_tag(out, b"lfx2", &overlay::update(None, style, f).ok_or_else(bad)?)?;
 +                    }
 +                    Ok(())
 +                })?;
@@ -5087,6 +5095,9 @@ index 0000000..ebed047
 +            let mut result = Buffer::new(Vec::new());
 +            write(&base[..], &mut result, &[(0, spec)].into()).unwrap();
 +            let buf = result.into_inner();
++            let legacy = buf.windows(8).position(|s| s == b"8BIMPlLd").unwrap();
++            let length = u32::from_be_bytes(buf[legacy + 8..legacy + 12].try_into().unwrap()) as usize;
++            assert_eq!(&buf[legacy + 12 + length..legacy + 20 + length], b"8BIMSoLd");
 +            let parsed = parse(&buf[..]).unwrap();
 +            assert_eq!(imported(&buf[..]).unwrap().get(&0), Some(&false));
 +            assert_eq!(parsed.records[0].name, "花瓣");
