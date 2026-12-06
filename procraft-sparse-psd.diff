@@ -5464,16 +5464,17 @@ index 63f39eb..91b3cdf 100644
              }
          }
 diff --git a/ios/ProCraft/CanvasModel.swift b/ios/ProCraft/CanvasModel.swift
-index 68a4edb..5250a27 100644
+index 68a4edb..f76dc2d 100644
 --- a/ios/ProCraft/CanvasModel.swift
 +++ b/ios/ProCraft/CanvasModel.swift
-@@ -59,6 +59,70 @@ final class CanvasModel {
+@@ -59,6 +59,71 @@ final class CanvasModel {
      let session: CanvasSession
      /// The artwork's folder in the gallery.
      let dir: String
 +    @ObservationIgnored private(set) lazy var photoshopExportTitle = PhotoshopExport(directory: dir).menuTitle
 +    private var previewOverlay: (id: UInt64, appearance: OverlaySettings)?
 +    var overlayEditor: OverlayEditorSelection?
++    var layerRename: LayerInfo?
 +    @ObservationIgnored private lazy var printPickerPress = session.overlayPress(dir: dir)
 +    @ObservationIgnored private let printPreparation = DispatchQueue(label: "ProCraft.printOverlays", qos: .userInitiated)
 +
@@ -5538,7 +5539,7 @@ index 68a4edb..5250a27 100644
      /// Back to the gallery, the artwork kept.
      @ObservationIgnored var onClose: () -> Void = {}
      /// What follows leaving the artwork (a file brought in), once it is left: dropped if it stays.
-@@ -312,6 +376,8 @@ final class CanvasModel {
+@@ -312,6 +377,8 @@ final class CanvasModel {
      private(set) var thumbnails: [UInt64: UIImage] = [:]
      /// The pixels' version each thumbnail was read at: read again only once its layer's is new.
      @ObservationIgnored private var thumbnailVersions: [UInt64: UInt64] = [:]
@@ -5547,7 +5548,7 @@ index 68a4edb..5250a27 100644
      /// The blend modes, for the letters on the layers' rows.
      @ObservationIgnored let blendModeList = blendModes()
  
-@@ -1213,13 +1279,17 @@ final class CanvasModel {
+@@ -1213,13 +1280,17 @@ final class CanvasModel {
  
      /// A picture the core made (premultiplied RGBA rows).
      static func image(_ t: ThumbnailImage) -> UIImage? {
@@ -5566,7 +5567,7 @@ index 68a4edb..5250a27 100644
                    bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
                    provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
                ) else { return nil }
-@@ -2191,20 +2261,48 @@ final class CanvasModel {
+@@ -2191,20 +2262,48 @@ final class CanvasModel {
      /// Reads again the thumbnails of the layers whose pixels changed since theirs was read (or have
      /// none), off the main thread.
      func refreshThumbnails() {
@@ -5623,7 +5624,7 @@ index 68a4edb..5250a27 100644
              }
          }
 diff --git a/ios/ProCraft/CanvasScreen.swift b/ios/ProCraft/CanvasScreen.swift
-index d81d75c..ccc1752 100644
+index d81d75c..de8b511 100644
 --- a/ios/ProCraft/CanvasScreen.swift
 +++ b/ios/ProCraft/CanvasScreen.swift
 @@ -91,6 +91,7 @@ struct CanvasScreen: View {
@@ -5648,7 +5649,7 @@ index d81d75c..ccc1752 100644
                          ),
                          initial: true
                      ) { _, room in model.layoutRoom(room) }
-@@ -444,6 +446,31 @@ struct CanvasScreen: View {
+@@ -444,6 +446,40 @@ struct CanvasScreen: View {
              .sized(screen)
          }
          .ignoresSafeArea()
@@ -5677,10 +5678,19 @@ index d81d75c..ccc1752 100644
 +                }
 +            }
 +        }
++        .accessibilityHidden(model.layerRename != nil)
++        .overlay {
++            if let target = model.layerRename {
++                LayerRenameDialog(original: target.name, cancel: { model.layerRename = nil }) { name in
++                    model.finishLayerRename(id: target.id, name: name)
++                }
++                .id(target.id)
++            }
++        }
          // a video's frames come in too, but not on a model, where a picture is placed on the surface
          .filePicker(isPresented: asked(.file), types: model.scene.open ? [UTType.image] : [UTType.image, UTType.movie]) { urls in
              if let url = urls.first {
-@@ -612,14 +639,14 @@ private struct PanelHost: View {
+@@ -612,14 +648,14 @@ private struct PanelHost: View {
      /// where it always is. None from a half where it always is.
      private func moved(_ left: Bool, _ index: Int, _ width: CGFloat, nudge: CGFloat = 0) -> BarHang? {
          let half: LayoutBar = left ? .topLeft : .topRight
@@ -5697,7 +5707,7 @@ index d81d75c..ccc1752 100644
              gap: Float(Pc.popoverGap), arrowHeight: Float(Pc.arrowHeight * k)
          )
      }
-@@ -773,6 +800,7 @@ final class CanvasViewController: UIViewController, UIPencilInteractionDelegate
+@@ -773,6 +809,7 @@ final class CanvasViewController: UIViewController, UIPencilInteractionDelegate
          leave = model.onClose
          canvas = CanvasView(session: model.session)
          super.init(nibName: nil, bundle: nil)
@@ -6454,6 +6464,32 @@ index ce7f94c..1a1d6d3 100644
      ])
  
      static let freeform = PcIcon(name: "freeform", width: 44.0, height: 44.0, parts: [
+diff --git a/ios/ProCraft/LayerActions.swift b/ios/ProCraft/LayerActions.swift
+index bd6174e..c490687 100644
+--- a/ios/ProCraft/LayerActions.swift
++++ b/ios/ProCraft/LayerActions.swift
+@@ -116,9 +116,18 @@ extension CanvasModel {
+         refresh()
+     }
+ 
+-    func rename(_ l: LayerInfo, _ name: String) {
+-        _ = session.renameLayer(id: l.id, name: name)
+-        refresh()
++    func beginLayerRename(_ layer: LayerInfo) {
++        guard !layer.locked else { return }
++        layerRename = layer
++    }
++
++    func finishLayerRename(id: UInt64, name: String) {
++        guard layerRename?.id == id else { return }
++        layerRename = nil
++        let value = name.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard !value.isEmpty, let layer = layers.first(where: { $0.id == id }),
++              !layer.locked, layer.name != value else { return }
++        if session.renameLayer(id: id, name: value) { refresh() }
+     }
+ 
+     func duplicate(_ l: LayerInfo) {
 diff --git a/ios/ProCraft/LayerListMetrics.swift b/ios/ProCraft/LayerListMetrics.swift
 new file mode 100644
 index 0000000..7f622e8
@@ -6508,8 +6544,131 @@ index 0000000..7f622e8
 +        min(56 * scale, max(0, listHeight) / 3)
 +    }
 +}
+diff --git a/ios/ProCraft/LayerRenameDialog.swift b/ios/ProCraft/LayerRenameDialog.swift
+new file mode 100644
+index 0000000..8c20467
+--- /dev/null
++++ b/ios/ProCraft/LayerRenameDialog.swift
+@@ -0,0 +1,117 @@
++import SwiftUI
++import UIKit
++
++struct LayerRenameDialog: View {
++    @State private var name: String
++    private let cancel: () -> Void
++    private let save: (String) -> Void
++
++    init(original: String, cancel: @escaping () -> Void, save: @escaping (String) -> Void) {
++        _name = State(initialValue: original)
++        self.cancel = cancel
++        self.save = save
++    }
++
++    private func submit(_ value: String) {
++        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
++        if !trimmed.isEmpty { save(trimmed) }
++    }
++
++    var body: some View {
++        let empty = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
++        ZStack {
++            Color.black.opacity(0.32)
++                .ignoresSafeArea()
++                .onTapGesture(perform: cancel)
++                .accessibilityHidden(true)
++            VStack(alignment: .leading, spacing: 14) {
++                Text("重命名图层")
++                    .font(.headline).foregroundStyle(Pc.panelTitle)
++                    .accessibilityAddTraits(.isHeader)
++                LayerNameField(text: $name, submit: submit)
++                    .frame(height: 44)
++                    .padding(.horizontal, 11)
++                    .background(Pc.valueGroup, in: RoundedRectangle(cornerRadius: 9))
++                HStack(spacing: 8) {
++                    Spacer()
++                    Button("取消", action: cancel)
++                        .foregroundStyle(Pc.menuInk)
++                        .keyboardShortcut(.cancelAction)
++                    Button { submit(name) } label: {
++                        Text("完成").fontWeight(.semibold)
++                            .padding(.horizontal, 14).padding(.vertical, 6)
++                            .foregroundStyle(.white)
++                            .background(Pc.accent, in: Capsule())
++                            .frame(minHeight: 44).contentShape(Rectangle())
++                    }
++                    .disabled(empty)
++                    .opacity(empty ? 0.45 : 1)
++                }
++                .buttonStyle(.plain)
++            }
++            .padding(.horizontal, 18).padding(.top, 17).padding(.bottom, 6)
++            .frame(maxWidth: 316)
++            .background(Pc.popoverSolid, in: RoundedRectangle(cornerRadius: 17))
++            .overlay { RoundedRectangle(cornerRadius: 17).strokeBorder(Pc.glassMenuEdge, lineWidth: 1).allowsHitTesting(false) }
++            .shadow(color: .black.opacity(0.25), radius: 12, y: 3)
++            .padding(.horizontal, 12)
++            .accessibilityElement(children: .contain)
++            .accessibilityAddTraits(.isModal)
++        }
++        .environment(\.colorScheme, Look.shared.light ? .light : .dark)
++    }
++}
++
++private struct LayerNameField: UIViewRepresentable {
++    @Binding var text: String
++    let submit: (String) -> Void
++
++    final class Field: UITextField, UITextFieldDelegate {
++        var change: ((String) -> Void)?
++        var submit: ((String) -> Void)?
++        private var selectedInitialName = false
++
++        override func didMoveToWindow() {
++            super.didMoveToWindow()
++            guard window != nil, !selectedInitialName else { return }
++            DispatchQueue.main.async { [weak self] in
++                guard let self, self.window != nil, !self.selectedInitialName, self.becomeFirstResponder() else { return }
++                self.selectedInitialName = true
++                self.selectedTextRange = self.textRange(from: self.beginningOfDocument, to: self.endOfDocument)
++            }
++        }
++
++        @objc func changed() { change?(text ?? "") }
++
++        func textFieldShouldReturn(_ textField: UITextField) -> Bool {
++            // The input method owns Return while it is choosing a Chinese candidate.
++            if markedTextRange == nil { submit?(text ?? "") }
++            return false
++        }
++    }
++
++    func makeUIView(context: Context) -> Field {
++        let field = Field()
++        field.text = text
++        field.font = .preferredFont(forTextStyle: .body)
++        field.adjustsFontForContentSizeCategory = true
++        field.textColor = UIColor(Pc.panelTitle)
++        field.tintColor = UIColor(Pc.accent)
++        field.keyboardAppearance = Look.shared.light ? .light : .dark
++        field.returnKeyType = .done
++        field.autocapitalizationType = .none
++        field.autocorrectionType = .no
++        field.accessibilityLabel = "图层名称"
++        field.accessibilityIdentifier = "layer.rename.name"
++        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
++        field.delegate = field
++        field.addTarget(field, action: #selector(Field.changed), for: .editingChanged)
++        return field
++    }
++
++    func updateUIView(_ field: Field, context: Context) {
++        field.change = { text = $0 }
++        field.submit = submit
++        // UIKit owns the selection and marked text for the lifetime of this edit.
++    }
++}
 diff --git a/ios/ProCraft/LayersPanel.swift b/ios/ProCraft/LayersPanel.swift
-index 4467be3..3ada1ee 100644
+index 4467be3..667132c 100644
 --- a/ios/ProCraft/LayersPanel.swift
 +++ b/ios/ProCraft/LayersPanel.swift
 @@ -2,6 +2,17 @@ import PhotosUI
@@ -6538,7 +6697,15 @@ index 4467be3..3ada1ee 100644
  private let dragScroll: CGFloat = 480
  /// A row's thumbnail (a group's line) held over by a dragged row long enough to take it.
  private let heldOutline = Color.white
-@@ -145,6 +155,8 @@ private final class LayersUi {
+@@ -126,7 +136,6 @@ private final class LayersUi {
+     /// it have come back.
+     var blendAt = -1
+     var belowShown = 1.0
+-    var renaming: UInt64?
+     var swiped: UInt64?
+     var titleMenu = false
+     /// The plus's menu, with the kinds of layer the plugins on add.
+@@ -145,6 +154,8 @@ private final class LayersUi {
      var squeeze: Squeeze?
      /// Where each row is on the screen.
      @ObservationIgnored var rows: [UInt64: CGRect] = [:]
@@ -6547,7 +6714,7 @@ index 4467be3..3ada1ee 100644
      /// The list on the screen, and the scroll view under it.
      @ObservationIgnored var listBox: CGRect = .zero
      @ObservationIgnored weak var scroller: UIScrollView?
-@@ -161,7 +173,8 @@ private final class LayersUi {
+@@ -161,7 +172,8 @@ private final class LayersUi {
  
      /// The layer whose row is at `y` on the screen.
      func row(at y: CGFloat) -> UInt64? {
@@ -6557,7 +6724,7 @@ index 4467be3..3ada1ee 100644
      }
  
      /// Blend modes opening under a layer: the rows under it go at once and the panel grows over
-@@ -212,7 +225,7 @@ private final class LayersUi {
+@@ -212,7 +224,7 @@ private final class LayersUi {
      /// row (with what goes with it) is lifted out, held by the finger from then on wherever it goes.
      func dragged(_ way: CGFloat, at: CGPoint, _ model: CanvasModel, _ l: LayerInfo) {
          guard !lifted else { return }
@@ -6566,7 +6733,7 @@ index 4467be3..3ada1ee 100644
          if at.x < listBox.minX - reach || at.x > listBox.maxX + reach, let frame = rows[l.id] {
              let corner = CGPoint(x: frame.minX, y: frame.minY + dragOffset)
              if HeldLayers.shared.lift(model, l, at: at, corner: corner, thumbnail: model.thumbnails[l.id]) {
-@@ -233,7 +246,7 @@ private final class LayersUi {
+@@ -233,7 +245,7 @@ private final class LayersUi {
          guard dragId == l.id else { return false }
          guard let frame = rows[l.id] else { return true }
          let y = frame.midY + dragOffset
@@ -6575,7 +6742,7 @@ index 4467be3..3ada1ee 100644
          if let step = following?.moved(rows: model.shownRows(rows), gap: gap, y: Float(y), now: CACurrentMediaTime()) {
              var way: [UInt64: CGFloat] = [:]
              for a in step.aside {
-@@ -251,8 +264,9 @@ private final class LayersUi {
+@@ -251,8 +263,9 @@ private final class LayersUi {
              }
          }
          // the list's own points are the interface's
@@ -6587,7 +6754,7 @@ index 4467be3..3ada1ee 100644
          let towards: CGFloat = if y < listBox.minY + edge {
              (y - listBox.minY - edge) / edge
          } else if y > listBox.maxY - edge {
-@@ -288,7 +302,7 @@ private final class LayersUi {
+@@ -288,7 +301,7 @@ private final class LayersUi {
              lifted = false
              return
          }
@@ -6596,7 +6763,7 @@ index 4467be3..3ada1ee 100644
          let place = rows[l.id].flatMap { frame in
              following?.moved(rows: model.shownRows(rows), gap: gap, y: Float(frame.midY + dragOffset), now: CACurrentMediaTime()).place
          }
-@@ -370,6 +384,7 @@ struct LayersPanel: View {
+@@ -370,6 +383,7 @@ struct LayersPanel: View {
      let maxHeight: CGFloat
      /// Floating in a window of its own (a plugin lets it): its frame; none while it hangs.
      var floating: FloatingFrame?
@@ -6604,7 +6771,7 @@ index 4467be3..3ada1ee 100644
      /// How tall the rows are together.
      @State private var listHeight: CGFloat = 0
      @State private var ui = LayersUi()
-@@ -377,14 +392,15 @@ struct LayersPanel: View {
+@@ -377,14 +391,15 @@ struct LayersPanel: View {
      var body: some View {
          let shown = model.layers.filter { !model.hidden($0) }
          let ids = shown.map(\.id)
@@ -6622,7 +6789,7 @@ index 4467be3..3ada1ee 100644
                  onTitle: { withAnimation(Motion.menuOpen) { ui.titleMenu.toggle() } }
              ) {
                  PcIconView(PcIcons.plusMedium, size: 41, color: Pc.panelGlyph)
-@@ -423,8 +439,8 @@ struct LayersPanel: View {
+@@ -423,8 +438,8 @@ struct LayersPanel: View {
                          }
                      }
                      .animation(Motion.rowMove, value: ids)
@@ -6633,7 +6800,7 @@ index 4467be3..3ada1ee 100644
                      .background {
                          GeometryReader { rows in
                              Color.clear
-@@ -446,10 +462,13 @@ struct LayersPanel: View {
+@@ -446,10 +461,13 @@ struct LayersPanel: View {
              }
              // as tall as its rows, up to what the screen leaves under the header; floating, it fills
              // its window
@@ -6648,7 +6815,7 @@ index 4467be3..3ada1ee 100644
                          .onAppear {
                              ui.listBox = list.frame(in: .global)
                              HeldLayers.shared.panelBox = ui.listBox
-@@ -467,11 +486,12 @@ struct LayersPanel: View {
+@@ -467,11 +485,12 @@ struct LayersPanel: View {
          // hanging from its button, its grabber tears it off into a window of its own, while a plugin
          // lets it
          .overlay(alignment: .top) {
@@ -6662,7 +6829,7 @@ index 4467be3..3ada1ee 100644
          .background(RowFingers(model: model, ui: ui).frame(width: 0, height: 0))
          .onDisappear {
              ui.stopDrag()
-@@ -479,11 +499,14 @@ struct LayersPanel: View {
+@@ -479,11 +498,14 @@ struct LayersPanel: View {
          }
          .onPreferenceChange(LayerFrames.self) {
              ui.rows = $0
@@ -6678,15 +6845,24 @@ index 4467be3..3ada1ee 100644
          .sheet(isPresented: Binding(get: { ui.filterList != nil }, set: { if !$0 { ui.filterList = nil } })) {
              FilterLayerList(filters: ui.filterList ?? [], onPick: { id in
                  ui.filterList = nil
-@@ -529,6 +552,7 @@ private struct LayerItem: View {
+@@ -505,7 +527,7 @@ struct LayersPanel: View {
+             case "add":
+                 ui.addKinds = model.layerKinds()
+             case "rename":
+-                ui.renaming = current.id
++                model.beginLayerRename(current)
+             default:
+                 break
+             }
+@@ -529,6 +551,7 @@ private struct LayerItem: View {
      var subtitle: String?
  
      private func tapped() {
-+        guard model.overlayEditor == nil else { return }
++        guard model.overlayEditor == nil, model.layerRename == nil else { return }
          let l = layer
          ui.swiped = nil
          let scene = model.scene
-@@ -553,6 +577,15 @@ private struct LayerItem: View {
+@@ -553,6 +576,15 @@ private struct LayerItem: View {
          }
      }
  
@@ -6696,18 +6872,30 @@ index 4467be3..3ada1ee 100644
 +        ui.options = nil
 +        ui.swiped = nil
 +        ui.changeBlend(nil, shown: shown)
-+        ui.renaming = layer.id
++        model.beginLayerRename(layer)
 +    }
 +
      var body: some View {
          let l = layer
          // dragged, or going with the row dragged (its mask, a group's layers)
-@@ -580,19 +613,20 @@ private struct LayerItem: View {
+@@ -567,11 +599,6 @@ private struct LayerItem: View {
+             bottomTrailingRadius: last ? listCorner : 0, topTrailingRadius: first ? listCorner : 0,
+             style: .circular
+         )
+-        let renaming = ui.renaming == l.id
+-        let onRenamed: (String) -> Void = {
+-            model.rename(l, $0)
+-            ui.renaming = nil
+-        }
+         VStack(spacing: 0) {
+             LayerSwipe(
+                 model: model, layer: l, open: ui.swiped == l.id, enabled: ui.dragId == nil,
+@@ -580,19 +607,20 @@ private struct LayerItem: View {
              ) {
                  if l.kind == .group {
                      GroupRow(
 -                        model: model, layer: l, shape: shape, renaming: renaming, onRenamed: onRenamed, onTap: tapped, held: held,
-+                        model: model, layer: l, shape: shape, renaming: renaming, onRenamed: onRenamed,
++                        model: model, layer: l, shape: shape,
 +                        onRename: rename, onTap: tapped, held: held,
                          closed: l.collapsed ? 1 : 0
                      )
@@ -6722,11 +6910,11 @@ index 4467be3..3ada1ee 100644
                              $0.current && (($0.kind == .mask && $0.parent == l.id) || (l.kind == .mask && l.parent == $0.id))
                          },
 -                        renaming: renaming, onRenamed: onRenamed, onTap: tapped,
-+                        renaming: renaming, onRenamed: onRenamed, onRename: rename, onTap: tapped,
++                        onRename: rename, onTap: tapped,
                          onBlend: {
                              ui.changeBlend(ui.blendFor == l.id ? nil : l.id, shown: shown)
                              ui.options = nil
-@@ -622,7 +656,7 @@ private struct LayerItem: View {
+@@ -622,7 +650,7 @@ private struct LayerItem: View {
              }
          }
          // (the drag, the rows aside and the squeeze go by the window; the rows by the interface)
@@ -6735,24 +6923,25 @@ index 4467be3..3ada1ee 100644
          .opacity(ui.blendAt >= 0 && ui.blendAt < index ? ui.belowShown : 1)
          .background(GeometryReader { g in
              Color.clear.preference(key: LayerFrames.self, value: [l.id: g.frame(in: .global)])
-@@ -815,7 +849,7 @@ private struct RowFingers: UIViewRepresentable {
+@@ -815,7 +843,7 @@ private struct RowFingers: UIViewRepresentable {
  
          /// Only on the rows: elsewhere two fingers are the canvas's.
          override func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
 -            ui?.row(at: g.location(in: nil).y) != nil && insidePanel(g.location(in: nil).x)
-+            model?.overlayEditor == nil && ui?.row(at: g.location(in: nil).y) != nil && insidePanel(g.location(in: nil).x)
++            model?.layerRename == nil && model?.overlayEditor == nil && ui?.row(at: g.location(in: nil).y) != nil && insidePanel(g.location(in: nil).x)
          }
  
          private func insidePanel(_ x: CGFloat) -> Bool {
-@@ -902,6 +936,7 @@ private struct LayersMenus: View {
+@@ -902,6 +930,8 @@ private struct LayersMenus: View {
      let model: CanvasModel
      let ui: LayersUi
      let maxHeight: CGFloat
 +    var floating = false
++    @State private var renameAfterDismissal: LayerInfo?
  
      private func closeAll() {
          withAnimation(Motion.menuClose) {
-@@ -944,11 +979,55 @@ private struct LayersMenus: View {
+@@ -944,11 +974,62 @@ private struct LayersMenus: View {
                  }
              }
          }
@@ -6786,6 +6975,12 @@ index 4467be3..3ada1ee 100644
 +                        .frame(width: ui.options == nil ? glassMenuWidth : 194)
 +                        .presentationBackground(Pc.panel)
 +                        .presentationCompactAdaptation(.popover)
++                        .onDisappear {
++                            if let target = renameAfterDismissal {
++                                renameAfterDismissal = nil
++                                model.beginLayerRename(target)
++                            }
++                        }
 +                    }
 +            }
 +        } else {
@@ -6799,7 +6994,8 @@ index 4467be3..3ada1ee 100644
 +        } else if let kinds = ui.addKinds {
 +            addMenu(kinds)
 +        } else if let id = ui.options, let layer = model.layers.first(where: { $0.id == id }) {
-+            LayerOptionsMenu(model: model, ui: ui, layer: layer, rowY: 0, maxHeight: maxHeight, anchored: true) {
++            LayerOptionsMenu(model: model, ui: ui, layer: layer, rowY: 0, maxHeight: maxHeight, anchored: true,
++                             onRename: { renameAfterDismissal = layer }) {
 +                closeAll()
 +            }
 +        }
@@ -6809,7 +7005,7 @@ index 4467be3..3ada1ee 100644
          ZStack(alignment: .topLeading) {
              if ui.titleMenu {
                  MenuDismissal { closeAll() }
-@@ -1009,7 +1088,7 @@ private struct LayersMenus: View {
+@@ -1009,7 +1090,7 @@ private struct LayersMenus: View {
          }
          // under the title row, whose foot is 60 down with the arrow above it; its left edge 43 left
          // of the panel's, as measured
@@ -6818,15 +7014,24 @@ index 4467be3..3ada1ee 100644
          .menuTransition(.top)
      }
  }
-@@ -1023,6 +1102,7 @@ private struct LayerOptionsMenu: View {
+@@ -1023,13 +1104,15 @@ private struct LayerOptionsMenu: View {
      /// The row's middle on the screen.
      let rowY: CGFloat
      let maxHeight: CGFloat
 +    var anchored = false
++    var onRename: (() -> Void)?
      let onDone: () -> Void
  
      private func act(_ option: LayerOption) {
-@@ -1078,11 +1158,23 @@ private struct LayerOptionsMenu: View {
+         let l = layer
+         switch option {
+         case .rename:
+-            ui.renaming = l.id
++            if let onRename { onRename() } else { model.beginLayerRename(l) }
+         case .ungroup:
+             model.ungroup(l)
+         case .flatten:
+@@ -1078,11 +1161,23 @@ private struct LayerOptionsMenu: View {
          // a plugin's actions for the layer, after the app's own
          let actions = model.panelPluginActions(.layer)
          let shape = RoundedRectangle(cornerRadius: 24, style: .circular)
@@ -6851,7 +7056,7 @@ index 4467be3..3ada1ee 100644
              ForEach(rows, id: \.option) { r in
                  let ink = r.enabled ? Pc.menuInk : Pc.menuDisabled
                  HStack(spacing: 0) {
-@@ -1139,7 +1231,7 @@ private struct LayerOptionsMenu: View {
+@@ -1139,7 +1234,7 @@ private struct LayerOptionsMenu: View {
          }
          .clipShape(shape)
          .shadow(color: .black.opacity(0.14), radius: 15, y: 6)
@@ -6860,7 +7065,7 @@ index 4467be3..3ada1ee 100644
          .menuTransition(.trailing)
      }
  }
-@@ -1489,13 +1581,16 @@ private struct BlendEditor: View {
+@@ -1489,13 +1584,14 @@ private struct BlendEditor: View {
  
  /// A layer's row.
  private struct LayerRow: View {
@@ -6871,18 +7076,18 @@ index 4467be3..3ada1ee 100644
      let shape: UnevenRoundedRectangle
      /// The layer whose mask is the current one: a darker blue.
      let owner: Bool
-     let renaming: Bool
-     let onRenamed: (String) -> Void
+-    let renaming: Bool
+-    let onRenamed: (String) -> Void
 +    let onRename: () -> Void
      let onTap: () -> Void
      let onBlend: () -> Void
      /// On a model: how far in it sits under its mesh, what it says under its name, the button that
-@@ -1524,13 +1619,14 @@ private struct LayerRow: View {
+@@ -1524,13 +1620,14 @@ private struct LayerRow: View {
                  .padding(.leading, 4)
                  .offset(y: mask ? 2 : masked ? -2 : 0)
              ZStack(alignment: .leading) {
 -                LockedName(layer: l, ink: ink, renaming: renaming, onRenamed: onRenamed)
-+                LockedName(layer: l, ink: ink, renaming: renaming, onRenamed: onRenamed,
++                LockedName(layer: l, ink: ink,
 +                           onRename: onRename, onTap: onTap)
                  if let tag = tag(l) {
                      Text(verbatim: tag)
@@ -6894,7 +7099,7 @@ index 4467be3..3ada1ee 100644
                          .offset(y: 17.5)
                  }
              }
-@@ -1549,21 +1645,24 @@ private struct LayerRow: View {
+@@ -1549,21 +1646,24 @@ private struct LayerRow: View {
              if mask {
                  Spacer().frame(width: 36)
              } else {
@@ -6925,7 +7130,7 @@ index 4467be3..3ada1ee 100644
          .background(RowFill(shape: shape, fill: fill, layer: l))
          .contentShape(Rectangle())
          .onTapGesture(perform: onTap)
-@@ -1605,9 +1704,53 @@ private func blendLetters(_ model: CanvasModel, _ blend: UInt32) -> String {
+@@ -1605,9 +1705,53 @@ private func blendLetters(_ model: CanvasModel, _ blend: UInt32) -> String {
      return String(words[0].prefix(1)) + words[1].prefix(1).lowercased()
  }
  
@@ -6981,7 +7186,7 @@ index 4467be3..3ada1ee 100644
      let model: CanvasModel
      let layer: LayerInfo
      let fill: Color
-@@ -1615,7 +1758,7 @@ private struct VisibilityBox: View {
+@@ -1615,7 +1759,7 @@ private struct VisibilityBox: View {
  
      var body: some View {
          CheckBox(checked: layer.visible && !layer.soloedOut, fill: fill)
@@ -6990,7 +7195,7 @@ index 4467be3..3ada1ee 100644
              .contentShape(Rectangle())
              .onTapGesture { model.toggleVisible(layer) }
              .onLongPressGesture { model.toggleSolo(layer) }
-@@ -1626,11 +1769,13 @@ private struct VisibilityBox: View {
+@@ -1626,11 +1770,11 @@ private struct VisibilityBox: View {
  /// a window on its layers' rows drawn small; its name, its open or closed arrow and its box. Held
  /// over by a dragged row long enough to take it (`held`), the line or window is outlined.
  private struct GroupRow: View, Animatable {
@@ -6998,13 +7203,13 @@ index 4467be3..3ada1ee 100644
      let model: CanvasModel
      let layer: LayerInfo
      let shape: UnevenRoundedRectangle
-     let renaming: Bool
-     let onRenamed: (String) -> Void
+-    let renaming: Bool
+-    let onRenamed: (String) -> Void
 +    let onRename: () -> Void
      let onTap: () -> Void
      let held: Bool
      /// 0 open, 1 closed, between as it opens or closes.
-@@ -1651,10 +1796,10 @@ private struct GroupRow: View, Animatable {
+@@ -1651,10 +1795,10 @@ private struct GroupRow: View, Animatable {
          HStack(spacing: 0) {
              window
                  .fill(groupLine)
@@ -7017,12 +7222,12 @@ index 4467be3..3ada1ee 100644
                      }
                  }
                  .clipShape(window)
-@@ -1664,17 +1809,18 @@ private struct GroupRow: View, Animatable {
+@@ -1664,17 +1808,18 @@ private struct GroupRow: View, Animatable {
                      }
                  }
                  .padding(.leading, 4)
 -            LockedName(layer: l, ink: ink, renaming: renaming, onRenamed: onRenamed)
-+            LockedName(layer: l, ink: ink, renaming: renaming, onRenamed: onRenamed,
++            LockedName(layer: l, ink: ink,
 +                       onRename: onRename, onTap: onTap)
                  .frame(maxWidth: .infinity, alignment: .leading)
              PcIconView(l.collapsed ? PcIcons.chevronRight : PcIcons.chevronDown, size: 16, color: ink)
@@ -7041,7 +7246,7 @@ index 4467be3..3ada1ee 100644
          .frame(maxWidth: .infinity)
          .frame(height: height)
          .background(RowFill(shape: shape, fill: l.current ? Pc.rowSelected : l.picked ? pickedRow : Pc.layerRow, layer: l))
-@@ -1689,6 +1835,7 @@ private struct GroupRow: View, Animatable {
+@@ -1689,6 +1834,7 @@ private struct GroupRow: View, Animatable {
  private struct GroupContents: View {
      let model: CanvasModel
      let group: LayerInfo
@@ -7049,7 +7254,7 @@ index 4467be3..3ada1ee 100644
  
      var body: some View {
          VStack(spacing: rowGap) {
-@@ -1696,9 +1843,10 @@ private struct GroupContents: View {
+@@ -1696,9 +1842,10 @@ private struct GroupContents: View {
                  MiniRow(model: model, layer: l, depth: max(Int(l.depth) - Int(group.depth) - 1, 0))
              }
          }
@@ -7061,7 +7266,7 @@ index 4467be3..3ada1ee 100644
          .offset(x: 1, y: 1)
          .allowsHitTesting(false)
      }
-@@ -1719,6 +1867,9 @@ private struct MiniRow: View {
+@@ -1719,6 +1866,9 @@ private struct MiniRow: View {
          let chosen = l.current || l.picked
          let ink = chosen ? Color.white : Pc.panelTitle
          HStack(spacing: 0) {
@@ -7071,7 +7276,7 @@ index 4467be3..3ada1ee 100644
              if group {
                  RoundedRectangle(cornerRadius: 2, style: .circular)
                      .fill(groupLine)
-@@ -1743,6 +1894,9 @@ private struct MiniRow: View {
+@@ -1743,6 +1893,9 @@ private struct MiniRow: View {
              } else if mask {
                  Spacer().frame(width: 36)
              } else {
@@ -7081,7 +7286,7 @@ index 4467be3..3ada1ee 100644
                  Text(verbatim: blendLetters(model, l.blend))
                      .font(.system(size: 14, weight: .semibold))
                      .foregroundStyle(l.locked && !chosen ? lockedLetter : ink)
-@@ -1753,7 +1907,7 @@ private struct MiniRow: View {
+@@ -1753,20 +1906,20 @@ private struct MiniRow: View {
                  .frame(width: 44, height: 47)
              Spacer().frame(width: 8)
          }
@@ -7090,47 +7295,54 @@ index 4467be3..3ada1ee 100644
          .frame(maxWidth: .infinity)
          .frame(height: group ? groupHeight : mask || masked ? maskedRowHeight : rowHeight)
          .background(RowFill(shape: Rectangle(), fill: l.current ? Pc.rowSelected : l.picked ? pickedRow : Pc.layerRow, layer: l))
-@@ -1763,10 +1917,13 @@ private struct MiniRow: View {
- /// A layer's name, renamed in place, with a padlock before it when it is locked (the glyph ends 12
- /// short of the name).
+     }
+ }
+ 
+-/// A layer's name, renamed in place, with a padlock before it when it is locked (the glyph ends 12
+-/// short of the name).
++/// The layer name opens the shared rename dialog. Locked layers keep their padlock.
  private struct LockedName: View {
 +    @Environment(\.layerListMetrics) private var metrics
      let layer: LayerInfo
      let ink: Color
-     let renaming: Bool
-     let onRenamed: (String) -> Void
+-    let renaming: Bool
+-    let onRenamed: (String) -> Void
 +    let onRename: () -> Void
 +    let onTap: () -> Void
  
      var body: some View {
          ZStack(alignment: .leading) {
-@@ -1776,15 +1933,22 @@ private struct LockedName: View {
+@@ -1774,17 +1927,18 @@ private struct LockedName: View {
+                 PcIconView(PcIcons.lockRow, size: 17, color: ink)
+                     .offset(x: 3)
              }
-             Group {
-                 if renaming {
+-            Group {
+-                if renaming {
 -                    InlineName(name: layer.name, color: ink, fontSize: 17, onDone: onRenamed)
-+                    InlineName(name: layer.name, color: ink, fontSize: metrics.nameFont, onDone: onRenamed)
-                 } else {
-                     Text(verbatim: layer.name)
+-                } else {
+-                    Text(verbatim: layer.name)
 -                        .font(.system(size: 17))
-+                        .font(.system(size: metrics.nameFont))
-                         .foregroundStyle(ink)
-                         .lineLimit(1)
-+                        .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
-+                        .contentShape(Rectangle())
-+                        .highPriorityGesture(
-+                            TapGesture(count: 2).onEnded { onRename() }
-+                                .exclusively(before: TapGesture().onEnded { onTap() })
-+                        )
-+                        .accessibilityAction(named: Text(verbatim: tr("Rename")), onRename)
-                 }
-             }
+-                        .foregroundStyle(ink)
+-                        .lineLimit(1)
+-                }
+-            }
 -            .padding(.leading, 29)
++            Text(verbatim: layer.name)
++                .font(.system(size: metrics.nameFont))
++                .foregroundStyle(ink)
++                .lineLimit(1)
++                .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
++                .contentShape(Rectangle())
++                .highPriorityGesture(
++                    TapGesture(count: 2).onEnded { onRename() }
++                        .exclusively(before: TapGesture().onEnded { onTap() })
++                )
++                .accessibilityAction(named: Text(verbatim: tr("Rename")), onRename)
 +            .padding(.leading, layer.locked ? max(23, metrics.nameLead) : metrics.nameLead)
              .padding(.trailing, 6)
          }
      }
-@@ -1794,6 +1958,7 @@ private struct LockedName: View {
+@@ -1794,6 +1948,7 @@ private struct LockedName: View {
  /// grey, white for a mask, a checkerboard with alpha lock; a text layer's is its glyph. `top` and
  /// `bottom` say which corners are rounded.
  private struct Thumb: View {
@@ -7138,7 +7350,7 @@ index 4467be3..3ada1ee 100644
      let model: CanvasModel
      let layer: LayerInfo
      let top: Bool
-@@ -1815,15 +1980,21 @@ private struct Thumb: View {
+@@ -1815,15 +1970,21 @@ private struct Thumb: View {
                  Rectangle().fill(layer.kind == .mask ? Color.white : Pc.thumbBackground)
              }
              if layer.text {
@@ -7163,7 +7375,7 @@ index 4467be3..3ada1ee 100644
          .overlay(alignment: .bottomTrailing) {
              // a plugin's layer: its kind's badge in its corner, as its manifest draws it
              if let badge = layer.pluginBadge {
-@@ -1890,6 +2061,7 @@ struct CheckBox: View {
+@@ -1890,6 +2051,7 @@ struct CheckBox: View {
  
  /// The background colour's row: its swatch (none shown while hidden) and its visibility box.
  private struct BackgroundRow: View {
@@ -7171,7 +7383,7 @@ index 4467be3..3ada1ee 100644
      let model: CanvasModel
  
      var body: some View {
-@@ -1900,10 +2072,10 @@ private struct BackgroundRow: View {
+@@ -1900,10 +2062,10 @@ private struct BackgroundRow: View {
              HStack(spacing: 0) {
                  RoundedRectangle(cornerRadius: 14, style: .circular)
                      .fill(swatch)
@@ -7184,7 +7396,7 @@ index 4467be3..3ada1ee 100644
                      .foregroundStyle(Pc.panelTitle)
                      .lineLimit(1)
                      .padding(.leading, 14)
-@@ -1912,10 +2084,10 @@ private struct BackgroundRow: View {
+@@ -1912,10 +2074,10 @@ private struct BackgroundRow: View {
              .contentShape(Rectangle())
              .onTapGesture { model.pickBackground() }
              CheckBox(checked: bg.visible, fill: Pc.checkFill)
@@ -8169,3 +8381,124 @@ index 0000000..96d1202
 +        precondition(session.genericWrites == 1 && session.preservingWrites == 3)
 +    }
 +}
+diff --git a/ios/tests/RenameDialog/Host.swift b/ios/tests/RenameDialog/Host.swift
+new file mode 100644
+index 0000000..2c511ff
+--- /dev/null
++++ b/ios/tests/RenameDialog/Host.swift
+@@ -0,0 +1,37 @@
++import SwiftUI
++
++// Only the app theme is substituted. Text selection, keyboard, buttons and layout
++// are the same implementation that ships in the iPad application.
++enum Pc {
++    static let accent = Color.blue, menuInk = Color.primary, panelTitle = Color.primary
++    static let popoverSolid = Color.white, valueGroup = Color.gray.opacity(0.2)
++    static let glassMenuEdge = Color.secondary
++}
++struct Look { static let shared = Look(); let light = true }
++
++@main
++struct DialogHost: App {
++    var body: some Scene { WindowGroup { HostCanvas() } }
++}
++
++private struct HostCanvas: View {
++    @State private var name = "蕾丝底稿"
++    @State private var editing = false
++    var body: some View {
++        VStack {
++            Text(verbatim: name).accessibilityIdentifier("saved-layer")
++            Button("Rename") { editing = true }
++        }
++        .frame(maxWidth: .infinity, maxHeight: .infinity)
++        .ignoresSafeArea()
++        .accessibilityHidden(editing)
++        .overlay {
++            if editing {
++                LayerRenameDialog(original: name, cancel: { editing = false }) {
++                    name = $0
++                    editing = false
++                }
++            }
++        }
++    }
++}
+diff --git a/ios/tests/RenameDialog/Tests.swift b/ios/tests/RenameDialog/Tests.swift
+new file mode 100644
+index 0000000..2b2e05a
+--- /dev/null
++++ b/ios/tests/RenameDialog/Tests.swift
+@@ -0,0 +1,31 @@
++import XCTest
++
++final class RenameDialogUITests: XCTestCase {
++    func testKeyboardSelectionCancelAndDone() {
++        let app = XCUIApplication()
++        app.launch()
++        let field = app.textFields["layer.rename.name"]
++        let keyboard = app.keyboards.firstMatch
++        let saved = app.staticTexts["saved-layer"]
++        let open = {
++            app.buttons["Rename"].tap()
++            XCTAssertTrue(field.waitForExistence(timeout: 8))
++            XCTAssertTrue(keyboard.waitForExistence(timeout: 8))
++            XCTAssertLessThan(field.frame.maxY, keyboard.frame.minY)
++        }
++        open()
++        field.typeText("Petal")
++        XCTAssertEqual(field.value as? String, "Petal")
++        app.buttons["取消"].tap()
++        XCTAssertEqual(saved.label, "蕾丝底稿")
++        open()
++        field.typeText(" Lace ")
++        app.buttons["完成"].tap()
++        XCTAssertEqual(saved.label, "Lace")
++        open()
++        field.typeText(" ")
++        XCTAssertFalse(app.buttons["完成"].isEnabled)
++        field.typeText("Rose\n")
++        XCTAssertEqual(saved.label, "Rose")
++    }
++}
+diff --git a/ios/tests/RenameDialog/project.yml b/ios/tests/RenameDialog/project.yml
+new file mode 100644
+index 0000000..5e2f113
+--- /dev/null
++++ b/ios/tests/RenameDialog/project.yml
+@@ -0,0 +1,35 @@
++name: RenameDialogTest
++options:
++  deploymentTarget:
++    iOS: "17.0"
++settings:
++  base:
++    SWIFT_VERSION: "5.0"
++    TARGETED_DEVICE_FAMILY: "2"
++    GENERATE_INFOPLIST_FILE: YES
++targets:
++  DialogHost:
++    type: application
++    platform: iOS
++    sources:
++      - Host.swift
++      - ../../ProCraft/LayerRenameDialog.swift
++    settings:
++      PRODUCT_BUNDLE_IDENTIFIER: org.procraft.tests.dialog
++      INFOPLIST_KEY_UILaunchScreen_Generation: YES
++  DialogUITests:
++    type: bundle.ui-testing
++    platform: iOS
++    sources: [Tests.swift]
++    dependencies:
++      - target: DialogHost
++    settings:
++      PRODUCT_BUNDLE_IDENTIFIER: org.procraft.tests.dialog-ui
++      TEST_TARGET_NAME: DialogHost
++schemes:
++  DialogHost:
++    build:
++      targets:
++        DialogHost: all
++    test:
++      targets: [DialogUITests]

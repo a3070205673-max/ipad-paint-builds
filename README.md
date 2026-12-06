@@ -43,6 +43,8 @@ ProCraft 的源码提交记录在 `.github/workflows/ipad.yml` 的 `procraft` �
 
 810 版可单击图层的 fx 直接调颜色叠加。面板跟随可见视窗，方形取色区支持实时调节饱和度和明度。有印刷配置时 CMYK 使用原稿 ICC，其余画布提供近似换算。右上角可取消或完成，标题旁可勾选效果。
 
+811 版双击图层或组的名称可打开独立的改名窗口，旧名称自动选中，键盘回车或「完成」保存，「取消」保留原名。图层菜单中的「重命名」使用同一窗口。
+
 ProCraft 在 iPad 上使用自己的图层渲染器。当前单个「正常」颜色叠加有专用的显示和编辑支持。其他 Photoshop 样式、调整图层和填充不透明度在 iPad 上的外观取决于导入器支持范围。LibrePaint v1.0.3 的 [PSD 写入器](https://github.com/serika12345/librepaint/blob/4292db0e6fb0a1311d5f3e0caf33b03f451dc4c5/libs/psd/psd_layer_section.cpp#L695-L704) 将剪贴标志写为零。评估 PSD 往返时，请用副本在桌面 Photoshop 检查分组、剪贴关系、蒙版和可编辑属性。
 
 公开仓库可使用 GitHub 的标准 macOS 运行器。LibrePaint 初次编译会构建 Qt、KDE 组件和绘图程序，受运行器可用空间和单次执行时长限制。构建会校验安装包和中文资源，画笔与中文界面仍需在 iPad 上实际打开验证。

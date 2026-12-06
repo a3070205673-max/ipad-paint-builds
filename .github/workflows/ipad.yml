@@ -211,6 +211,31 @@ jobs:
           path: roundtrip/*-edited.psd
           if-no-files-found: error
 
+  rename-keyboard:
+    if: inputs.app == 'ProCraft' || inputs.app == 'both'
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: lashmanRB/procraft
+          ref: 9e49109786df5f56dc42aac869bf48be984460ed
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: build-recipe
+          persist-credentials: false
+      - name: Exercise the shipping rename dialog with the iPad keyboard
+        run: |
+          git apply build-recipe/procraft-sparse-psd.diff
+          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+          cd ios/tests/RenameDialog
+          xcodegen generate
+          device=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for r,ds in json.load(sys.stdin)["devices"].items() if ".iOS-" in r for d in ds if d["name"].startswith("iPad")))')
+          defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false
+          xcrun simctl bootstatus "$device" -b
+          xcodebuild test -project RenameDialogTest.xcodeproj -scheme DialogHost -destination "platform=iOS Simulator,id=$device" -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO
+
   procraft:
     if: inputs.app == 'ProCraft' || inputs.app == 'both'
     runs-on: macos-15
@@ -248,7 +273,7 @@ jobs:
           "$RUNNER_TEMP/overlay-picker"
       - name: Build and verify the Chinese resources
         run: |
-          BUILD=810 bash ios/build-ipa.sh
+          BUILD=811 bash ios/build-ipa.sh
           python3 - <<'PY'
           import glob, plistlib, zipfile
           [ipa] = glob.glob("dist/*-ipados-unsigned.ipa")
