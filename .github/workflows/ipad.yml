@@ -122,6 +122,8 @@ jobs:
           cargo test --locked -p procraft-engine --lib parked_sparse_psd
           test -s "$PROCRAFT_SPARSE_TEST_FILE"
           cargo test --locked -p procraft-core --test sparse_editing -- --ignored --nocapture
+          cargo test --locked -p procraft-core --test paged_clipping -- --nocapture
+          cargo test --locked -p procraft-core --lib a_parked_cache_requires_the_exact_png_and_intact_payload
           cargo test --locked -p procraft-core --lib layout::tests::
           cargo test --locked -p procraft-core --lib bars::tests::
           cargo test --locked -p procraft-core --lib gallery_json_preserves_binary64_ink_percentages
@@ -279,7 +281,7 @@ jobs:
           "$RUNNER_TEMP/overlay-picker"
       - name: Build and verify the Chinese resources
         run: |
-          BUILD=812 bash ios/build-ipa.sh
+          BUILD=813 bash ios/build-ipa.sh
           python3 - <<'PY'
           import glob, plistlib, zipfile
           [ipa] = glob.glob("dist/*-ipados-unsigned.ipa")
