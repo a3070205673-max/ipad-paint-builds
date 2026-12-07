@@ -3046,6 +3046,106 @@ index 0000000..b45a6f2
 +    assert!(normal==paged,"A paged clipping stack changed pixels");
 +    fs::remove_dir_all(dir).unwrap();
 +}
+diff --git a/crates/core/tests/paged_groups.rs b/crates/core/tests/paged_groups.rs
+new file mode 100644
+index 0000000..318195d
+--- /dev/null
++++ b/crates/core/tests/paged_groups.rs
+@@ -0,0 +1,94 @@
++//! A nested, styled stack must retain clipping and group compositing with only one resident layer.
++use procraft_core::{CanvasSession, PsdOutcome, import_psd, keep_device, set_layer_budget, set_resident_budget};
++use procraft_engine::{
++    document::BlendMode,
++    formats::{PsdKind, PsdLayer, PsdPixels, write_psd},
++};
++use procraft_gpu::Gpu;
++use std::{fs, io::BufWriter};
++
++#[test]
++fn nested_groups_match_native_composite_when_paged() {
++    let gpu = Gpu::headless().unwrap();
++    keep_device(&gpu);
++    set_layer_budget(8 << 30);
++    let dir = std::env::temp_dir().join(format!("procraft-paged-groups-{}", std::process::id()));
++    fs::create_dir_all(&dir).unwrap();
++    let names = ["editor", "outer", "upper", "inner", "color", "base", "end inner", "lower", "end outer", "paper"];
++    let layers: Vec<_> = names
++        .iter()
++        .enumerate()
++        .map(|(i, name)| PsdLayer {
++            name,
++            kind: match i {
++                1 | 3 => PsdKind::GroupStart { open: true },
++                6 | 8 => PsdKind::GroupEnd,
++                _ => PsdKind::Read { masked: false },
++            },
++            opacity: if i == 1 {
++                0.76
++            } else if i == 3 {
++                0.66
++            } else {
++                1.
++            },
++            visible: true,
++            blend: if i == 3 || i == 4 { BlendMode::Multiply } else { BlendMode::Normal },
++            clipped: i == 4,
++        })
++        .collect();
++    let side = 96u32;
++    let src = dir.join("groups.psd");
++    let mut out = BufWriter::new(fs::File::create(&src).unwrap());
++    write_psd(
++        &mut out,
++        side,
++        side,
++        72.,
++        &[],
++        &layers,
++        &mut |n| {
++            let mut rgba = Vec::new();
++            for y in 0..side {
++                for x in 0..side {
++                    let alpha = if n == 0 {
++                        u8::from(x + y < 3) * 255
++                    } else if n == 9 {
++                        255
++                    } else if (x + 2 * y + 7 * n as u32) % 64 < 32 {
++                        171
++                    } else {
++                        31
++                    };
++                    rgba.extend_from_slice(&[(2 * x + 13 * n as u32) as u8, (2 * y + 7 * n as u32) as u8, 111, alpha]);
++                }
++            }
++            Ok(PsdPixels { rgba, mask: None })
++        },
++        &vec![255; (side * side * 4) as usize],
++        None,
++    )
++    .unwrap();
++    drop(out);
++    for target in ["editor", "base"] {
++        let mut outputs = Vec::new();
++        for (tag, budget) in [("resident", 1 << 30), ("paged", u64::from(side * side * 4))] {
++            set_resident_budget(budget);
++            let path = dir.join(format!("{target}-{tag}")).to_string_lossy().into_owned();
++            assert_eq!(
++                import_psd(src.to_string_lossy().into(), path.clone(), "group test".into()),
++                PsdOutcome::Imported
++            );
++            let session = CanvasSession::open(path).unwrap();
++            let layer = session.layers().into_iter().find(|l| l.name == target).unwrap();
++            session.select_layer(layer.id);
++            session.use_gpu(gpu.clone());
++            let result = dir.join(format!("{target}-{tag}.png"));
++            session.export_png(result.to_string_lossy().into()).unwrap();
++            outputs.push(image::open(result).unwrap().to_rgba8());
++        }
++        assert!(outputs[0].pixels().any(|p| p[0] != p[1]));
++        assert!(outputs[0] == outputs[1], "paged group differs while editing {target}");
++    }
++    fs::remove_dir_all(dir).unwrap();
++}
 diff --git a/crates/core/tests/preserved_psd.rs b/crates/core/tests/preserved_psd.rs
 new file mode 100644
 index 0000000..837e1d9
@@ -8445,10 +8545,10 @@ index 0000000..d942d0d
 +                    &BTreeMap::from([(ix, style)]), &BTreeMap::new(), |_| Ok(std::mem::take(&mut px)), &merged).unwrap();
 +}
 diff --git a/crates/gpu/src/canvas.rs b/crates/gpu/src/canvas.rs
-index 4efaa63..74b829f 100644
+index 4efaa63..b475625 100644
 --- a/crates/gpu/src/canvas.rs
 +++ b/crates/gpu/src/canvas.rs
-@@ -11,19 +11,22 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
+@@ -11,19 +11,23 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
  
  use procraft_engine::animation::{self, FrameLook};
  use procraft_engine::brush::{BRUSH_BEHIND, Brush, GRAIN_LINEAR_HEIGHT, GrainMode, Rendering, Source, run_out};
@@ -8461,6 +8561,7 @@ index 4efaa63..74b829f 100644
  use crate::{Gpu, GpuError};
  
 +mod edge_field;
++mod paged_groups;
  mod carry_check;
  pub(crate) mod filter_layers;
  mod fragments;
@@ -8472,7 +8573,7 @@ index 4efaa63..74b829f 100644
  mod rewind;
  mod second_marks;
  mod smudge;
-@@ -57,7 +60,7 @@ const STROKE_LUMINANCE: u32 = 0x100;
+@@ -57,7 +61,7 @@ const STROKE_LUMINANCE: u32 = 0x100;
  const STROKE_MIXES: u32 = 0x200;
  
  /// The largest uniform block a shader reads.
@@ -8481,7 +8582,7 @@ index 4efaa63..74b829f 100644
  const _: () = assert!(
      size_of::<LayerUniform>() as u64 <= UNIFORM_SIZE
          && size_of::<StampUniform>() as u64 <= UNIFORM_SIZE
-@@ -1616,6 +1619,9 @@ struct LayerUniform {
+@@ -1616,6 +1620,9 @@ struct LayerUniform {
      paper: [f32; 4],
      /// Where the grain fixed to the canvas starts, in tiles (x, y; the rest unused).
      grain_start: [f32; 4],
@@ -8491,7 +8592,7 @@ index 4efaa63..74b829f 100644
  }
  
  impl Default for LayerUniform {
-@@ -1650,6 +1656,9 @@ impl Default for LayerUniform {
+@@ -1650,6 +1657,9 @@ impl Default for LayerUniform {
              scaled: [1.0, 0.0, 0.0, 0.0],
              paper: [0.0, 1.0, 0.0, 0.0],
              grain_start: [0.0; 4],
@@ -8501,7 +8602,7 @@ index 4efaa63..74b829f 100644
          }
      }
  }
-@@ -3567,6 +3576,8 @@ pub(crate) struct Pipelines {
+@@ -3567,6 +3577,8 @@ pub(crate) struct Pipelines {
      /// The display's: the canvas, the uniforms and the colour table.
      display_lut_layout: wgpu::PipelineLayout,
      quad_layout: wgpu::BindGroupLayout,
@@ -8510,7 +8611,11 @@ index 4efaa63..74b829f 100644
      brush_layout: wgpu::BindGroupLayout,
      sampled_layout: wgpu::BindGroupLayout,
      uniform_layout: wgpu::BindGroupLayout,
-@@ -3727,6 +3738,7 @@ pub struct Canvas {
+@@ -3724,9 +3736,11 @@ pub struct Canvas {
+     /// Where a group's layers are composited before the group goes onto the stack below: a pair
+     /// for each depth of group (made when first needed).
+     groups: Vec<([wgpu::Texture; 2], [wgpu::TextureView; 2])>,
++    raw_group_depth: bool,
      /// Where a clipping group (a layer and those clipped to it) is composited before it goes onto
      /// the stack, and the other half of its pair, for a layer of a blend mode in it; each made the
      /// first time it is wanted. One pair serves every depth: a clipping group holds no group.
@@ -8518,7 +8623,7 @@ index 4efaa63..74b829f 100644
      clip_group: OnDemand,
      clip_group_second: OnDemand,
      /// The filters filter layers run, by their names (`<plugin id>.<key>`), as the app gives them;
-@@ -4050,6 +4062,10 @@ pub struct Canvas {
+@@ -4050,6 +4064,10 @@ pub struct Canvas {
      cache_composites: bool,
      /// A layer whose settings are being dragged (see [`Canvas::settings_dragged`]).
      dragged: Option<LayerId>,
@@ -8529,7 +8634,7 @@ index 4efaa63..74b829f 100644
      caches: Option<Caches>,
      /// Caches being remade a little each render (more layers than fit), and the composite left
      /// as it was until they are ready.
-@@ -4059,6 +4075,7 @@ pub struct Canvas {
+@@ -4059,6 +4077,7 @@ pub struct Canvas {
      spare_caches: Option<Caches>,
      /// Layers' pixels kept compressed off the GPU: those parked (no texture), and copies of
      /// resident ones unchanged since, so that letting them go again costs nothing.
@@ -8537,15 +8642,16 @@ index 4efaa63..74b829f 100644
      parked: HashMap<LayerId, Parked>,
      /// Small pictures of the parked layers, so their thumbnails need no texture.
      pictures: HashMap<LayerId, Pictures>,
-@@ -4354,6 +4371,7 @@ impl Canvas {
+@@ -4354,6 +4373,8 @@ impl Canvas {
              composite_view,
              composite_second: OnDemand::new("composite 2", width, height, LAYER_FORMAT),
              groups: Vec::new(),
++            raw_group_depth: false,
 +            edge_backdrop: OnDemand::new("edge backdrop", width, height, LAYER_FORMAT),
              clip_group: OnDemand::new("clip group", width, height, LAYER_FORMAT),
              clip_group_second: OnDemand::new("clip group 2", width, height, LAYER_FORMAT),
              layer_filters: HashMap::new(),
-@@ -4507,9 +4525,13 @@ impl Canvas {
+@@ -4507,9 +4528,13 @@ impl Canvas {
              ops: Vec::new(),
              cache_composites: false,
              dragged: None,
@@ -8559,7 +8665,7 @@ index 4efaa63..74b829f 100644
              parked: HashMap::new(),
              pictures: HashMap::new(),
              changed: HashSet::new(),
-@@ -7213,6 +7235,23 @@ impl Canvas {
+@@ -7213,6 +7238,23 @@ impl Canvas {
          self.parked.keys().filter(|id| !self.layers.contains_key(*id)).count()
      }
  
@@ -8583,7 +8689,7 @@ index 4efaa63..74b829f 100644
      /// Gives layer `id` its texture again from its compressed pixels, if it is parked; whether
      /// it has one now. Its pixels go up before any work recorded in this render.
      fn restore(&mut self, gpu: &Gpu, id: LayerId) -> bool {
-@@ -7389,6 +7428,27 @@ impl Canvas {
+@@ -7389,6 +7431,27 @@ impl Canvas {
          self.dirty = self.full();
      }
  
@@ -8611,7 +8717,7 @@ index 4efaa63..74b829f 100644
      /// The paper every stroke takes from now on, and the background shows (see [`CanvasPaper`]);
      /// none: none, every stroke laid as it would be without one. A tile not `TEXTURE_SIZE` square
      /// is none.
-@@ -8156,6 +8216,11 @@ impl Canvas {
+@@ -8156,6 +8219,11 @@ impl Canvas {
      /// Undoing a structural step puts the earlier document into `doc`.
      pub fn render(&mut self, gpu: &Gpu, doc: &mut Document, target: Option<Target<'_>>) {
          let shown = target.is_some();
@@ -8623,7 +8729,61 @@ index 4efaa63..74b829f 100644
          (self.render_laid, self.render_sent) = ((0, 0), 0);
          let pieces = self.pieces_sent;
          // the work held back from a render goes on in renders of its own after it, one after
-@@ -11915,14 +11980,53 @@ impl Canvas {
+@@ -8229,6 +8297,7 @@ impl Canvas {
+             _ => None,
+         });
+         let depth = flattening.max().unwrap_or(0);
++        self.raw_group_depth=depth>0 || doc.animation.is_some();
+         self.make_groups(gpu, depth);
+         // the rule's lists free for this render's work (what read them before has been sent)
+         self.rule_lists.begin();
+@@ -9724,6 +9793,7 @@ impl Canvas {
+         if !wet_uniforms.data.is_empty() {
+             gpu.queue.write_buffer(&self.wet_params, 0, &wet_uniforms.data);
+         }
++        self.raw_group_depth=doc.animation.is_some();
+         self.make_groups(gpu, group_levels(doc));
+         // what filter layers' editors set, for their filters to read
+         self.prepare_filter_tables(gpu, doc);
+@@ -11073,7 +11143,7 @@ impl Canvas {
+     ) -> Option<()> {
+         let full = self.full();
+         self.composite_group(gpu, doc, encoder, uniforms, full, group)?;
+-        let (textures, _) = self.groups.get(doc.depth(group))?;
++        let (textures, _) = self.groups.get(self.group_slot(doc,group))?;
+         let target = self.layers.get(&into)?;
+         gpu.copy_texture_to_texture(
+             encoder,
+@@ -11823,7 +11893,7 @@ impl Canvas {
+     /// Composites the visible layers over the background inside `rect`, into `composite[0]`.
+     /// Normal layers blend in place; other modes read what is below and write the other texture.
+     fn composite(
+-        &self,
++        &mut self,
+         gpu: &Gpu,
+         doc: &Document,
+         encoder: &mut wgpu::CommandEncoder,
+@@ -11845,7 +11915,7 @@ impl Canvas {
+     /// The composite made again within `rect`, as it shows there if nothing reaches into it from
+     /// outside.
+     fn composite_within(
+-        &self,
++        &mut self,
+         gpu: &Gpu,
+         doc: &Document,
+         encoder: &mut wgpu::CommandEncoder,
+@@ -11863,6 +11933,10 @@ impl Canvas {
+         }
+         // the stack bottom up; a group's layers go onto its depth's pair of textures first, and
+         // the group onto the stack where its entry is
++        if self.caches.as_ref().is_some_and(|c| self.page_live(doc,&c.live)) {
++            self.draw_paged_live(gpu,doc,encoder,uniforms,rect);
++            return;
++        }
+         let main = Stack {
+             first: (&self.composite, &self.composite_view),
+             second: Second::OnDemand(&self.composite_second, gpu),
+@@ -11915,14 +11989,53 @@ impl Canvas {
          if doc.animation.is_some() {
              return None;
          }
@@ -8678,7 +8838,7 @@ index 4efaa63..74b829f 100644
              match doc.group_of(top) {
                  Some(g) => top = g,
                  None => break,
-@@ -11944,14 +12048,6 @@ impl Canvas {
+@@ -11944,14 +12057,6 @@ impl Canvas {
          let live: HashSet<LayerId> = tops.get(start..end)?.iter().flat_map(|t| item_layers(doc, *t)).collect();
          // what is being worked on (a stroke, a smudge, a transform or adjustment, a held edit)
          // must be among them
@@ -8693,16 +8853,40 @@ index 4efaa63..74b829f 100644
          if worked.into_iter().any(|id| !live.contains(&id)) {
              return None;
          }
-@@ -11971,7 +12067,7 @@ impl Canvas {
+@@ -11971,7 +12076,7 @@ impl Canvas {
          let device = &gpu.device;
          let live = self.live_items(doc).filter(|_| self.cache_composites);
          // nothing below or above what is worked on: no picture of it would save any compositing
 -        let alone = live.as_ref().is_some_and(|(tops, live)| live.start == 0 && live.end >= tops.len());
-+        let alone = live.as_ref().is_some_and(|(tops, live)| !live.is_empty() && live.start == 0 && live.end >= tops.len());
++        let alone = live.as_ref().is_some_and(|(tops, live)| !live.is_empty() && live.start == 0 && live.end >= tops.len() && !self.page_live(doc,tops));
          if alone {
              self.remake = None;
          }
-@@ -12630,14 +12726,27 @@ impl Canvas {
+@@ -12035,8 +12140,10 @@ impl Canvas {
+         let remake_above = caches.above_items != above_items || caches.above_key != above_key;
+         // what is composited needs its layers: the items worked on (and what the first is clipped
+         // to), and what is cached when it is made again
+-        let mut needed: Vec<LayerId> =
+-            tops.get(live.clone()).unwrap_or_default().iter().flat_map(|t| item_layers(doc, *t)).collect();
++        let live_items=tops.get(live.clone()).unwrap_or_default();
++        let paged_live=self.page_live(doc,live_items);
++        let mut needed: Vec<LayerId> = if paged_live {self.paged_keep(doc).into_iter().collect()}
++            else {live_items.iter().flat_map(|t| item_layers(doc, *t)).collect()};
+         needed.extend(tops.get(live.start).into_iter().flat_map(|first| clip_base_and_mask(doc, *first)));
+         if remake_below {
+             needed.extend(below_items.iter().flat_map(|t| item_layers(doc, *t)));
+@@ -12057,8 +12164,8 @@ impl Canvas {
+         if (remake_below || remake_above) && self.layers.len().saturating_add(missing) > most {
+             // more than fit: remade a part at a time, a little each render, each part's layers let
+             // go before the next comes back; the composite waits for it
+-            let mut keep: HashSet<LayerId> =
+-                tops.get(live.clone()).unwrap_or_default().iter().flat_map(|t| item_layers(doc, *t)).collect();
++            let mut keep: HashSet<LayerId> = if paged_live {self.paged_keep(doc)}
++                else {live_items.iter().flat_map(|t| item_layers(doc, *t)).collect()};
+             keep.extend(tops.get(live.start).into_iter().flat_map(|first| clip_base_and_mask(doc, *first)));
+             keep.extend(self.active.map(|a| a.layer));
+             keep.extend(self.held.as_ref().map(|h| h.layer));
+@@ -12630,14 +12737,34 @@ impl Canvas {
                  // is, though it has no paint
                  let filters =
                      item_layers(doc, item).iter().any(|id| doc.layer(*id).is_some_and(|l| l.filter.is_some()));
@@ -8720,6 +8904,13 @@ index 4efaa63..74b829f 100644
 -                let normal = !filters && doc.layer(item).is_some_and(|l| l.blend == BlendMode::Normal);
 +                let normal = !filters && plain(doc,item);
                  let rect = if normal { painted } else { full };
++                if n==1 && more.len()>room && part.is_empty() && doc.animation.is_none() && doc.solo.is_none()
++                    && doc.layer(item).is_some_and(|l|l.kind==LayerKind::Group) {
++                    let picture=if below {&r.caches.below}else{&r.caches.above};
++                    self.page_members(gpu,doc,rect,&items[unit],&r.keep,picture,&mut current);
++                    restored+=more.len();
++                    break;
++                }
 +                // The clipping result must be isolated as a group, but its source textures do
 +                // not have to coexist. Keep the exact same base and atop shader operations.
 +                if n > 1 && more.len() > room && part.is_empty() && doc.solo.is_none() {
@@ -8732,7 +8923,7 @@ index 4efaa63..74b829f 100644
                  // brought back now (the slow part, so the time taken counts), the staged pixels sent
                  // on now and then so they don't pile up
                  staged += more.len();
-@@ -12763,6 +12872,14 @@ impl Canvas {
+@@ -12763,6 +12890,14 @@ impl Canvas {
          self.invalidate();
      }
  
@@ -8747,13 +8938,13 @@ index 4efaa63..74b829f 100644
      /// The most uniform slots `op` takes in a render (among `ops`, the render's work): a liquify
      /// drag's stamps one each, a transform one for each layer it moves (those the same render adds
      /// too), a filter one for each halving of a wide blur and its passes; the rest one or none.
-@@ -12937,26 +13054,28 @@ impl Canvas {
+@@ -12937,26 +13072,28 @@ impl Canvas {
                          self.composite_items(gpu, doc, encoder, uniforms, rect, &members, false, stack, current);
                          continue;
                      }
 -                    let Some(view) = self.composite_group(gpu, doc, encoder, uniforms, rect, id) else { continue };
 +                    if !layer.edges.any_enabled() && layer.section_blend==Some(*b"pass") && layer.blend==BlendMode::Normal && layer.opacity<1. && look.tint[3]==0. {
-+                        if let Some((textures,views))=self.groups.get(doc.depth(id)){
++                        if let Some((textures,views))=self.groups.get(self.group_slot(doc,id)){
 +                            // Draw the children against the actual backdrop. Interpolate once at
 +                            // the boundary so child Multiply/Screen interactions pass through.
 +                            let src=if *current==0 {stack.first.0}else{stack.second().0};
@@ -8790,7 +8981,16 @@ index 4efaa63..74b829f 100644
                  }
              }
          }
-@@ -13027,21 +13146,56 @@ impl Canvas {
+@@ -12973,7 +13110,7 @@ impl Canvas {
+         rect: IRect,
+         id: LayerId,
+     ) -> Option<&wgpu::TextureView> {
+-        let (textures, views) = self.groups.get(doc.depth(id))?;
++        let (textures, views) = self.groups.get(self.group_slot(doc,id))?;
+         let inner = Stack::pair(textures, views);
+         drop(render_pass(encoder, "group clear", &views[0], wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)));
+         let at = self.composite_members(gpu, doc, encoder, uniforms, rect, Some(id), &inner);
+@@ -13027,21 +13164,56 @@ impl Canvas {
          }
          let view = if at == 0 { view } else { inner.second().1 };
          let uniform = LayerUniform { opacity, blend: base.blend.id(), tint: look.tint, ..Default::default() };
@@ -8850,7 +9050,7 @@ index 4efaa63..74b829f 100644
      /// One paint layer (through its mask, with the stroke being drawn on it or its mask) onto a
      /// stack whose result is in its first texture (`current` 0) or its second (1). `role`: in a
      /// clipping group, its base (CLIP_BASE: at full, the group taking its opacity and mode) or a
-@@ -13089,6 +13243,11 @@ impl Canvas {
+@@ -13089,6 +13261,11 @@ impl Canvas {
              .filter(|f| stroke.is_none() && self.selection.is_some() && (f.layer == layer.id || Some(f.layer) == mask));
          let uniform = LayerUniform {
              opacity: opacity * look.opacity,
@@ -8862,7 +9062,7 @@ index 4efaa63..74b829f 100644
              tint: look.tint,
              stroke_mode: match stroke.map(|s| s.style.tool) {
                  None => STROKE_NONE,
-@@ -13114,19 +13273,80 @@ impl Canvas {
+@@ -13114,19 +13291,80 @@ impl Canvas {
          .with_dual(stroke.as_ref())
          .with_fill(fill, mask);
          let mask_view = mask_view.unwrap_or(&self.stroke_view);
@@ -8956,7 +9156,7 @@ index 4efaa63..74b829f 100644
      }
  
      /// `view` (a layer or a group's result) drawn onto a stack: "over" for normal (atop for a
-@@ -13147,6 +13367,32 @@ impl Canvas {
+@@ -13147,6 +13385,32 @@ impl Canvas {
          stack: &Stack<'_>,
          current: &mut usize,
      ) {
@@ -8989,7 +9189,7 @@ index 4efaa63..74b829f 100644
          let offset = uniforms.push(&uniform);
          // the base clipped to and its mask
          let (clip, clip_mask) = clip.unwrap_or((&self.stroke_view, &self.stroke_view));
-@@ -13163,12 +13409,15 @@ impl Canvas {
+@@ -13163,12 +13427,15 @@ impl Canvas {
              scissor(&mut pass, rect);
              pass.set_pipeline(match uniform.clipped {
                  // nothing below read (the backdrop bound is any)
@@ -9008,7 +9208,7 @@ index 4efaa63..74b829f 100644
              pass.draw(0..3, 0..1);
          } else {
              let second = stack.second().1;
-@@ -13176,9 +13425,12 @@ impl Canvas {
+@@ -13176,9 +13443,12 @@ impl Canvas {
              let bind = self.quad_masked(gpu, [view, stroke, clip, backdrop], mask, clip_mask);
              let mut pass = render_pass(encoder, "blend", target, wgpu::LoadOp::Load);
              scissor(&mut pass, rect);
@@ -9022,7 +9222,7 @@ index 4efaa63..74b829f 100644
              pass.draw(0..3, 0..1);
              *current = 1 - *current;
          }
-@@ -14722,6 +14974,7 @@ impl Canvas {
+@@ -14722,6 +14992,7 @@ impl Canvas {
          all.extend(self.tip_backup.as_ref());
          all.extend(self.second_tip_backup.as_ref());
          all.extend(self.fragments.textures());
@@ -9030,7 +9230,7 @@ index 4efaa63..74b829f 100644
          all.extend(self.composite_second.made());
          all.extend(self.trace.as_ref().map(|t| &t.texture));
          all.extend(self.scratch.made());
-@@ -14917,6 +15170,7 @@ impl Pipelines {
+@@ -14917,6 +15188,7 @@ impl Pipelines {
          };
          let stamp_layout = layout("stamp", &[Some(&uniform_layout), Some(&brush_layout)]);
          let composite_layout = layout("composite", &[Some(&quad_layout), Some(&uniform_layout)]);
@@ -9038,7 +9238,7 @@ index 4efaa63..74b829f 100644
          let display_pipeline_layout = layout("display", &[Some(&sampled_layout), Some(&uniform_layout)]);
          let lut_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
              label: Some("colour table"),
-@@ -15388,6 +15642,8 @@ impl Pipelines {
+@@ -15388,6 +15660,8 @@ impl Pipelines {
              )
          };
          Pipelines {
@@ -9047,7 +9247,7 @@ index 4efaa63..74b829f 100644
              layer: full("layer", "fs_layer", Some(PREMULTIPLIED_OVER)),
              layer_atop: full("layer atop", "fs_layer", Some(ATOP)),
              blend: full("blend", "fs_blend", None),
-@@ -16195,6 +16451,47 @@ pub struct ReadyToPark {
+@@ -16195,6 +16469,47 @@ pub struct ReadyToPark {
  }
  
  impl ReadyToPark {
@@ -9095,7 +9295,18 @@ index 4efaa63..74b829f 100644
      /// Of a layer's pixels (premultiplied RGBA, `width` x `height`).
      pub fn of(rgba: &[u8], width: u32, height: u32) -> ReadyToPark {
          let pictures = Pictures::of(rgba, width, height);
-@@ -16616,9 +16913,9 @@ fn group_levels(doc: &Document) -> usize {
+@@ -16607,8 +16922,8 @@ fn group_levels(doc: &Document) -> usize {
+     if doc.animation.is_some() {
+         return doc.max_depth();
+     }
+-    let alone = doc.layers().iter().filter(|l| l.kind == LayerKind::Group && !l.passes_through());
+-    alone.map(|l| doc.depth(l.id) + 1).max().unwrap_or(0)
++    let alone = doc.layers().iter().filter(|l| l.kind == LayerKind::Group && !l.passes_through() && doc.shows(l.id));
++    alone.map(|l| paged_groups::isolated_depth(doc,l.id) + 1).max().unwrap_or(0)
+ }
+ 
+ /// Whether item `id` composited over transparency, then over what is below, shows as it does
+@@ -16616,9 +16931,9 @@ fn group_levels(doc: &Document) -> usize {
  fn plain(doc: &Document, id: LayerId) -> bool {
      match doc.layer(id) {
          Some(l) if l.kind == LayerKind::Mask => true,
@@ -9291,6 +9502,234 @@ index a0bb58f..7fbed29 100644
              // what it changes is drawn again
              self.dirty = self.full();
          }
+diff --git a/crates/gpu/src/canvas/paged_groups.rs b/crates/gpu/src/canvas/paged_groups.rs
+new file mode 100644
+index 0000000..f6e27d1
+--- /dev/null
++++ b/crates/gpu/src/canvas/paged_groups.rs
+@@ -0,0 +1,222 @@
++//! Composite large Photoshop groups without restoring every member texture at once.
++use super::*;
++
++pub(super) fn isolated_depth(doc: &Document, id: LayerId) -> usize {
++    let mut parent = doc.group_of(id);
++    let mut depth = 0;
++    while let Some(id) = parent {
++        let Some(layer) = doc.layer(id) else { break };
++        if !layer.passes_through() {
++            depth += 1;
++        }
++        parent = layer.parent;
++    }
++    depth
++}
++
++impl Canvas {
++    pub(super) fn group_slot(&self, doc: &Document, id: LayerId) -> usize {
++        if self.raw_group_depth { doc.depth(id) } else { isolated_depth(doc, id) }
++    }
++
++    pub(super) fn page_live(&self, doc: &Document, items: &[LayerId]) -> bool {
++        let room = self.most_resident();
++        if doc.animation.is_some() || doc.solo.is_some() || doc.layers().len() <= room {
++            return false;
++        }
++        items
++            .iter()
++            .any(|&id| doc.layer(id).is_some_and(|l| l.kind == LayerKind::Group && doc.contents(id).len() > room))
++    }
++
++    pub(super) fn paged_keep(&self, doc: &Document) -> HashSet<LayerId> {
++        let mut keep = HashSet::from([doc.current()]);
++        keep.extend(self.active.map(|a| a.layer));
++        keep.extend(self.held.as_ref().map(|a| a.layer));
++        keep.extend(self.smudge.as_ref().map(|a| a.layer));
++        keep.extend(self.transforming.iter().chain(&self.transform_more).map(|a| a.layer));
++        keep
++    }
++
++    pub(super) fn draw_paged_live(
++        &mut self,
++        gpu: &Gpu,
++        doc: &Document,
++        encoder: &mut wgpu::CommandEncoder,
++        uniforms: &mut UniformData,
++        rect: IRect,
++    ) {
++        let c = self.caches.as_ref().expect("paged live stack");
++        let live = c.live.clone();
++        let above = (!c.above_items.is_empty()).then(|| c.above.view.clone());
++        gpu.copy_texture_to_texture(
++            encoder,
++            copy_at(&c.below.texture, rect.x0, rect.y0),
++            copy_at(&self.composite, rect.x0, rect.y0),
++            extent(rect.width(), rect.height()),
++        );
++        self.send_now(gpu, encoder, uniforms);
++        let target = CachePicture { texture: self.composite.clone(), view: self.composite_view.clone(), second: None };
++        let mut side = 0;
++        self.page_members(gpu, doc, rect, &live, &self.paged_keep(doc), &target, &mut side);
++        let stack = target.stack(&self.composite_second, gpu);
++        if let Some(view) = above {
++            let u = LayerUniform {
++                opacity: 1.,
++                blend: BlendMode::Normal.id(),
++                tint: Look::PLAIN.tint,
++                ..Default::default()
++            };
++            self.draw_onto(
++                gpu,
++                encoder,
++                uniforms,
++                rect,
++                &view,
++                None,
++                &self.stroke_view,
++                u,
++                BlendMode::Normal,
++                &stack,
++                &mut side,
++            );
++        }
++        stack.settle(gpu, encoder, rect, side);
++    }
++
++    pub(super) fn page_members(
++        &mut self,
++        gpu: &Gpu,
++        doc: &Document,
++        rect: IRect,
++        items: &[LayerId],
++        keep: &HashSet<LayerId>,
++        target: &CachePicture,
++        side: &mut usize,
++    ) {
++        let mut at = 0;
++        while let Some(&id) = items.get(at) {
++            let count = 1 + clipped_run(doc, &items[at + 1..], id).len();
++            let unit = &items[at..at + count];
++            at += count;
++            let Some(layer) = doc.layer(id) else { continue };
++            if !layer.visible || layer.opacity <= 0. || layer.kind == LayerKind::Mask {
++                continue;
++            }
++            if layer.kind == LayerKind::Group {
++                self.page_group(gpu, doc, layer, rect, keep, target, side);
++                continue;
++            }
++            if unit.len() > 1 {
++                self.stream_clip_to_cache(gpu, doc, unit, rect, keep, target, side);
++                continue;
++            }
++            let mut ids = item_layers(doc, id);
++            ids.extend(clip_base_and_mask(doc, id));
++            self.restore_all(gpu, ids, false);
++            let mut encoder =
++                gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("group member") });
++            let mut uniforms = UniformData::default();
++            self.composite_items(
++                gpu,
++                doc,
++                &mut encoder,
++                &mut uniforms,
++                rect,
++                unit,
++                false,
++                &target.stack(&self.composite_second, gpu),
++                side,
++            );
++            self.send_now(gpu, &mut encoder, &mut uniforms);
++            self.let_go_clean(keep);
++            // Apple keeps submitted textures alive until the command buffer completes.
++            gpu.flush();
++        }
++    }
++
++    fn page_group(
++        &mut self,
++        gpu: &Gpu,
++        doc: &Document,
++        layer: &Layer,
++        rect: IRect,
++        keep: &HashSet<LayerId>,
++        target: &CachePicture,
++        side: &mut usize,
++    ) {
++        let members = doc.members(Some(layer.id));
++        if layer.passes_through() {
++            self.page_members(gpu, doc, rect, &members, keep, target, side);
++            return;
++        }
++        let Some((textures, views)) = self.groups.get(self.group_slot(doc, layer.id)) else { return };
++        let group = CachePicture {
++            texture: textures[0].clone(),
++            view: views[0].clone(),
++            second: Some((textures[1].clone(), views[1].clone())),
++        };
++        let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("group scope") });
++        let mut u = UniformData::default();
++        if !layer.edges.any_enabled()
++            && layer.section_blend == Some(*b"pass")
++            && layer.blend == BlendMode::Normal
++            && layer.opacity < 1.
++        {
++            let outer = target.stack(&self.composite_second, gpu);
++            let src = if *side == 0 { outer.first.0 } else { outer.second().0 };
++            gpu.copy_texture_to_texture(
++                &mut enc,
++                copy_at(src, rect.x0, rect.y0),
++                copy_at(&group.texture, rect.x0, rect.y0),
++                extent(rect.width(), rect.height()),
++            );
++            self.send_now(gpu, &mut enc, &mut u);
++            self.page_members(gpu, doc, rect, &members, keep, target, side);
++            let mix = LayerUniform { grain: -10, opacity: layer.opacity, ..Default::default() };
++            self.draw_onto(
++                gpu,
++                &mut enc,
++                &mut u,
++                rect,
++                &group.view,
++                None,
++                &self.stroke_view,
++                mix,
++                BlendMode::Multiply,
++                &target.stack(&self.composite_second, gpu),
++                side,
++            );
++        } else {
++            drop(render_pass(&mut enc, "group clear", &group.view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)));
++            self.send_now(gpu, &mut enc, &mut u);
++            let sample = if layer.edges.any_enabled() { self.full() } else { rect };
++            let mut inner = 0;
++            self.page_members(gpu, doc, sample, &members, keep, &group, &mut inner);
++            let s = group.stack(&self.composite_second, gpu);
++            let view = if inner == 0 { s.first.1 } else { s.second().1 };
++            let opacity = LayerUniform {
++                opacity: layer.opacity,
++                blend: layer.blend.id(),
++                tint: Look::PLAIN.tint,
++                ..Default::default()
++            };
++            self.draw_styled(
++                gpu,
++                &mut enc,
++                &mut u,
++                rect,
++                layer,
++                view,
++                None,
++                &self.stroke_view,
++                opacity,
++                None,
++                layer.blend,
++                &target.stack(&self.composite_second, gpu),
++                side,
++            );
++        }
++        self.send_now(gpu, &mut enc, &mut u);
++    }
++}
 diff --git a/crates/gpu/src/canvas/print_overlay.rs b/crates/gpu/src/canvas/print_overlay.rs
 new file mode 100644
 index 0000000..13aa5a0
