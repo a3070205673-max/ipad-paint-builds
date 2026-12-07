@@ -13568,10 +13568,10 @@ index 0000000..cd35eaa
 +
 diff --git a/ios/ProCraft/NativeTypeEditor.swift b/ios/ProCraft/NativeTypeEditor.swift
 new file mode 100644
-index 0000000..1731ca1
+index 0000000..2e64d01
 --- /dev/null
 +++ b/ios/ProCraft/NativeTypeEditor.swift
-@@ -0,0 +1,238 @@
+@@ -0,0 +1,240 @@
 +import CoreText
 +import SwiftUI
 +import UniformTypeIdentifiers
@@ -13713,6 +13713,7 @@ index 0000000..1731ca1
 +    let layer:LayerInfo
 +    let original:PhotoshopType
 +    @State private var value:PhotoshopType
++    private let pointsPerPixel:Double
 +    @State private var selected=0
 +    @State private var issue=""
 +    @State private var importing=false
@@ -13721,6 +13722,7 @@ index 0000000..1731ca1
 +    @State private var preview:DispatchWorkItem?
 +    init(model:CanvasModel,layer:LayerInfo,type:PhotoshopType){
 +        self.model=model;self.layer=layer;self.original=type;_value=State(initialValue:type)
++        pointsPerPixel=72.0 / max(1,Double(model.session.info().dpi))
 +    }
 +    private func send()->Bool {
 +        do {
@@ -13765,8 +13767,8 @@ index 0000000..1731ca1
 +                .accessibilityLabel("文字内容")
 +            DisclosureGroup("文字属性",isExpanded:$formatting) {
 +                VStack(spacing:6) {
-+                    control("字号",value:Binding(get:{value.runs[selected].size},set:{value.runs[selected].size=$0;changed()}),
-+                            range:1...max(256,value.runs[selected].size),step:0.5)
++                    control("字号 pt",value:Binding(get:{value.runs[selected].size*pointsPerPixel},set:{value.runs[selected].size=$0/pointsPerPixel;changed()}),
++                            range:min(1,value.runs[selected].size*pointsPerPixel)...max(256*pointsPerPixel,value.runs[selected].size*pointsPerPixel),step:0.1)
 +                    control("字距",value:Binding(get:{value.runs[selected].tracking},set:{value.runs[selected].tracking=$0;changed()}),
 +                            range:min(-200,value.runs[selected].tracking)...max(600,value.runs[selected].tracking),step:1)
 +                    if value.warp=="warpArc" {
