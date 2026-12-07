@@ -14088,10 +14088,10 @@ index 0000000..1f2f551
 +
 diff --git a/ios/ProCraft/NativeTypeEditor.swift b/ios/ProCraft/NativeTypeEditor.swift
 new file mode 100644
-index 0000000..7f65369
+index 0000000..39ce516
 --- /dev/null
 +++ b/ios/ProCraft/NativeTypeEditor.swift
-@@ -0,0 +1,240 @@
+@@ -0,0 +1,242 @@
 +import CoreText
 +import SwiftUI
 +import UniformTypeIdentifiers
@@ -14102,6 +14102,7 @@ index 0000000..7f65369
 +    var align: Int
 +    var warp: String
 +    var bend: Double
++    var story: Int?
 +    var rendered:[Int]?
 +    var bounds: [Int]
 +    struct TypeRun: Codable {
@@ -14120,12 +14121,13 @@ index 0000000..7f65369
 +private enum TypeProof {
 +    struct Glyph { let path: CGPath; let color: CGColor }
 +    enum Problem: LocalizedError {
-+        case font(String), size, warp
++        case font(String), size, warp, edit
 +        var errorDescription: String? {
 +            switch self {
 +            case .font(let name): return "缺少原稿字体 " + name
 +            case .size: return "文字范围超过当前可预览的尺寸。"
 +            case .warp: return "当前文字变形无法预览。"
++            case .edit: return "无法更新此文字层，请取消并重新打开文字面板。"
 +            }
 +        }
 +    }
@@ -14251,7 +14253,7 @@ index 0000000..7f65369
 +            let b=p.rect
 +            let settings=String(decoding:try JSONEncoder().encode(value),as:UTF8.self)
 +            guard model.session.previewNativeType(id:layer.id,settings:settings,left:UInt32(b.minX),top:UInt32(b.minY),
-+                    width:UInt32(b.width),height:UInt32(b.height),rgba:p.bytes) else {throw TypeProof.Problem.size}
++                    width:UInt32(b.width),height:UInt32(b.height),rgba:p.bytes) else {throw TypeProof.Problem.edit}
 +            issue="";model.refresh();return true
 +        } catch {issue=error.localizedDescription;return false}
 +    }
