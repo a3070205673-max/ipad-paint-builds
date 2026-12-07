@@ -1663,10 +1663,10 @@ index 0000000..d47283e
 +}
 diff --git a/crates/core/src/native_type.rs b/crates/core/src/native_type.rs
 new file mode 100644
-index 0000000..486cabd
+index 0000000..1337da2
 --- /dev/null
 +++ b/crates/core/src/native_type.rs
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,100 @@
 +use crate::CanvasSession;
 +use procraft_engine::document::{Document, LayerId};
 +use procraft_engine::psd::NativeType;
@@ -1702,7 +1702,7 @@ index 0000000..486cabd
 +    pub fn preview_native_type(
 +        &self,
 +        id: u64,
-+        parts: Vec<String>,
++        settings: String,
 +        left: u32,
 +        top: u32,
 +        width: u32,
@@ -1719,14 +1719,15 @@ index 0000000..486cabd
 +            return false;
 +        }
 +        let Some(original) = edit.before.layer(id).and_then(|l| l.native_type.as_ref()) else { return false };
-+        if original.runs.len() != parts.len() || parts.iter().any(|s| s.contains('\0')) {
++        let Ok(mut new) = serde_json::from_str::<NativeType>(&settings) else { return false };
++        if !original.accepts(&new) {
 +            return false;
 +        }
-+        let mut new: NativeType = original.clone();
-+        for (r, t) in new.runs.iter_mut().zip(parts) {
-+            r.text = t
-+        }
-+        if s.doc.layer(id).and_then(|l| l.native_type.as_ref()).is_some_and(|v| v.runs == new.runs) {
++        if s.doc
++            .layer(id)
++            .and_then(|l| l.native_type.as_ref())
++            .is_some_and(|v| v.runs == new.runs && v.bend == new.bend)
++        {
 +            return true;
 +        }
 +        new.rendered = Some([left as i32, top as i32, (left + width) as i32, (top + height) as i32]);
@@ -1750,8 +1751,8 @@ index 0000000..486cabd
 +        let mut s = self.shared.lock();
 +        let Some(edit) = s.native_type_edit.take() else { return };
 +        let keep = keep
-+            && s.doc.layer(edit.layer).and_then(|l| l.native_type.as_ref()).map(|t| &t.runs)
-+                != edit.before.layer(edit.layer).and_then(|l| l.native_type.as_ref()).map(|t| &t.runs);
++            && s.doc.layer(edit.layer).and_then(|l| l.native_type.as_ref()).map(|t| (&t.runs, t.bend))
++                != edit.before.layer(edit.layer).and_then(|l| l.native_type.as_ref()).map(|t| (&t.runs, t.bend));
 +        if let Some(canvas) = s.canvas.as_mut() {
 +            if keep {
 +                canvas.name_next_step("编辑 Photoshop 文字");
@@ -7840,10 +7841,10 @@ index 8a2ee9b..e49ffcc 100644
  }
 diff --git a/crates/engine/src/psd/text/native.rs b/crates/engine/src/psd/text/native.rs
 new file mode 100644
-index 0000000..9d411d0
+index 0000000..d19cc6c
 --- /dev/null
 +++ b/crates/engine/src/psd/text/native.rs
-@@ -0,0 +1,403 @@
+@@ -0,0 +1,488 @@
 +//! Edit the source type runs in place. Each run keeps all its Photoshop properties,
 +//! including features unknown to the drawing engine, through a change in its words.
 +use super::{Engine, Parser, Style};
@@ -8043,8 +8044,66 @@ index 0000000..9d411d0
 +    }
 +    out
 +}
++impl NativeType {
++    pub fn accepts(&self, next: &Self) -> bool {
++        self.transform == next.transform
++            && self.align == next.align
++            && self.warp == next.warp
++            && self.story == next.story
++            && self.bounds == next.bounds
++            && self.runs.len() == next.runs.len()
++            && (self.bend == next.bend || (self.warp == "warpArc" && (-100.0..=100.0).contains(&next.bend)))
++            && self.runs.iter().zip(&next.runs).all(|(a, b)| {
++                (Run { text: b.text.clone(), size: b.size, tracking: b.tracking, ink: b.ink, rgb: b.rgb, ..a.clone() })
++                    == *b
++                    && !b.text.contains('\0')
++                    && (a.size == b.size || (0.1..=4096.0).contains(&b.size))
++                    && (a.tracking == b.tracking || (-1000.0..=2000.0).contains(&b.tracking))
++                    && a.ink.is_some() == b.ink.is_some()
++                    && b.ink.is_none_or(|v| v.iter().all(|n| (0.0..=100.0).contains(n)))
++                    && (a.ink != b.ink || a.rgb == b.rgb)
++            })
++    }
++}
++
++/// Touch just the selected native style's supplied numeric fields and keep the rest of
++/// its serialized properties, including font axes and shaping features.
++fn style_changes(
++    bytes: &[u8],
++    at: usize,
++    global: bool,
++    a: &Run,
++    b: &Run,
++    changes: &mut Vec<(Range<usize>, Vec<u8>)>,
++) -> Option<()> {
++    let base = if global { &["0", "0", "6"][..] } else { &["StyleSheet", "StyleSheetData"][..] };
++    let style = key(bytes, at, base)?.start;
++    for (name, x, y) in [
++        (if global { "1" } else { "FontSize" }, a.size, b.size),
++        (if global { "8" } else { "Tracking" }, a.tracking, b.tracking),
++    ] {
++        if x != y {
++            changes.push((key(bytes, style, &[name])?, y.to_string().into_bytes()));
++        }
++    }
++    if a.ink != b.ink {
++        let ink = b.ink?;
++        let span = key(bytes, style, if global { &["53", "0", "1"] } else { &["FillColor", "Values"] })?;
++        let vals = items(bytes, span)?;
++        if vals.len() != 5 {
++            return None;
++        }
++        for c in 0..4 {
++            if a.ink?[c] != ink[c] {
++                changes.push((vals[c + 1].clone(), (ink[c] / 100.).to_string().into_bytes()));
++            }
++        }
++    }
++    Some(())
++}
++
 +pub(in crate::psd) fn update(data: &[u8], old: &NativeType, new: &NativeType) -> Option<Vec<u8>> {
-+    if old.transform != new.transform || old.align != new.align || old.runs.len() != new.runs.len() {
++    if !old.accepts(new) {
 +        return None;
 +    }
 +    let (ed, txt) = engine_field(data)?;
@@ -8054,9 +8113,6 @@ index 0000000..9d411d0
 +    let mut old_pos = 0;
 +    let mut source_for = Vec::new();
 +    for (a, b) in old.runs.iter().zip(&new.runs) {
-+        if (Run { text: b.text.clone(), ..a.clone() }) != *b || b.text.contains('\0') {
-+            return None;
-+        }
 +        let orig: Vec<u16> = a.text.encode_utf16().collect();
 +        let dest: Vec<u16> = b.text.encode_utf16().collect();
 +        let pre = orig.iter().zip(&dest).take_while(|(a, b)| a == b).count();
@@ -8118,12 +8174,24 @@ index 0000000..9d411d0
 +        pars.push(b']');
 +        changes.push((key(engine, 0, &["EngineDict", "ParagraphRun", "RunArray"])?, pars));
 +    }
++    let styles = items(engine, key(engine, 0, &["EngineDict", "StyleRun", "RunArray"])?)?;
++    for ((a, b), entry) in old.runs.iter().zip(&new.runs).zip(styles) {
++        if a.size != b.size || a.tracking != b.tracking || a.ink != b.ink {
++            style_changes(engine, entry.start, false, a, b, &mut changes)?;
++        }
++    }
 +    let new_engine = splice(engine, changes);
 +    let mut ed_block = (new_engine.len() as u32).to_be_bytes().to_vec();
 +    ed_block.extend(new_engine);
 +    let mut text = (replacement.encode_utf16().count() as u32 + 1).to_be_bytes().to_vec();
 +    text.extend(replacement.encode_utf16().chain(std::iter::once(0)).flat_map(u16::to_be_bytes));
-+    Some(splice(data, vec![(ed, ed_block), (txt, text)]))
++    let mut changes = vec![(ed, ed_block), (txt, text)];
++    if old.bend != new.bend {
++        let warp = overlay::descriptor_end(data, 56)? + 6;
++        let span = overlay::field_span(data, warp, b"warpValue", b"doub")?;
++        changes.push((span, new.bend.to_be_bytes().to_vec()));
++    }
++    Some(splice(data, changes))
 +}
 +
 +/// Photoshop stores the stories it actively edits in a document-wide type engine
@@ -8202,8 +8270,26 @@ index 0000000..9d411d0
 +                })
 +                .collect()
 +        };
-+        for (item, len) in style.iter().zip(mapped) {
++        let mut source_boundary = 0;
++        let cuts: Vec<_> = source
++            .iter()
++            .map(|v| {
++                source_boundary += v;
++                source_boundary
++            })
++            .collect();
++        let mut old_offset = 0;
++        for ((item, len), old_len) in style.iter().zip(mapped).zip(oldlens.iter()) {
 +            changes.push((key(&wrapped, item.start, &["1"])?, len.to_string().into_bytes()));
++            let j = cuts.partition_point(|&n| n <= old_offset).min(old.runs.len() - 1);
++            let (a, b) = (&old.runs[j], &new.runs[j]);
++            if a.size != b.size || a.tracking != b.tracking || a.ink != b.ink {
++                if old_offset + old_len > cuts[j] {
++                    return None;
++                }
++                style_changes(&wrapped, item.start, true, a, b, &mut changes)?;
++            }
++            old_offset += old_len;
 +        }
 +        let mut counts = Vec::new();
 +        let mut first = 0;
@@ -13482,10 +13568,10 @@ index 0000000..cd35eaa
 +
 diff --git a/ios/ProCraft/NativeTypeEditor.swift b/ios/ProCraft/NativeTypeEditor.swift
 new file mode 100644
-index 0000000..1cc3128
+index 0000000..1731ca1
 --- /dev/null
 +++ b/ios/ProCraft/NativeTypeEditor.swift
-@@ -0,0 +1,211 @@
+@@ -0,0 +1,238 @@
 +import CoreText
 +import SwiftUI
 +import UniformTypeIdentifiers
@@ -13631,6 +13717,7 @@ index 0000000..1cc3128
 +    @State private var issue=""
 +    @State private var importing=false
 +    @State private var fallback=false
++    @State private var formatting=false
 +    @State private var preview:DispatchWorkItem?
 +    init(model:CanvasModel,layer:LayerInfo,type:PhotoshopType){
 +        self.model=model;self.layer=layer;self.original=type;_value=State(initialValue:type)
@@ -13640,7 +13727,8 @@ index 0000000..1cc3128
 +            let info=model.session.info()
 +            let p=try TypeProof.render(value,original:original,size:CGSize(width:Int(info.width),height:Int(info.height)),fallback:fallback)
 +            let b=p.rect
-+            guard model.session.previewNativeType(id:layer.id,parts:value.runs.map(\.text),left:UInt32(b.minX),top:UInt32(b.minY),
++            let settings=String(decoding:try JSONEncoder().encode(value),as:UTF8.self)
++            guard model.session.previewNativeType(id:layer.id,settings:settings,left:UInt32(b.minX),top:UInt32(b.minY),
 +                    width:UInt32(b.width),height:UInt32(b.height),rgba:p.bytes) else {throw TypeProof.Problem.size}
 +            issue="";model.refresh();return true
 +        } catch {issue=error.localizedDescription;return false}
@@ -13653,6 +13741,11 @@ index 0000000..1cc3128
 +        preview?.cancel()
 +        if keep && !send(){return}
 +        model.session.finishNativeType(keep:keep);model.nativeTypeLayer=nil;model.refresh()
++    }
++    private func control(_ title:String,value:Binding<Double>,range:ClosedRange<Double>,step:Double)->some View{
++        HStack{Text(title).frame(width:34,alignment:.leading);Slider(value:value,in:range,step:step)
++            Text(String(format:"%.1f",value.wrappedValue)).monospacedDigit().frame(width:42,alignment:.trailing)}
++            .font(.caption)
 +    }
 +    var body:some View {
 +        VStack(alignment:.leading,spacing:9){
@@ -13670,6 +13763,26 @@ index 0000000..1cc3128
 +                .frame(height:78).scrollContentBackground(.hidden).padding(5)
 +                .background(.quaternary,in:RoundedRectangle(cornerRadius:8))
 +                .accessibilityLabel("文字内容")
++            DisclosureGroup("文字属性",isExpanded:$formatting) {
++                VStack(spacing:6) {
++                    control("字号",value:Binding(get:{value.runs[selected].size},set:{value.runs[selected].size=$0;changed()}),
++                            range:1...max(256,value.runs[selected].size),step:0.5)
++                    control("字距",value:Binding(get:{value.runs[selected].tracking},set:{value.runs[selected].tracking=$0;changed()}),
++                            range:min(-200,value.runs[selected].tracking)...max(600,value.runs[selected].tracking),step:1)
++                    if value.warp=="warpArc" {
++                        control("弧形",value:Binding(get:{value.bend},set:{value.bend=$0;changed()}),range:-100...100,step:1)
++                    }
++                    if value.runs[selected].ink != nil {
++                        ForEach(0..<4,id:\.self){i in
++                            control(["C","M","Y","K"][i],value:Binding(get:{value.runs[selected].ink?[i] ?? 0},set:{n in
++                                guard var ink=value.runs[selected].ink else{return};ink[i]=n
++                                guard let color=model.printPickerPress?.displayP3(percentages:ink) else{return}
++                                value.runs[selected].ink=ink;value.runs[selected].rgb=color;changed()
++                            }),range:0...100,step:0.1)
++                        }
++                    }
++                }
++            }
 +            if !issue.isEmpty{Text(issue).font(.footnote).foregroundStyle(.secondary)}
 +            HStack {
 +                Button("导入字体"){importing=true}.buttonStyle(.bordered)
