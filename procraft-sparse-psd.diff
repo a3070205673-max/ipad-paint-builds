@@ -2088,10 +2088,10 @@ index 1e26bae..d462a94 100644
          let root = std::env::temp_dir().join(format!("procraft-package-preview-{}", std::process::id()));
 diff --git a/crates/core/src/project/preserved_psd.rs b/crates/core/src/project/preserved_psd.rs
 new file mode 100644
-index 0000000..934009a
+index 0000000..d55bde4
 --- /dev/null
 +++ b/crates/core/src/project/preserved_psd.rs
-@@ -0,0 +1,303 @@
+@@ -0,0 +1,309 @@
 +use super::*;
 +use procraft_engine::psd::{FileSource, PsdArtwork, Source, preserve};
 +use std::collections::{BTreeMap, BTreeSet};
@@ -2353,6 +2353,12 @@ index 0000000..934009a
 +                if before.color_overlay!=after.color_overlay {
 +                    let style=after.color_overlay.clone().ok_or_else(||problem("请在样式面板停用颜色叠加"))?;
 +                    styles.insert(record.ok_or_else(||problem("此图层无法保存颜色叠加"))?,style);
++                }
++                // Native adjustment layers have no editable paint plane. Selecting one can
++                // allocate an empty canvas texture which autosave later encodes as a PNG.
++                // Its Photoshop edit is the descriptor above; its source mask is independent.
++                if before.filter.as_ref().is_some_and(procraft_engine::psd::adjustment::is_native) {
++                    continue;
 +                }
 +                let file = layer_path(dir, LayerId(id));
 +                let different = if original.present.contains(&id) {
@@ -13280,10 +13286,10 @@ index 4467be3..df28e76 100644
          .background(RoundedRectangle(cornerRadius: 17, style: .circular).fill(Pc.backgroundRow))
 diff --git a/ios/ProCraft/NativeAdjustmentEditor.swift b/ios/ProCraft/NativeAdjustmentEditor.swift
 new file mode 100644
-index 0000000..c1b7151
+index 0000000..cc2992e
 --- /dev/null
 +++ b/ios/ProCraft/NativeAdjustmentEditor.swift
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,173 @@
 +import SwiftUI
 +
 +struct NativeAdjustmentValues: Codable, Equatable {
@@ -13334,8 +13340,7 @@ index 0000000..c1b7151
 +            if curves { curveControls } else { hueControls }
 +        }
 +        .font(.subheadline).padding(14).frame(width: 296)
-+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
-+        .shadow(radius: 8).padding()
++        .nativeEditorPanel()
 +        .onDisappear { model.session.finishNativeAdjustment(commit: false) }
 +    }
 +
@@ -13439,13 +13444,28 @@ index 0000000..c1b7151
 +    }
 +}
 +
++extension View {
++    func nativeEditorPanel() -> some View {
++        let outline = RoundedRectangle(cornerRadius: 16, style: .continuous)
++        return self.foregroundStyle(Pc.panelTitle).tint(Pc.accent)
++            .background {
++                outline.fill(.ultraThinMaterial)
++                outline.fill(Pc.popoverFrost.opacity(0.66))
++            }
++            .overlay { outline.strokeBorder(Pc.glassMenuEdge, lineWidth: 1).allowsHitTesting(false) }
++            .shadow(color: .black.opacity(0.32), radius: 12, y: 3)
++            .environment(\.colorScheme, Look.shared.light ? .light : .dark)
++            .padding()
++    }
++}
++
 +private extension CGFloat {
 +    var clampedToByte: CGFloat { Swift.min(255,Swift.max(0,self)).rounded() }
 +}
 +
 diff --git a/ios/ProCraft/NativeShapeEditor.swift b/ios/ProCraft/NativeShapeEditor.swift
 new file mode 100644
-index 0000000..cd35eaa
+index 0000000..1f2f551
 --- /dev/null
 +++ b/ios/ProCraft/NativeShapeEditor.swift
 @@ -0,0 +1,117 @@
@@ -13561,14 +13581,14 @@ index 0000000..cd35eaa
 +                }}
 +            }
 +        }.font(.subheadline).padding(14).frame(width:300)
-+        .background(.ultraThinMaterial,in:RoundedRectangle(cornerRadius:16)).shadow(radius:8).padding()
++        .nativeEditorPanel()
 +        .onDisappear{pending?.cancel();model.session.finishNativeShape(keep:false)}
 +    }
 +}
 +
 diff --git a/ios/ProCraft/NativeTypeEditor.swift b/ios/ProCraft/NativeTypeEditor.swift
 new file mode 100644
-index 0000000..2e64d01
+index 0000000..7f65369
 --- /dev/null
 +++ b/ios/ProCraft/NativeTypeEditor.swift
 @@ -0,0 +1,240 @@
@@ -13793,7 +13813,7 @@ index 0000000..2e64d01
 +                }
 +            }
 +        }.font(.subheadline).padding(14).frame(width:292)
-+        .background(.ultraThinMaterial,in:RoundedRectangle(cornerRadius:16)).shadow(radius:8).padding()
++        .nativeEditorPanel()
 +        .onAppear{TypeProof.loadFonts();do {for r in value.runs{_=try TypeProof.font(r,fallback:false)}}catch{issue=error.localizedDescription}}
 +        .onDisappear{preview?.cancel();model.session.finishNativeType(keep:false)}
 +        .fileImporter(isPresented:$importing,allowedContentTypes:[.font],allowsMultipleSelection:true){result in
