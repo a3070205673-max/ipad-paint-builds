@@ -8088,10 +8088,10 @@ index 8a2ee9b..e49ffcc 100644
  }
 diff --git a/crates/engine/src/psd/text/native.rs b/crates/engine/src/psd/text/native.rs
 new file mode 100644
-index 0000000..d19cc6c
+index 0000000..dc2385c
 --- /dev/null
 +++ b/crates/engine/src/psd/text/native.rs
-@@ -0,0 +1,488 @@
+@@ -0,0 +1,512 @@
 +//! Edit the source type runs in place. Each run keeps all its Photoshop properties,
 +//! including features unknown to the drawing engine, through a change in its words.
 +use super::{Engine, Parser, Style};
@@ -8315,6 +8315,27 @@ index 0000000..d19cc6c
 +
 +/// Touch just the selected native style's supplied numeric fields and keep the rest of
 +/// its serialized properties, including font axes and shaping features.
++// Photoshop's global type engine rejects long floating-point literals. Use the
++// compact decimal notation its own type writer uses, including for CMYK values.
++fn engine_decimal(value: f64) -> Vec<u8> {
++    let fixed = format!("{value:.6}");
++    let number = fixed.trim_end_matches('0');
++    if let Some(integer) = number.strip_suffix('.') {
++        format!("{integer}.0").into_bytes()
++    } else {
++        number.as_bytes().to_vec()
++    }
++}
++
++#[cfg(test)]
++#[test]
++fn type_engine_uses_short_decimal_operands() {
++    assert_eq!(engine_decimal(59.900000000000006), b"59.9");
++    assert_eq!(engine_decimal(600.), b"600.0");
++    assert_eq!(engine_decimal(0.591234567891), b"0.591235");
++    assert_eq!(engine_decimal(0.), b"0.0");
++}
++
 +fn style_changes(
 +    bytes: &[u8],
 +    at: usize,
@@ -8330,7 +8351,10 @@ index 0000000..d19cc6c
 +        (if global { "8" } else { "Tracking" }, a.tracking, b.tracking),
 +    ] {
 +        if x != y {
-+            changes.push((key(bytes, style, &[name])?, y.to_string().into_bytes()));
++            let number = if name == "Tracking" || name == "8" {
++                (y.round() as i32).to_string().into_bytes()
++            } else { engine_decimal(y) };
++            changes.push((key(bytes, style, &[name])?, number));
 +        }
 +    }
 +    if a.ink != b.ink {
@@ -8342,7 +8366,7 @@ index 0000000..d19cc6c
 +        }
 +        for c in 0..4 {
 +            if a.ink?[c] != ink[c] {
-+                changes.push((vals[c + 1].clone(), (ink[c] / 100.).to_string().into_bytes()));
++                changes.push((vals[c + 1].clone(), engine_decimal(ink[c] / 100.)));
 +            }
 +        }
 +    }
