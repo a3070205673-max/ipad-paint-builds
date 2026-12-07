@@ -3980,7 +3980,7 @@ index e49fb26..358631e 100644
                  });
                  if let Some(m) = mask.string("UUID") {
 diff --git a/crates/engine/src/psd.rs b/crates/engine/src/psd.rs
-index c7166a4..8fcb64c 100644
+index c7166a4..0140354 100644
 --- a/crates/engine/src/psd.rs
 +++ b/crates/engine/src/psd.rs
 @@ -15,6 +15,16 @@
@@ -4072,8 +4072,11 @@ index c7166a4..8fcb64c 100644
      }
 -    open_within(psd, layer_cap_for(w, h))
 +    open_within(psd, layer_cap_for(w, h), cache_bytes)
-+}
-+
+ }
+ 
+-/// [`open`] past the device's checks: `cap` layers with pixels at most, or none of it comes in.
+-fn open_within<S: Source + ?Sized>(psd: Parsed<'_, S>, cap: usize) -> Result<PsdArtwork<'_, S>, PsdError> {
+-    let f = psd.format;
 +/// A disk import can measure a layer at a time before publishing the gallery entry.
 +pub fn open_for_disk_import<S: Source + ?Sized>(src: &S, cache: u64) -> Result<PsdArtwork<'_, S>, PsdError> {
 +    match open_with_layer_cache(src, cache) {
@@ -4091,11 +4094,8 @@ index c7166a4..8fcb64c 100644
 +        }
 +        result => result,
 +    }
- }
- 
--/// [`open`] past the device's checks: `cap` layers with pixels at most, or none of it comes in.
--fn open_within<S: Source + ?Sized>(psd: Parsed<'_, S>, cap: usize) -> Result<PsdArtwork<'_, S>, PsdError> {
--    let f = psd.format;
++}
++
 +fn fits_parked_layers<S: Source + ?Sized>(
 +    psd: &Parsed<'_, S>, pixels: &[(LayerId, Pixels)], cap: usize, cache_bytes: u64, omit_possible_background: bool,
 +) -> bool {
@@ -4211,7 +4211,19 @@ index c7166a4..8fcb64c 100644
      /// What is locked: bit 0 transparency, bit 1 pixels, bit 2 position; past 6 all of it.
      protection: u32,
      /// A text layer's text, if it can be edited as text.
-@@ -586,9 +689,14 @@ fn head<S: Source + ?Sized>(src: &S) -> Result<Head, PsdError> {
+@@ -498,6 +601,11 @@ struct Channel {
+ }
+ 
+ impl Record {
++    fn empty_paint(&self) -> bool {
++        self.pixel_editable && self.rect.left == self.rect.right && self.rect.top == self.rect.bottom
++            && !self.channels.is_empty() && self.channels.iter().all(|ch| ch.len == 2)
++    }
++
+     /// Locked against changes: its pixels or position, or all of it.
+     fn locked(&self) -> bool {
+         self.protection & 0b110 != 0 || self.protection > 6
+@@ -586,9 +694,14 @@ fn head<S: Source + ?Sized>(src: &S) -> Result<Head, PsdError> {
      let mut data = c.sub(n).ok_or(damaged("colour data"))?;
      let table = if mode == 2 { data.bytes(n.min(768)).unwrap_or_default() } else { Vec::new() };
      let (colour, sample, palette) = format_of(mode, depth, &table)?;
@@ -4227,7 +4239,7 @@ index c7166a4..8fcb64c 100644
      // the layers' section; cut short, what of it there is (and no flattened picture after it)
      let n = c.len(big).ok_or(damaged("layers"))?;
      let from = c.at;
-@@ -636,6 +744,7 @@ fn layer_info<S: Source + ?Sized>(mut c: Cursor<'_, S>, f: &Format) -> Result<Ve
+@@ -636,6 +749,7 @@ fn layer_info<S: Source + ?Sized>(mut c: Cursor<'_, S>, f: &Format) -> Result<Ve
      let count = usize::from(c.i16().ok_or(damaged("layers"))?.unsigned_abs());
      let mut records = Vec::with_capacity(count.min(1024));
      for _ in 0..count {
@@ -4235,7 +4247,7 @@ index c7166a4..8fcb64c 100644
          let (top, left, bottom, right) = (c.i32(), c.i32(), c.i32(), c.i32());
          let (Some(top), Some(left), Some(bottom), Some(right)) = (top, left, bottom, right) else {
              return Err(damaged("layer"));
-@@ -660,6 +769,10 @@ fn layer_info<S: Source + ?Sized>(mut c: Cursor<'_, S>, f: &Format) -> Result<Ve
+@@ -660,6 +774,10 @@ fn layer_info<S: Source + ?Sized>(mut c: Cursor<'_, S>, f: &Format) -> Result<Ve
          let extra = c.sub(extra).ok_or(damaged("layer"))?;
          let rect = Rect { top, left, bottom, right };
          let mut record = Record {
@@ -4246,7 +4258,7 @@ index c7166a4..8fcb64c 100644
              rect,
              channels,
              blend,
-@@ -669,7 +782,7 @@ fn layer_info<S: Source + ?Sized>(mut c: Cursor<'_, S>, f: &Format) -> Result<Ve
+@@ -669,7 +787,7 @@ fn layer_info<S: Source + ?Sized>(mut c: Cursor<'_, S>, f: &Format) -> Result<Ve
              flagged_lock: flags & 1 != 0,
              mask: None,
              name: String::new(),
@@ -4255,7 +4267,7 @@ index c7166a4..8fcb64c 100644
              protection: 0,
              text: None,
          };
-@@ -714,8 +827,39 @@ fn read_extra<S: Source + ?Sized>(mut x: Cursor<'_, S>, f: &Format, record: &mut
+@@ -714,8 +832,39 @@ fn read_extra<S: Source + ?Sized>(mut x: Cursor<'_, S>, f: &Format, record: &mut
      let pascal = x.bytes(u64::from(len)).unwrap_or_default();
      record.name = String::from_utf8_lossy(&pascal).replace('\u{FFFD}', "");
      let _ = x.skip(u64::from((4 - (u32::from(len) + 1) % 4) % 4));
@@ -4295,7 +4307,7 @@ index c7166a4..8fcb64c 100644
              b"luni" if b.data.remaining() <= MOST_NAME => {
                  let data = b.data.bytes(b.data.remaining()).unwrap_or_default();
                  let mut d = Reader::new(&data);
-@@ -727,14 +871,22 @@ fn read_extra<S: Source + ?Sized>(mut x: Cursor<'_, S>, f: &Format, record: &mut
+@@ -727,14 +876,22 @@ fn read_extra<S: Source + ?Sized>(mut x: Cursor<'_, S>, f: &Format, record: &mut
                  }
              }
              // a group's marker, or (a group in a group, as some write it) a nested one's
@@ -4320,7 +4332,7 @@ index c7166a4..8fcb64c 100644
  }
  
  /// One block of additional information: its key and data.
-@@ -762,9 +914,9 @@ fn next_block<'s, S: Source + ?Sized>(c: &mut Cursor<'s, S>, big: bool) -> Optio
+@@ -762,9 +919,9 @@ fn next_block<'s, S: Source + ?Sized>(c: &mut Cursor<'s, S>, big: bool) -> Optio
      }
      let key = c.array::<4>()?;
      // in a PSB these keep eight-byte lengths
@@ -4332,7 +4344,7 @@ index c7166a4..8fcb64c 100644
      ];
      let n = if big && LONG.contains(&&key) { c.u64()? } else { u64::from(c.u32()?) };
      let data = c.sub(n)?;
-@@ -790,15 +942,23 @@ impl<S: Source + ?Sized> Parsed<'_, S> {
+@@ -790,15 +947,23 @@ impl<S: Source + ?Sized> Parsed<'_, S> {
          let (w, h) = f.canvas();
          let mut out = vec![0u8; w * h * 4];
          let ww = win.width();
@@ -4357,7 +4369,7 @@ index c7166a4..8fcb64c 100644
                  *px = premultiply([r, g, b, a]);
              }
          }
-@@ -830,7 +990,7 @@ impl<S: Source + ?Sized> Parsed<'_, S> {
+@@ -830,7 +995,7 @@ impl<S: Source + ?Sized> Parsed<'_, S> {
      /// The colour of a layer that shows as one opaque colour over the whole canvas: a background.
      fn uniform(&self, r: &Record) -> Option<[u8; 3]> {
          let f = &self.format;
@@ -4366,7 +4378,7 @@ index c7166a4..8fcb64c 100644
          let unmasked = r.mask().is_none_or(|m| m.hidden);
          let win = r.window(f).filter(|w| w.whole(f) && shown_as_is && unmasked)?;
          let alpha = r.channel(-1).map(|ch| channel_window(self.src, ch, r.rect, win, f, false, 0));
-@@ -1112,6 +1272,13 @@ fn merged_rows<S: Source + ?Sized>(
+@@ -1112,6 +1277,13 @@ fn merged_rows<S: Source + ?Sized>(
      f: &Format,
      channels: u16,
      mut row: impl FnMut(usize, &[u8]),
@@ -4380,7 +4392,7 @@ index c7166a4..8fcb64c 100644
  ) -> bool {
      let (w, h) = f.canvas();
      let colours = f.colour.channels();
-@@ -1187,23 +1354,32 @@ fn merged_rows<S: Source + ?Sized>(
+@@ -1187,23 +1359,32 @@ fn merged_rows<S: Source + ?Sized>(
      let mut lines: Vec<Vec<u8>> = (0..wanted).map(|_| Vec::with_capacity(bytes)).collect();
      let mut samples: Vec<Vec<u8>> = (0..wanted).map(|_| vec![0u8; w]).collect();
      let mut rgba = vec![0u8; w * 4];
@@ -4416,7 +4428,7 @@ index c7166a4..8fcb64c 100644
      }
      any
  }
-@@ -1257,6 +1433,11 @@ fn rgb(f: &Format, s: impl Fn(usize) -> u8) -> [u8; 3] {
+@@ -1257,6 +1438,11 @@ fn rgb(f: &Format, s: impl Fn(usize) -> u8) -> [u8; 3] {
          Colour::Lab => lab_to_srgb(s(0), s(1), s(2)),
          Colour::Rgb => [s(0), s(1), s(2)],
          Colour::Cmyk => {
@@ -4428,7 +4440,7 @@ index c7166a4..8fcb64c 100644
              let k = u16::from(s(3));
              [0, 1, 2].map(|c| ((u16::from(s(c)) * k + 127) / 255) as u8)
          }
-@@ -1311,12 +1492,16 @@ fn paint_layer(id: LayerId, name: String, parent: Option<LayerId>) -> Layer {
+@@ -1311,12 +1497,16 @@ fn paint_layer(id: LayerId, name: String, parent: Option<LayerId>) -> Layer {
          assisted: false,
          plugin: None,
          filter: None,
@@ -4445,7 +4457,7 @@ index c7166a4..8fcb64c 100644
      layers: Vec<Layer>,
      pixels: Vec<(LayerId, Pixels)>,
      top: Option<LayerId>,
-@@ -1324,6 +1509,15 @@ struct Plan {
+@@ -1324,6 +1514,15 @@ struct Plan {
  
  /// The document's layers from the records; the bottom one left out if it is the `background`.
  fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
@@ -4453,15 +4465,15 @@ index c7166a4..8fcb64c 100644
 +}
 +
 +fn plan_with_record_ids(records: &[Record], f: &Format, background: bool, mut identified: impl FnMut(LayerId, usize)) -> Plan {
-+    plan_records(records, f, background, true, &mut identified)
++    plan_records(records, f, background, true, true, &mut identified)
 +}
 +
-+fn plan_records(records: &[Record], f: &Format, background: bool, adjustments: bool,
++fn plan_records(records: &[Record], f: &Format, background: bool, adjustments: bool, keep_empty: bool,
 +                mut identified: impl FnMut(LayerId, usize)) -> Plan {
      let mut layers = Vec::new();
      let mut pixels = Vec::new();
      let mut next = 1u64;
-@@ -1332,6 +1526,7 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
+@@ -1332,6 +1531,7 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
          LayerId(next - 1)
      };
      // the groups open around the records being read
@@ -4469,7 +4481,7 @@ index c7166a4..8fcb64c 100644
      let mut open: Vec<LayerId> = Vec::new();
      let mut top = None;
      for (i, r) in records.iter().enumerate() {
-@@ -1342,15 +1537,17 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
+@@ -1342,15 +1542,17 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
                  open.push(new_id());
                  continue;
              }
@@ -4489,12 +4501,17 @@ index c7166a4..8fcb64c 100644
                      ..paint_layer(id, name, open.last().copied())
                  });
                  continue;
-@@ -1363,10 +1560,12 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
+@@ -1361,12 +1563,16 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
+         if i == 0 && background {
+             continue;
          }
-         // nothing on the canvas and no text: left out, its mask too
+-        // nothing on the canvas and no text: left out, its mask too
++        // A genuinely empty Photoshop paint layer can receive its first stroke.
++        // Its identity and position belong to the document even without a paint cache.
          let on_canvas = r.window(f).is_some();
 -        if !on_canvas && r.text.is_none() {
-+        if !on_canvas && r.text.is_none() && !r.smart && !(adjustments && r.adjustment.is_some()) {
++        if !on_canvas && r.text.is_none() && !r.smart && !(adjustments && r.adjustment.is_some())
++            && !(keep_empty && r.empty_paint()) {
              continue;
          }
          let id = new_id();
@@ -4503,7 +4520,7 @@ index c7166a4..8fcb64c 100644
          layers.push(Layer {
              visible: !r.hidden,
              opacity: f32::from(r.opacity) / 255.0,
-@@ -1374,7 +1573,13 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
+@@ -1374,7 +1580,13 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
              clipped: r.clipped,
              locked: r.locked(),
              alpha_lock: r.alpha_locked(),
@@ -4517,7 +4534,7 @@ index c7166a4..8fcb64c 100644
              ..paint_layer(id, name, open.last().copied())
          });
          if on_canvas {
-@@ -1393,7 +1598,20 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
+@@ -1393,7 +1605,20 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
              pixels.push((mid, Pixels::Mask(i)));
          }
      }
@@ -4528,9 +4545,9 @@ index c7166a4..8fcb64c 100644
 +/// Read only record metadata for projects imported before native edge styles and group opacity.
 +pub fn original_appearance(src: &impl Source, original: &Document) -> Option<Vec<(LayerId,crate::document::EdgeStyles,f32,Option<[u8;4]>)>> {
 +    let psd = parse(src).ok()?;
-+    for background in [false,true] {
++    for (background, keep_empty) in [(false,true),(true,true),(false,false),(true,false)] {
 +        let mut mapping=Vec::new();
-+        let plan=plan_records(&psd.records,&psd.format,background,original.layers().iter().any(|l|l.filter.as_ref().is_some_and(adjustment::is_native)),|id,i|mapping.push((id,i)));
++        let plan=plan_records(&psd.records,&psd.format,background,original.layers().iter().any(|l|l.filter.as_ref().is_some_and(adjustment::is_native)),keep_empty,|id,i|mapping.push((id,i)));
 +        if plan.layers.len()!=original.layers().len() || !plan.layers.iter().all(|l|
 +            original.layer(l.id).is_some_and(|o| o.kind==l.kind && o.parent==l.parent && o.name==l.name)) { continue; }
 +        return Some(mapping.into_iter().map(|(id,i)| (id,psd.records[i].edges.clone(),f32::from(psd.records[i].opacity)/255.,psd.records[i].section_blend)).collect());
@@ -5532,10 +5549,10 @@ index 0000000..3fe61ed
 +pub(super) use edges::{read_edges, update_edges};
 diff --git a/crates/engine/src/psd/preserve.rs b/crates/engine/src/psd/preserve.rs
 new file mode 100644
-index 0000000..46dc45c
+index 0000000..5a6eca1
 --- /dev/null
 +++ b/crates/engine/src/psd/preserve.rs
-@@ -0,0 +1,817 @@
+@@ -0,0 +1,823 @@
 +//! Save pixel edits into a copy of the original Photoshop layer records.
 +use super::*;
 +use std::collections::{BTreeMap, BTreeSet};
@@ -5628,9 +5645,9 @@ index 0000000..46dc45c
 +    let psd = parse(src).map_err(|_| invalid("无法读取原 PSD 的图层名称。"))?;
 +    // The importer can absorb a uniform bottom layer into the canvas background. Verify the
 +    // resulting ids, parents and names against the saved import before writing any record.
-+    for background in [false, true] {
++    for (background, keep_empty) in [(false,true),(true,true),(false,false),(true,false)] {
 +        let mut ids = BTreeMap::new();
-+        let plan = plan_records(&psd.records, &psd.format, background, original.layers().iter().any(|l|l.filter.as_ref().is_some_and(adjustment::is_native)), |id, record| { ids.insert(id, record); });
++        let plan = plan_records(&psd.records, &psd.format, background, original.layers().iter().any(|l|l.filter.as_ref().is_some_and(adjustment::is_native)), keep_empty, |id, record| { ids.insert(id, record); });
 +        if plan.layers.is_empty() { continue; }
 +        let doc = Document::from_layers(original.width(), original.height(), plan.layers, plan.top.unwrap_or(LayerId(1)));
 +        if doc.layers().len() != original.layers().len() || !doc.layers().iter().zip(original.layers()).all(|(a,b)|
@@ -6074,25 +6091,30 @@ index 0000000..46dc45c
 +        return Err(invalid("修改的图层含有特殊 Photoshop 对象或受保护。请选择普通像素层。"));
 +    }
 +    let old = record.rect;
-+    let Some(original) = old.on_canvas(f) else {
-+        return Err(invalid("PSD layer bounds"));
-+    };
-+    if old.top < 0 || old.left < 0 || old.bottom > f.height as i32 || old.right > f.width as i32 {
++    let empty = record.empty_paint();
++    let original = if empty { Window { x0:0, x1:0, y0:0, y1:0 } }
++        else { old.on_canvas(f).ok_or_else(|| invalid("PSD layer bounds"))? };
++    if !empty && (old.top < 0 || old.left < 0 || old.bottom > f.height as i32 || old.right > f.width as i32) {
 +        return Err(invalid("这个图层有画布外像素，暂不支持保真回写。"));
 +    }
 +    let (w, h) = f.canvas();
 +    if rgba.len() != w * h * 4 {
 +        return Err(invalid("saved layer dimensions"));
 +    }
-+    let mut bounds = original;
++    let mut bounds = (!empty).then_some(original);
 +    for (y, row) in rgba.chunks_exact(w * 4).enumerate() {
 +        if let Some(x) = row.chunks_exact(4).position(|p| p[3] != 0) {
++            let bounds = bounds.get_or_insert(Window { x0:x, x1:x+1, y0:y, y1:y+1 });
 +            bounds.x0 = bounds.x0.min(x);
 +            bounds.x1 = bounds.x1.max(row.chunks_exact(4).rposition(|p| p[3] != 0).unwrap_or(x) + 1);
 +            bounds.y0 = bounds.y0.min(y);
 +            bounds.y1 = bounds.y1.max(y + 1);
 +        }
 +    }
++    let Some(bounds) = bounds else {
++        for ch in &record.channels { copy_range(src, out, ch.at, ch.at + ch.len)?; }
++        return Ok(());
++    };
 +    let ids: BTreeSet<_> = record.channels.iter().map(|ch| ch.id).collect();
 +    if ids.len() != record.channels.len()
 +        || !(0..f.colour.channels() as i16).all(|id| ids.contains(&id))
@@ -6274,6 +6296,7 @@ index 0000000..46dc45c
 +    let mut c = Cursor::new(src, ch.at, ch.at + ch.len);
 +    let n = w * h;
 +    let compression = c.u16().ok_or_else(|| invalid("PSD compression"))?;
++    if n == 0 && c.remaining() == 0 { return Ok(Vec::new()); }
 +    let bad = || invalid("不能完整读取原图层通道。");
 +    match compression {
 +        0 if c.remaining() == n as u64 => c.bytes(n as u64).ok_or_else(bad),
@@ -7785,7 +7808,7 @@ index 0000000..079f943
 +    Ok(())
 +}
 diff --git a/crates/engine/src/psd/tests.rs b/crates/engine/src/psd/tests.rs
-index 1c22fd2..95cb8ae 100644
+index 1c22fd2..7217e93 100644
 --- a/crates/engine/src/psd/tests.rs
 +++ b/crates/engine/src/psd/tests.rs
 @@ -1,6 +1,70 @@
@@ -7933,7 +7956,36 @@ index 1c22fd2..95cb8ae 100644
  /// A layer record for a PSD made by hand: its rectangle (top, left, bottom, right), channels
  /// (id and 8-bit samples, packed as the file is), mask data and additional information.
  struct Raw<'a> {
-@@ -507,7 +638,7 @@ fn locks_groups_masks_and_names_come_in_as_the_file_has_them() {
+@@ -432,6 +563,28 @@ fn effects_vector_masks_adjustments_and_fill_are_left_out_and_empty_layers_dropp
+     assert_eq!(&got.pixels[0].1[0..4], &[9, 9, 9, 255]);
+ }
+ 
++#[test]
++fn empty_photoshop_paint_layer_receives_its_first_stroke_in_the_original_record() {
++    let paper = Raw { rect: [0, 0, 2, 2], name: "Paper", ..Raw::default() }.filled([55,65,75,200]);
++    let empty = Raw { name: "Ink", ..Raw::default() }.filled([0;4]);
++    let source = make_psd(8, 6, &[paper, empty], [255;4], &Make { negative:true, ..Make::default() });
++    let artwork = open(source.as_slice()).unwrap();
++    let layer = artwork.document.layers().iter().find(|l| l.name == "Ink").unwrap();
++    let record = artwork.source_record(layer.id).unwrap();
++    let mut ink = vec![0;8*6*4];
++    ink[(3*8+6)*4..(3*8+7)*4].copy_from_slice(&[21,31,41,255]);
++    let mut output = std::io::Cursor::new(Vec::new());
++    preserve::write(&source[..], &mut output, &[record].into_iter().collect(), &Default::default(),
++        &Default::default(), |_| Ok(ink.clone()), &vec![255;8*6*4]).unwrap();
++    let bytes = output.into_inner();
++    let again = open(bytes.as_slice()).unwrap();
++    let layer = again.document.layers().iter().find(|l| l.name == "Ink").unwrap();
++    assert_eq!(again.pixels(layer.id).unwrap(), ink);
++    let raw = parse(bytes.as_slice()).unwrap();
++    let rect = raw.records[record].rect;
++    assert_eq!([rect.left, rect.top, rect.right, rect.bottom], [6,3,7,4]);
++}
++
+ #[test]
+ fn a_bottom_layer_of_one_colour_becomes_the_background() {
+     let (w, h) = (4, 4);
+@@ -507,7 +660,7 @@ fn locks_groups_masks_and_names_come_in_as_the_file_has_them() {
              ..Raw::default()
          }
          .filled([6, 6, 6, 255]),
@@ -7942,7 +7994,7 @@ index 1c22fd2..95cb8ae 100644
          Raw {
              blend: b"mul ",
              opacity: 51,
-@@ -540,7 +671,7 @@ fn locks_groups_masks_and_names_come_in_as_the_file_has_them() {
+@@ -540,7 +693,7 @@ fn locks_groups_masks_and_names_come_in_as_the_file_has_them() {
      assert_eq!(&got.pixels[2].1[0..8], &[255, 255, 255, 255, 0, 0, 0, 255]);
      assert!(feathered.locked && feathered.alpha_lock);
      assert!(folder.collapsed && !folder.visible && folder.locked);
@@ -7951,7 +8003,7 @@ index 1c22fd2..95cb8ae 100644
      assert_eq!((unnamed.parent, feathered.parent), (Some(folder.id), Some(folder.id)));
  }
  
-@@ -1019,7 +1150,7 @@ fn past_the_layer_cap_the_whole_file_is_turned_away() {
+@@ -1019,7 +1172,7 @@ fn past_the_layer_cap_the_whole_file_is_turned_away() {
      // five with pixels: the base, three layers and a mask; four when the base is the background
      for (bottom, count) in [(two, 5), (plain, 4)] {
          let bytes = raw_psd(w, h, &records(bottom), [0; 4]);
@@ -7960,7 +8012,7 @@ index 1c22fd2..95cb8ae 100644
          let doc = opened(count).unwrap();
          assert_eq!(doc.pixel_layer_ids().count(), count);
          assert_eq!(opened(count - 1).err(), Some(PsdError::TooManyLayers(count - 1)));
-@@ -1027,6 +1158,41 @@ fn past_the_layer_cap_the_whole_file_is_turned_away() {
+@@ -1027,6 +1180,41 @@ fn past_the_layer_cap_the_whole_file_is_turned_away() {
      }
  }
  

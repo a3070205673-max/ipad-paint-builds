@@ -120,6 +120,7 @@ jobs:
           rustup toolchain install 1.99.0 --profile minimal
           rustup override set 1.99.0
           cargo test --locked -p procraft-engine --lib parked_sparse_psd
+          cargo test --locked -p procraft-engine --lib empty_photoshop_paint_layer_receives
           test -s "$PROCRAFT_SPARSE_TEST_FILE"
           cargo test --locked -p procraft-core --test sparse_editing -- --ignored --nocapture
           cargo test --locked -p procraft-core --test paged_clipping --test paged_groups -- --nocapture
@@ -282,7 +283,7 @@ jobs:
           "$RUNNER_TEMP/overlay-picker"
       - name: Build and verify the Chinese resources
         run: |
-          BUILD=831 bash ios/build-ipa.sh
+          BUILD=832 bash ios/build-ipa.sh
           python3 - <<'PY'
           import glob, plistlib, zipfile
           [ipa] = glob.glob("dist/*-ipados-unsigned.ipa")
