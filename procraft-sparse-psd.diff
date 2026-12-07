@@ -7338,10 +7338,10 @@ index 0000000..97c4d49
 +}
 diff --git a/crates/engine/src/psd/smart/instances.rs b/crates/engine/src/psd/smart/instances.rs
 new file mode 100644
-index 0000000..7a4fd5f
+index 0000000..079f943
 --- /dev/null
 +++ b/crates/engine/src/psd/smart/instances.rs
-@@ -0,0 +1,253 @@
+@@ -0,0 +1,314 @@
 +//! Cached placement pixels and the embedded file are separate in Photoshop. Only
 +//! pixels covered by a change in the embedded document may acquire a new ink recipe.
 +use super::*;
@@ -7352,6 +7352,38 @@ index 0000000..7a4fd5f
 +    rect: Rect,
 +    ids: Vec<i16>,
 +    planes: Vec<Vec<u8>>,
++}
++fn tight_rect(full: Rect, old: Rect, alpha: &[u8]) -> Rect {
++    if old.width() == 0 || old.height() == 0 { return full; }
++    let mut result = old;
++    for (dy,row) in alpha.chunks_exact(full.width()).enumerate() {
++        let y=full.top+dy as i32;
++        if let (Some(left),Some(right))=(row.iter().position(|&v|v!=0),row.iter().rposition(|&v|v!=0)) {
++            result.left=result.left.min(full.left+left as i32);
++            result.right=result.right.max(full.left+right as i32+1);
++            result.top=result.top.min(y);
++            result.bottom=result.bottom.max(y+1);
++        }
++    }
++    result
++}
++fn crop_plane(plane: &[u8], full: Rect, rect: Rect) -> Vec<u8> {
++    let dx=(rect.left-full.left) as usize;
++    let dy=(rect.top-full.top) as usize;
++    let mut out=Vec::with_capacity(rect.width()*rect.height());
++    for row in plane.chunks_exact(full.width()).skip(dy).take(rect.height()) {
++        out.extend_from_slice(&row[dx..dx+rect.width()]);
++    }
++    out
++}
++fn different_bounds(a:Rect,b:Rect)->bool {
++    (a.left,a.top,a.right,a.bottom)!=(b.left,b.top,b.right,b.bottom)
++}
++fn read_plane(input:&mut impl Read, size:u64, area:usize)->io::Result<Vec<u8>> {
++    let mut packed=Vec::new();
++    if size>area as u64*2+128 || input.take(size).read_to_end(&mut packed)? as u64!=size {return Err(bad());}
++    let plane=miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&packed,area).map_err(|_|bad())?;
++    if plane.len()!=area{return Err(bad());} Ok(plane)
 +}
 +impl CachedPlacement {
 +    pub fn save(&self, out: &mut impl Write) -> io::Result<()> {
@@ -7385,17 +7417,35 @@ index 0000000..7a4fd5f
 +        }
 +        let mut rect = [0; 16];
 +        input.read_exact(&mut rect)?;
-+        let end = out.stream_position()?;
-+        out.seek(SeekFrom::Start(at))?;
-+        for i in [4, 0, 12, 8] {
-+            out.write_all(&rect[i..i + 4])?
-+        }
-+        out.seek(SeekFrom::Start(end))?;
++        let word=|i|i32::from_be_bytes(rect[i..i+4].try_into().unwrap());
++        let full=Rect{left:word(0),top:word(4),right:word(8),bottom:word(12)};
++        let area=full.width().checked_mul(full.height()).filter(|&a|a>0 && a<=64*1024*1024).ok_or_else(bad)?;
 +        let mut count = [0; 2];
 +        input.read_exact(&mut count)?;
 +        if usize::from(u16::from_be_bytes(count)) != record.channels.iter().filter(|c| c.id >= -1).count() {
 +            return Err(bad());
 +        }
++        let mut bounds=full;
++        // Old saved projects cached the full affine rectangle, including clear margins.
++        // Keep the original record bounds unless a visible pixel actually extends them.
++        if different_bounds(full,record.rect) && full.left<=record.rect.left && full.top<=record.rect.top
++            && full.right>=record.rect.right && full.bottom>=record.rect.bottom {
++            let start=input.stream_position()?;
++            for _ in 0..u16::from_be_bytes(count) {
++                let mut id=[0;2];input.read_exact(&mut id)?;
++                let mut size=[0;8];input.read_exact(&mut size)?;let size=u64::from_be_bytes(size);
++                if i16::from_be_bytes(id)==-1 {
++                    bounds=tight_rect(full,record.rect,&read_plane(&mut input,size,area)?);
++                    break;
++                }
++                input.seek(SeekFrom::Current(i64::try_from(size).map_err(|_|bad())?))?;
++            }
++            input.seek(SeekFrom::Start(start))?;
++        }
++        let end=out.stream_position()?;
++        out.seek(SeekFrom::Start(at))?;
++        for value in [bounds.top,bounds.left,bounds.bottom,bounds.right] {out.write_all(&value.to_be_bytes())?;}
++        out.seek(SeekFrom::Start(end))?;
 +        for (i, c) in record.channels.iter().enumerate() {
 +            let start = out.stream_position()?;
 +            if c.id < -1 {
@@ -7410,7 +7460,11 @@ index 0000000..7a4fd5f
 +                input.read_exact(&mut size)?;
 +                let size = u64::from_be_bytes(size);
 +                out.write_all(&2u16.to_be_bytes())?;
-+                if std::io::copy(&mut (&mut input).take(size), out)? != size {
++                if different_bounds(full,bounds) {
++                    let plane=read_plane(&mut input,size,area)?;
++                    let cropped=crop_plane(&plane,full,bounds);
++                    out.write_all(&miniz_oxide::deflate::compress_to_vec_zlib(&cropped,3))?;
++                } else if std::io::copy(&mut (&mut input).take(size), out)? != size {
 +                    return Err(bad());
 +                }
 +            }
@@ -7590,6 +7644,13 @@ index 0000000..7a4fd5f
 +            }
 +        }
 +        if changed {
++            if let Some(c)=alpha {
++                let bounds=tight_rect(rect,old,&cached.planes[c]);
++                if different_bounds(rect,bounds) {
++                    for plane in &mut cached.planes { *plane=crop_plane(plane,rect,bounds); }
++                    cached.rect=bounds;
++                }
++            }
 +            callback(index, &cached, press, f.width, f.height)?
 +        }
 +    }
