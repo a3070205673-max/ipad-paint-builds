@@ -1545,124 +1545,227 @@ index b44e162..a0285b1 100644
      pub fn set_backdrops(&self, regions: Vec<f32>) {
 diff --git a/crates/core/src/native_shape.rs b/crates/core/src/native_shape.rs
 new file mode 100644
-index 0000000..70dbbb0
+index 0000000..d47283e
 --- /dev/null
 +++ b/crates/core/src/native_shape.rs
-@@ -0,0 +1,61 @@
-+use crate::{CanvasSession,layers::OverlayPress};
-+use procraft_engine::document::{Document,LayerId};
+@@ -0,0 +1,112 @@
++use crate::{CanvasSession, layers::OverlayPress};
++use procraft_engine::document::{Document, LayerId};
 +use procraft_engine::psd::shape::Shape;
 +
-+pub(crate) struct Editing {layer:LayerId, before:Document}
-+
-+#[uniffi::export]
-+impl CanvasSession{
-+    pub fn begin_native_shape(&self,id:u64)->Option<String>{
-+        self.finish_native_shape(false);
-+        let mut st=self.shared.lock();let id=LayerId(id);
-+        st.finish_stroke();st.settle();
-+        if st.doc.is_locked(id){return None}
-+        let json=serde_json::to_string(st.doc.layer(id)?.shape.as_ref()?).ok()?;
-+        let before=st.doc.clone();
-+        st.canvas.as_mut()?.hold_layer(id);
-+        st.native_shape_edit=Some(Editing{layer:id,before});Some(json)
-+    }
-+
-+    pub fn preview_native_shape(&self,id:u64,json:String,press:Option<std::sync::Arc<OverlayPress>>)->bool{
-+        let Ok(mut next)=serde_json::from_str::<Shape>(&json) else{return false};
-+        if next.rgb>0xffffff || next.ink.is_some_and(|v|v.iter().any(|x|!x.is_finite() || !(0.0..=100.0).contains(x))){return false}
-+        let id=LayerId(id);
-+        let (w,h,previous)={
-+            let st=self.shared.lock();
-+            if st.native_shape_edit.as_ref().is_none_or(|e|e.layer!=id){return false}
-+            let Some(old)=st.doc.layer(id).and_then(|l|l.shape.clone())else{return false};
-+            if old.paths.len()!=next.paths.len() || old.ink.is_some()!=next.ink.is_some() || old.paths.iter().zip(&next.paths)
-+                .any(|(a,b)|a.knots.len()!=b.knots.len() || a.operation!=b.operation || a.origin!=b.origin || a.closed!=b.closed){return false}
-+            (st.doc.width(),st.doc.height(),old)
-+        };
-+        if let Some(inks)=next.ink{
-+            if inks!=previous.ink.unwrap_or([0.;4]){
-+                let Some(press)=press else{return false};next.rgb=press.press.proof_p3(inks);
-+            }else{next.rgb=previous.rgb;}
-+        }
-+        if previous==next{return true}
-+        let a=previous.region(w,h);let b=next.region(w,h);
-+        let area=[a[0].min(b[0]),a[1].min(b[1]),a[2].max(b[2]),a[3].max(b[3])];
-+        let Some(alpha)=next.coverage(w,h,area)else{return false};
-+        let [_,r,g,b]=next.rgb.to_be_bytes();
-+        let rgba=alpha.into_iter().flat_map(|a|{let c=|x|((u32::from(a)*u32::from(x)+127)/255) as u8;[c(r),c(g),c(b),a]}).collect();
-+        let mut st=self.shared.lock();
-+        if st.native_shape_edit.as_ref().is_none_or(|e|e.layer!=id) || st.doc.layer(id).and_then(|l|l.shape.as_ref())!=Some(&previous){return false}
-+        if !st.doc.set_native_shape(id,next){return false}
-+        if let Some(canvas)=st.canvas.as_mut(){canvas.put_layer_region(id,area[0],area[1],area[2]-area[0],area[3]-area[1],rgba);}
-+        st.revision+=1;self.shared.frame(&mut st);true
-+    }
-+
-+    pub fn finish_native_shape(&self,keep:bool){
-+        let mut st=self.shared.lock();let Some(e)=st.native_shape_edit.take()else{return};
-+        let keep=keep && st.doc.layer(e.layer).map(|l|&l.shape)!=e.before.layer(e.layer).map(|l|&l.shape);
-+        if let Some(canvas)=st.canvas.as_mut(){
-+            if keep{canvas.name_next_step("编辑矢量形状");}
-+            canvas.release_layer(keep,keep.then(||e.before.clone()));
-+        }
-+        if !keep{let edited=std::mem::replace(&mut st.doc,e.before);st.doc.keep_ids_from(&edited);}
-+        st.revision+=1;self.shared.frame(&mut st);
-+    }
++pub(crate) struct Editing {
++    layer: LayerId,
++    before: Document,
 +}
 +
++#[uniffi::export]
++impl CanvasSession {
++    pub fn begin_native_shape(&self, id: u64) -> Option<String> {
++        self.finish_native_shape(false);
++        let mut st = self.shared.lock();
++        let id = LayerId(id);
++        st.finish_stroke();
++        st.settle();
++        if st.doc.is_locked(id) {
++            return None;
++        }
++        let json = serde_json::to_string(st.doc.layer(id)?.shape.as_ref()?).ok()?;
++        let before = st.doc.clone();
++        st.canvas.as_mut()?.hold_layer(id);
++        st.native_shape_edit = Some(Editing { layer: id, before });
++        Some(json)
++    }
++
++    pub fn preview_native_shape(&self, id: u64, json: String, press: Option<std::sync::Arc<OverlayPress>>) -> bool {
++        let Ok(mut next) = serde_json::from_str::<Shape>(&json) else { return false };
++        if next.rgb > 0xffffff
++            || next.ink.is_some_and(|v| v.iter().any(|x| !x.is_finite() || !(0.0..=100.0).contains(x)))
++        {
++            return false;
++        }
++        let id = LayerId(id);
++        let (w, h, previous) = {
++            let st = self.shared.lock();
++            if st.native_shape_edit.as_ref().is_none_or(|e| e.layer != id) {
++                return false;
++            }
++            let Some(old) = st.doc.layer(id).and_then(|l| l.shape.clone()) else { return false };
++            if old.paths.len() != next.paths.len()
++                || old.ink.is_some() != next.ink.is_some()
++                || old.paths.iter().zip(&next.paths).any(|(a, b)| {
++                    a.knots.len() != b.knots.len()
++                        || a.operation != b.operation
++                        || a.origin != b.origin
++                        || a.closed != b.closed
++                })
++            {
++                return false;
++            }
++            (st.doc.width(), st.doc.height(), old)
++        };
++        if let Some(inks) = next.ink {
++            if inks != previous.ink.unwrap_or([0.; 4]) {
++                let Some(press) = press else { return false };
++                next.rgb = press.press.proof_p3(inks);
++            } else {
++                next.rgb = previous.rgb;
++            }
++        }
++        if previous == next {
++            return true;
++        }
++        let a = previous.region(w, h);
++        let b = next.region(w, h);
++        let area = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
++        let Some(alpha) = next.coverage(w, h, area) else { return false };
++        let [_, r, g, b] = next.rgb.to_be_bytes();
++        let rgba = alpha
++            .into_iter()
++            .flat_map(|a| {
++                let c = |x| ((u32::from(a) * u32::from(x) + 127) / 255) as u8;
++                [c(r), c(g), c(b), a]
++            })
++            .collect();
++        let mut st = self.shared.lock();
++        if st.native_shape_edit.as_ref().is_none_or(|e| e.layer != id)
++            || st.doc.layer(id).and_then(|l| l.shape.as_ref()) != Some(&previous)
++        {
++            return false;
++        }
++        if !st.doc.set_native_shape(id, next) {
++            return false;
++        }
++        if let Some(canvas) = st.canvas.as_mut() {
++            canvas.put_layer_region(id, area[0], area[1], area[2] - area[0], area[3] - area[1], rgba);
++        }
++        st.revision += 1;
++        self.shared.frame(&mut st);
++        true
++    }
++
++    pub fn finish_native_shape(&self, keep: bool) {
++        let mut st = self.shared.lock();
++        let Some(e) = st.native_shape_edit.take() else { return };
++        let keep = keep && st.doc.layer(e.layer).map(|l| &l.shape) != e.before.layer(e.layer).map(|l| &l.shape);
++        if let Some(canvas) = st.canvas.as_mut() {
++            if keep {
++                canvas.name_next_step("编辑矢量形状");
++            }
++            canvas.release_layer(keep, keep.then(|| e.before.clone()));
++        }
++        if !keep {
++            let edited = std::mem::replace(&mut st.doc, e.before);
++            st.doc.keep_ids_from(&edited);
++        }
++        st.revision += 1;
++        self.shared.frame(&mut st);
++    }
++}
 diff --git a/crates/core/src/native_type.rs b/crates/core/src/native_type.rs
 new file mode 100644
-index 0000000..ce37246
+index 0000000..486cabd
 --- /dev/null
 +++ b/crates/core/src/native_type.rs
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,99 @@
 +use crate::CanvasSession;
-+use procraft_engine::document::{Document,LayerId};
++use procraft_engine::document::{Document, LayerId};
 +use procraft_engine::psd::NativeType;
-+pub(crate) struct Editing { layer:LayerId, before:Document, last:[u32;4] }
-+
-+#[uniffi::export]
-+impl CanvasSession{
-+    pub fn begin_native_type(&self,id:u64)->Option<String>{
-+        self.finish_native_type(false);
-+        let mut s=self.shared.lock();s.finish_stroke();s.settle();
-+        let id=LayerId(id);if s.doc.is_locked(id){return None}
-+        let v=s.doc.layer(id)?.native_type.as_ref()?;
-+        let json=serde_json::to_string(v).ok()?;
-+        let [l,t,r,b]=v.bounds;
-+        let bound=|x:i32,limit:u32|(x.max(0) as u32).min(limit);
-+        let rect=[bound(l,s.doc.width()),bound(t,s.doc.height()),bound(r,s.doc.width()),bound(b,s.doc.height())];
-+        let before=s.doc.clone();s.canvas.as_mut()?.hold_layer(id);
-+        s.native_type_edit=Some(Editing{layer:id,before,last:rect});Some(json)
-+    }
-+    /// Native text owns its backing pixels. An ordinary brush never acquires this write path.
-+    pub fn preview_native_type(&self,id:u64,parts:Vec<String>,left:u32,top:u32,width:u32,height:u32,rgba:Vec<u8>)->bool{
-+        let id=LayerId(id);let mut s=self.shared.lock();
-+        let Some(edit)=s.native_type_edit.as_ref().filter(|e|e.layer==id) else{return false};
-+        if width.checked_mul(height).and_then(|n|n.checked_mul(4)).map(|n|n as usize)!=Some(rgba.len())
-+            || left.checked_add(width).is_none_or(|r|r>s.doc.width()) || top.checked_add(height).is_none_or(|b|b>s.doc.height()){return false}
-+        let Some(original)=edit.before.layer(id).and_then(|l|l.native_type.as_ref())else{return false};
-+        if original.runs.len()!=parts.len() || parts.iter().any(|s|s.contains('\0')){return false}
-+        let mut new:NativeType=original.clone();
-+        for (r,t) in new.runs.iter_mut().zip(parts){r.text=t}
-+        if s.doc.layer(id).and_then(|l|l.native_type.as_ref())==Some(&new){return true}
-+        let old=edit.last;let next=[left,top,left+width,top+height];
-+        let Some(canvas)=s.canvas.as_mut()else{return false};
-+        let (w,h)=(old[2].saturating_sub(old[0]),old[3].saturating_sub(old[1]));
-+        if w>0 && h>0{canvas.put_layer_region(id,old[0],old[1],w,h,vec![0;w as usize*h as usize*4]);}
-+        if width>0 && height>0{canvas.put_layer_region(id,left,top,width,height,rgba);}
-+        s.doc.set_native_type(id,new);s.native_type_edit.as_mut().unwrap().last=next;
-+        s.revision+=1;self.shared.frame(&mut s);true
-+    }
-+    pub fn finish_native_type(&self,keep:bool){
-+        let mut s=self.shared.lock();let Some(edit)=s.native_type_edit.take()else{return};
-+        let keep=keep && s.doc.layer(edit.layer).map(|l|&l.native_type)!=edit.before.layer(edit.layer).map(|l|&l.native_type);
-+        if let Some(canvas)=s.canvas.as_mut(){if keep{canvas.name_next_step("编辑 Photoshop 文字");}canvas.release_layer(keep,keep.then(||edit.before.clone()));}
-+        if !keep{let changed=std::mem::replace(&mut s.doc,edit.before);s.doc.keep_ids_from(&changed);}
-+        s.revision+=1;self.shared.frame(&mut s);
-+    }
++pub(crate) struct Editing {
++    layer: LayerId,
++    before: Document,
++    last: [u32; 4],
 +}
 +
++#[uniffi::export]
++impl CanvasSession {
++    pub fn begin_native_type(&self, id: u64) -> Option<String> {
++        self.finish_native_type(false);
++        let mut s = self.shared.lock();
++        s.finish_stroke();
++        s.settle();
++        let id = LayerId(id);
++        if s.doc.is_locked(id) {
++            return None;
++        }
++        let v = s.doc.layer(id)?.native_type.as_ref()?;
++        let json = serde_json::to_string(v).ok()?;
++        let [l, t, r, b] = v.rendered.unwrap_or(v.bounds);
++        let bound = |x: i32, limit: u32| (x.max(0) as u32).min(limit);
++        let rect =
++            [bound(l, s.doc.width()), bound(t, s.doc.height()), bound(r, s.doc.width()), bound(b, s.doc.height())];
++        let before = s.doc.clone();
++        s.canvas.as_mut()?.hold_layer(id);
++        s.native_type_edit = Some(Editing { layer: id, before, last: rect });
++        Some(json)
++    }
++    /// Native text owns its backing pixels. An ordinary brush never acquires this write path.
++    pub fn preview_native_type(
++        &self,
++        id: u64,
++        parts: Vec<String>,
++        left: u32,
++        top: u32,
++        width: u32,
++        height: u32,
++        rgba: Vec<u8>,
++    ) -> bool {
++        let id = LayerId(id);
++        let mut s = self.shared.lock();
++        let Some(edit) = s.native_type_edit.as_ref().filter(|e| e.layer == id) else { return false };
++        if width.checked_mul(height).and_then(|n| n.checked_mul(4)).map(|n| n as usize) != Some(rgba.len())
++            || left.checked_add(width).is_none_or(|r| r > s.doc.width())
++            || top.checked_add(height).is_none_or(|b| b > s.doc.height())
++        {
++            return false;
++        }
++        let Some(original) = edit.before.layer(id).and_then(|l| l.native_type.as_ref()) else { return false };
++        if original.runs.len() != parts.len() || parts.iter().any(|s| s.contains('\0')) {
++            return false;
++        }
++        let mut new: NativeType = original.clone();
++        for (r, t) in new.runs.iter_mut().zip(parts) {
++            r.text = t
++        }
++        if s.doc.layer(id).and_then(|l| l.native_type.as_ref()).is_some_and(|v| v.runs == new.runs) {
++            return true;
++        }
++        new.rendered = Some([left as i32, top as i32, (left + width) as i32, (top + height) as i32]);
++        let old = edit.last;
++        let next = [left, top, left + width, top + height];
++        let Some(canvas) = s.canvas.as_mut() else { return false };
++        let (w, h) = (old[2].saturating_sub(old[0]), old[3].saturating_sub(old[1]));
++        if w > 0 && h > 0 {
++            canvas.put_layer_region(id, old[0], old[1], w, h, vec![0; w as usize * h as usize * 4]);
++        }
++        if width > 0 && height > 0 {
++            canvas.put_layer_region(id, left, top, width, height, rgba);
++        }
++        s.doc.set_native_type(id, new);
++        s.native_type_edit.as_mut().unwrap().last = next;
++        s.revision += 1;
++        self.shared.frame(&mut s);
++        true
++    }
++    pub fn finish_native_type(&self, keep: bool) {
++        let mut s = self.shared.lock();
++        let Some(edit) = s.native_type_edit.take() else { return };
++        let keep = keep
++            && s.doc.layer(edit.layer).and_then(|l| l.native_type.as_ref()).map(|t| &t.runs)
++                != edit.before.layer(edit.layer).and_then(|l| l.native_type.as_ref()).map(|t| &t.runs);
++        if let Some(canvas) = s.canvas.as_mut() {
++            if keep {
++                canvas.name_next_step("编辑 Photoshop 文字");
++            }
++            canvas.release_layer(keep, keep.then(|| edit.before.clone()));
++        }
++        if !keep {
++            let changed = std::mem::replace(&mut s.doc, edit.before);
++            s.doc.keep_ids_from(&changed);
++        }
++        s.revision += 1;
++        self.shared.frame(&mut s);
++    }
++}
 diff --git a/crates/core/src/plugin_layers.rs b/crates/core/src/plugin_layers.rs
 index 0fd0e13..371380b 100644
 --- a/crates/core/src/plugin_layers.rs
@@ -1984,7 +2087,7 @@ index 1e26bae..d462a94 100644
          let root = std::env::temp_dir().join(format!("procraft-package-preview-{}", std::process::id()));
 diff --git a/crates/core/src/project/preserved_psd.rs b/crates/core/src/project/preserved_psd.rs
 new file mode 100644
-index 0000000..46e6649
+index 0000000..934009a
 --- /dev/null
 +++ b/crates/core/src/project/preserved_psd.rs
 @@ -0,0 +1,303 @@
@@ -2100,7 +2203,7 @@ index 0000000..46e6649
 +    file_error("PSD", e)
 +}
 +
-+fn same_file_bytes(a: &Path, b: &Path) -> io::Result<bool> {
++pub(super) fn same_file_bytes(a: &Path, b: &Path) -> io::Result<bool> {
 +    let (mut a, mut b) = (fs::File::open(a)?, fs::File::open(b)?);
 +    let (ma, mb) = (a.metadata()?, b.metadata()?);
 +    if ma.len() != mb.len() {
@@ -2293,134 +2396,202 @@ index 0000000..46e6649
 +}
 diff --git a/crates/core/src/project/smart_contents.rs b/crates/core/src/project/smart_contents.rs
 new file mode 100644
-index 0000000..3316887
+index 0000000..b3e5c06
 --- /dev/null
 +++ b/crates/core/src/project/smart_contents.rs
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,192 @@
 +use super::*;
-+use procraft_engine::psd::{FileSource,smart::contents};
++use procraft_engine::psd::{FileSource, smart::contents};
 +use std::collections::BTreeMap;
 +
-+fn failure(e:impl std::fmt::Display)->MobileError{file_error("智能对象",e)}
-+const FOLDER:&str="photoshop-embedded";
++fn failure(e: impl std::fmt::Display) -> MobileError {
++    file_error("智能对象", e)
++}
++const FOLDER: &str = "photoshop-embedded";
 +
 +#[uniffi::export]
 +impl CanvasSession {
-+    pub fn open_embedded_content(&self, dir:String,id:u64)->Result<String,MobileError>{
-+        let parent=Path::new(&dir);
-+        let idx=*preserved_psd::source_layer_records(parent).get(&id).ok_or_else(||failure("找不到这个智能对象的原始图层记录。"))?;
-+        let source=FileSource::open(&parent.join("photoshop-source.psd")).map_err(failure)?;
-+        let asset=contents::asset_id(&source,idx).map_err(failure)?;
-+        let root=parent.join(FOLDER).join(&asset);
++    pub fn open_embedded_content(&self, dir: String, id: u64) -> Result<String, MobileError> {
++        let parent = Path::new(&dir);
++        let idx = *preserved_psd::source_layer_records(parent)
++            .get(&id)
++            .ok_or_else(|| failure("找不到这个智能对象的原始图层记录。"))?;
++        let source = FileSource::open(&parent.join("photoshop-source.psd")).map_err(failure)?;
++        let asset = contents::asset_id(&source, idx).map_err(failure)?;
++        let root = parent.join(FOLDER).join(&asset);
 +        fs::create_dir_all(&root).map_err(failure)?;
-+        let folder=root.join("artwork");
-+        if !folder.join("artwork.json").exists(){
-+            let original=root.join("embedded.psb");
-+            write_file_atomically(&original,|out|contents::extract(&source,&asset,out))?;
++        let folder = root.join("artwork");
++        if !folder.join("artwork.json").exists() {
++            let original = root.join("embedded.psb");
++            write_file_atomically(&original, |out| contents::extract(&source, &asset, out))?;
 +            fs::create_dir_all(&folder).map_err(failure)?;
-+            let title=self.shared.lock().doc.layer(LayerId(id)).map(|l|l.name.clone()).unwrap_or_else(||"智能对象".into());
-+            let imported=import_psd(original.to_string_lossy().into(),folder.to_string_lossy().into(),title);
-+            let _=fs::remove_file(&original);
-+            if !matches!(imported,PsdOutcome::Imported){return Err(failure("无法载入嵌入的 PSD/PSB。"));}
++            let title =
++                self.shared.lock().doc.layer(LayerId(id)).map(|l| l.name.clone()).unwrap_or_else(|| "智能对象".into());
++            let imported = import_psd(original.to_string_lossy().into(), folder.to_string_lossy().into(), title);
++            let _ = fs::remove_file(&original);
++            if !matches!(imported, PsdOutcome::Imported) {
++                return Err(failure("无法载入嵌入的 PSD/PSB。"));
++            }
 +        }
-+        let reference=root.join("reference.png");
++        let reference = root.join("reference.png");
 +        if !reference.try_exists().map_err(failure)? {
-+            let original=CanvasSession::open(folder.to_string_lossy().into())?;
-+            if !original.prepare_offscreen(){return Err(failure("无法准备内稿预览。"))}
-+            let run=original.begin_export("智能对象原始预览");
-+            let (pic,_)=original.picture(&run)?;
-+            write_atomically(&reference,|tmp|write_png(tmp,pic.width,pic.height,&pic.composite,&[]))?;
++            let original = CanvasSession::open(folder.to_string_lossy().into())?;
++            if !original.prepare_offscreen() {
++                return Err(failure("无法准备内稿预览。"));
++            }
++            let run = original.begin_export("智能对象原始预览");
++            let (pic, _) = original.picture(&run)?;
++            write_atomically(&reference, |tmp| write_png(tmp, pic.width, pic.height, &pic.composite, &[]))?;
 +        }
 +        Ok(folder.to_string_lossy().into())
 +    }
-+    pub fn commit_embedded_content(&self,dir:String)->Result<(),MobileError>{
-+        let child=Path::new(&dir);
-+        let root=child.parent().ok_or_else(||failure("找不到父文档。"))?;
-+        if child.file_name().and_then(|s|s.to_str())!=Some("artwork")
-+            || !root.file_name().and_then(|s|s.to_str()).is_some_and(contents::valid_id)
-+            || root.parent().and_then(Path::file_name).and_then(|s|s.to_str())!=Some(FOLDER) {
++    pub fn commit_embedded_content(&self, dir: String) -> Result<(), MobileError> {
++        let child = Path::new(&dir);
++        let root = child.parent().ok_or_else(|| failure("找不到父文档。"))?;
++        if child.file_name().and_then(|s| s.to_str()) != Some("artwork")
++            || !root.file_name().and_then(|s| s.to_str()).is_some_and(contents::valid_id)
++            || root.parent().and_then(Path::file_name).and_then(|s| s.to_str()) != Some(FOLDER)
++        {
 +            return Err(failure("不是嵌入文档。"));
 +        }
-+        let asset=root.file_name().and_then(|n|n.to_str()).ok_or_else(||failure("无效的内稿"))?;
-+        let parent=root.parent().and_then(Path::parent).ok_or_else(||failure("父稿目录缺失"))?;
++        let asset = root.file_name().and_then(|n| n.to_str()).ok_or_else(|| failure("无效的内稿"))?;
++        let parent = root.parent().and_then(Path::parent).ok_or_else(|| failure("父稿目录缺失"))?;
 +        // Each generation is complete before switching the parent to it. Old generations
 +        // remain readable by an export that began before the switch.
-+        let generation=loop {
-+            let candidate=root.join(format!("version-{}",next_write()));
-+            match fs::create_dir(&candidate){
-+                Ok(())=>break candidate,
-+                Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>continue,
-+                Err(e)=>return Err(failure(e)),
++        let generation = loop {
++            let candidate = root.join(format!("version-{}", next_write()));
++            match fs::create_dir(&candidate) {
++                Ok(()) => break candidate,
++                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
++                Err(e) => return Err(failure(e)),
 +            }
 +        };
-+        let result=(||{
-+            let returned=generation.join("return.psd");
-+            self.export_original_psd(dir.clone(),returned.to_string_lossy().into())?;
-+            let run=self.begin_export("刷新智能对象实例");let (pic,_)=self.picture(&run)?;
-+            let reference=png_pixels(&fs::read(root.join("reference.png")).map_err(failure)?,pic.width,pic.height)?;
-+            let src=FileSource::open(&parent.join("photoshop-source.psd")).map_err(failure)?;
-+            let mut records=Vec::new();
-+            procraft_engine::psd::smart::instances::visit(&src,asset,(pic.width,pic.height),&reference,&pic.composite,
-+                |index,cached,press,width,height|{
-+                    let file=fs::File::create(generation.join(format!("{index}.planes")))?;
-+                    let mut writer=std::io::BufWriter::new(file);cached.save(&mut writer)?;
++        let result = (|| {
++            let returned = generation.join("return.psd");
++            self.export_original_psd(dir.clone(), returned.to_string_lossy().into())?;
++            if super::preserved_psd::same_file_bytes(&returned, &child.join("photoshop-source.psd")).map_err(failure)? {
++                let marker = root.join("current");
++                if marker.try_exists().map_err(failure)? {
++                    fs::remove_file(marker).map_err(failure)?;
++                }
++                let _ = fs::remove_dir_all(&generation);
++                return Ok(());
++            }
++            if let Some(current) = current(parent)?.0.get(asset) {
++                if preserved_psd::same_file_bytes(&returned, current).map_err(failure)? {
++                    let _ = fs::remove_dir_all(&generation);
++                    return Ok(());
++                }
++            }
++            let run = self.begin_export("刷新智能对象实例");
++            let (pic, _) = self.picture(&run)?;
++            let reference = png_pixels(&fs::read(root.join("reference.png")).map_err(failure)?, pic.width, pic.height)?;
++            let src = FileSource::open(&parent.join("photoshop-source.psd")).map_err(failure)?;
++            let mut records = Vec::new();
++            procraft_engine::psd::smart::instances::visit(
++                &src,
++                asset,
++                (pic.width, pic.height),
++                &reference,
++                &pic.composite,
++                |index, cached, press, width, height| {
++                    let file = fs::File::create(generation.join(format!("{index}.planes")))?;
++                    let mut writer = std::io::BufWriter::new(file);
++                    cached.save(&mut writer)?;
 +                    std::io::Write::flush(&mut writer)?;
-+                    let ([x,y,w,h],rgba)=cached.screen(press,width,height).ok_or_else(||std::io::Error::other("无法生成预览"))?;
-+                    write_offset_png(&generation.join(format!("{index}.png")),[x,y,w,h],&rgba)?;
-+                    records.push(index);Ok(())
-+                }).map_err(failure)?;
-+            fs::write(generation.join("records.json"),serde_json::to_vec(&records).map_err(failure)?).map_err(failure)?;
-+            let name=generation.file_name().unwrap().to_string_lossy();
-+            write_atomically(&root.join("current"),|tmp|fs::write(tmp,name.as_bytes()).map_err(failure))
++                    let ([x, y, w, h], rgba) =
++                        cached.screen(press, width, height).ok_or_else(|| std::io::Error::other("无法生成预览"))?;
++                    write_offset_png(&generation.join(format!("{index}.png")), [x, y, w, h], &rgba)?;
++                    records.push(index);
++                    Ok(())
++                },
++            )
++            .map_err(failure)?;
++            fs::write(generation.join("records.json"), serde_json::to_vec(&records).map_err(failure)?)
++                .map_err(failure)?;
++            let name = generation.file_name().unwrap().to_string_lossy();
++            write_atomically(&root.join("current"), |tmp| fs::write(tmp, name.as_bytes()).map_err(failure))
 +        })();
-+        if result.is_err(){let _=fs::remove_dir_all(&generation);}
++        if result.is_err() {
++            let _ = fs::remove_dir_all(&generation);
++        }
 +        result
 +    }
 +}
 +
 +/// Encode transparent leading rows without allocating an entire 50 MP parent for each instance.
-+fn write_offset_png(path:&Path,[x,y,w,h]:[u32;4],rgba:&[u8])->std::io::Result<()>{
-+    if w==0 || h==0 {return write_offset_png(path,[0,0,1,1],&[0;4])}
++fn write_offset_png(path: &Path, [x, y, w, h]: [u32; 4], rgba: &[u8]) -> std::io::Result<()> {
++    if w == 0 || h == 0 {
++        return write_offset_png(path, [0, 0, 1, 1], &[0; 4]);
++    }
 +    use std::io::Write;
-+    let file=std::io::BufWriter::new(fs::File::create(path)?);
-+    let mut e=png::Encoder::new(file,x+w,y+h);e.set_color(png::ColorType::Rgba);e.set_depth(png::BitDepth::Eight);
-+    let mut writer=e.write_header().map_err(std::io::Error::other)?;
-+    let mut sw=writer.stream_writer().map_err(std::io::Error::other)?;
-+    let mut row=vec![0;4*(x+w) as usize];
-+    for _ in 0..y {sw.write_all(&row)?}
-+    for part in rgba.chunks_exact(w as usize*4){row[x as usize*4..].copy_from_slice(part);sw.write_all(&row)?}
-+    sw.finish().map_err(std::io::Error::other)?;writer.finish().map_err(std::io::Error::other)
++    let file = std::io::BufWriter::new(fs::File::create(path)?);
++    let mut e = png::Encoder::new(file, x + w, y + h);
++    e.set_color(png::ColorType::Rgba);
++    e.set_depth(png::BitDepth::Eight);
++    let mut writer = e.write_header().map_err(std::io::Error::other)?;
++    let mut sw = writer.stream_writer().map_err(std::io::Error::other)?;
++    let mut row = vec![0; 4 * (x + w) as usize];
++    for _ in 0..y {
++        sw.write_all(&row)?
++    }
++    for part in rgba.chunks_exact(w as usize * 4) {
++        row[x as usize * 4..].copy_from_slice(part);
++        sw.write_all(&row)?
++    }
++    sw.finish().map_err(std::io::Error::other)?;
++    writer.finish().map_err(std::io::Error::other)
 +}
 +
 +/// Index every committed child once, never a partial generation.
-+pub(super) fn current(dir:&Path)->Result<(BTreeMap<String,PathBuf>,BTreeMap<usize,PathBuf>),MobileError>{
-+    let mut files=BTreeMap::new();let mut caches=BTreeMap::new();
-+    let folder=dir.join(FOLDER);
-+    if !folder.try_exists().map_err(failure)? {return Ok((files,caches))}
-+    for entry in fs::read_dir(folder).map_err(failure)?{
-+        let e=entry.map_err(failure)?;let id=e.file_name().to_string_lossy().into_owned();
-+        if !contents::valid_id(&id){continue}
-+        let p=e.path().join("current");if !p.try_exists().map_err(failure)?{continue}
-+        let name=fs::read_to_string(p).map_err(failure)?;
-+        if !name.strip_prefix("version-").is_some_and(|s|!s.is_empty() && s.bytes().all(|c|c.is_ascii_digit())){return Err(failure("内稿版本无效"))}
-+        let stage=e.path().join(name);
-+        let ids:Vec<usize>=serde_json::from_slice(&fs::read(stage.join("records.json")).map_err(failure)?).map_err(failure)?;
-+        files.insert(id,stage.join("return.psd"));
-+        for n in ids{if caches.insert(n,stage.join(n.to_string())).is_some(){return Err(failure("内稿实例记录重复"))}}
++pub(super) fn current(dir: &Path) -> Result<(BTreeMap<String, PathBuf>, BTreeMap<usize, PathBuf>), MobileError> {
++    let mut files = BTreeMap::new();
++    let mut caches = BTreeMap::new();
++    let folder = dir.join(FOLDER);
++    if !folder.try_exists().map_err(failure)? {
++        return Ok((files, caches));
 +    }
-+    Ok((files,caches))
++    for entry in fs::read_dir(folder).map_err(failure)? {
++        let e = entry.map_err(failure)?;
++        let id = e.file_name().to_string_lossy().into_owned();
++        if !contents::valid_id(&id) {
++            continue;
++        }
++        let p = e.path().join("current");
++        if !p.try_exists().map_err(failure)? {
++            continue;
++        }
++        let name = fs::read_to_string(p).map_err(failure)?;
++        if !name.strip_prefix("version-").is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())) {
++            return Err(failure("内稿版本无效"));
++        }
++        let stage = e.path().join(name);
++        let ids: Vec<usize> =
++            serde_json::from_slice(&fs::read(stage.join("records.json")).map_err(failure)?).map_err(failure)?;
++        files.insert(id, stage.join("return.psd"));
++        for n in ids {
++            if caches.insert(n, stage.join(n.to_string())).is_some() {
++                return Err(failure("内稿实例记录重复"));
++            }
++        }
++    }
++    Ok((files, caches))
 +}
 +
-+pub(super) fn write_with_children(dir:&Path,path:&Path,
-+    write_parent:impl FnOnce(&Path)->Result<(),MobileError>)->Result<(),MobileError>{
-+    let (files,_)=current(dir)?;
-+    if files.is_empty(){return write_parent(path)}
-+    let parent=stage_beside(path,write_parent)?;
-+    let result=write_file_atomically(path,|out|contents::replace(&FileSource::open(&parent)?,out,&files));
-+    let _=fs::remove_file(parent);
++pub(super) fn write_with_children(
++    dir: &Path,
++    path: &Path,
++    write_parent: impl FnOnce(&Path) -> Result<(), MobileError>,
++) -> Result<(), MobileError> {
++    let (files, _) = current(dir)?;
++    if files.is_empty() {
++        return write_parent(path);
++    }
++    let parent = stage_beside(path, write_parent)?;
++    let result = write_file_atomically(path, |out| contents::replace(&FileSource::open(&parent)?, out, &files));
++    let _ = fs::remove_file(parent);
 +    result
 +}
-+
 diff --git a/crates/core/src/text.rs b/crates/core/src/text.rs
 index 42aff02..d21b7f2 100644
 --- a/crates/core/src/text.rs
@@ -5226,10 +5397,10 @@ index 0000000..3fe61ed
 +pub(super) use edges::{read_edges, update_edges};
 diff --git a/crates/engine/src/psd/preserve.rs b/crates/engine/src/psd/preserve.rs
 new file mode 100644
-index 0000000..d143e00
+index 0000000..46dc45c
 --- /dev/null
 +++ b/crates/engine/src/psd/preserve.rs
-@@ -0,0 +1,798 @@
+@@ -0,0 +1,817 @@
 +//! Save pixel edits into a copy of the original Photoshop layer records.
 +use super::*;
 +use std::collections::{BTreeMap, BTreeSet};
@@ -5519,7 +5690,26 @@ index 0000000..d143e00
 +        out.write_all(&[0])?;
 +        new_info += 1;
 +    }
-+    copy_range(src, out, info_end, end)?;
++    let stories:Vec<_>=edits.values().filter_map(|e|e.native_type.as_ref()).filter_map(|(a,b)|Some((a.story?,a,b))).collect();
++    if stories.is_empty(){copy_range(src,out,info_end,end)?;}else{
++        let mut global=Cursor::new(src,info_end,end);
++        let mask=global.u32().ok_or_else(||invalid("PSD 全局蒙版"))?;global.skip(mask.into()).ok_or_else(||invalid("PSD 蒙版长度"))?;
++        let mut last=info_end;
++        while global.remaining()>3{
++            let mut block=next_block(&mut global,f.big).ok_or_else(||invalid("PSD 全局记录"))?;
++            if block.key!=*b"Txt2"{continue}
++            let at=block.data.at;let n=block.data.remaining();
++            if n>64<<20{return Err(invalid("文档文字引擎记录过大"))}
++            let raw=block.data.bytes(n).ok_or_else(||invalid("文档文字引擎不可读"))?;
++            let bytes=text::native::update_stories(&raw,&stories).ok_or_else(||invalid("无法对应原稿的全局文字样式段"))?;
++            copy_range(src,out,last,at-4)?;out.write_all(&(bytes.len() as u32).to_be_bytes())?;out.write_all(&bytes)?;
++            let pad=(4-bytes.len()%4)%4;out.write_all(&[0;3][..pad])?;
++            last=at+n;let oldpad=(4-n%4)%4;
++            if oldpad>0 && global.at==last{global.skip(oldpad).ok_or_else(||invalid("文字记录边界"))?;}
++            last=global.at;
++        }
++        copy_range(src,out,last,end)?;
++    }
 +    let merged_at = out.stream_position()?;
 +    set_length(out, new_section_size_at, merged_at - new_start, f.big)?;
 +    set_length(out, new_start, new_info, f.big)?;
@@ -6272,124 +6462,204 @@ index 0000000..561f5fd
 +}
 diff --git a/crates/engine/src/psd/shape.rs b/crates/engine/src/psd/shape.rs
 new file mode 100644
-index 0000000..31d32ad
+index 0000000..ab77d36
 --- /dev/null
 +++ b/crates/engine/src/psd/shape.rs
-@@ -0,0 +1,114 @@
-+use super::{Format,overlay};
-+use serde::{Deserialize,Serialize};
+@@ -0,0 +1,194 @@
++use super::{Format, overlay};
++use serde::{Deserialize, Serialize};
 +
 +/// PSD knots carry the entering control, anchor and leaving control in signed 8.24
 +/// document coordinates. Keep the integers so that selecting a path cannot round it.
-+#[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 +pub struct Shape {
-+    pub paths:Vec<Subpath>,
-+    pub ink:Option<[f64;4]>,
-+    pub rgb:u32,
++    pub paths: Vec<Subpath>,
++    pub ink: Option<[f64; 4]>,
++    pub rgb: u32,
 +}
-+#[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 +pub struct Subpath {
-+    pub operation:i16,
-+    pub origin:u32,
-+    pub closed:bool,
-+    pub knots:Vec<Knot>,
++    pub operation: i16,
++    pub origin: u32,
++    pub closed: bool,
++    pub knots: Vec<Knot>,
 +}
-+#[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
-+pub struct Knot{
-+    pub linked:bool,
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
++pub struct Knot {
++    pub linked: bool,
 +    /// Each pair is x,y.
-+    pub points:[[i32;2];3],
++    pub points: [[i32; 2]; 3],
 +}
-+fn u16at(b:&[u8],i:usize)->Option<u16>{Some(u16::from_be_bytes(b.get(i..i+2)?.try_into().ok()?))}
-+fn i32at(b:&[u8],i:usize)->Option<i32>{Some(i32::from_be_bytes(b.get(i..i+4)?.try_into().ok()?))}
-+pub(super) fn paths(b:&[u8])->Option<Vec<Subpath>>{
-+    if b.get(..4)?!=[0,0,0,3] || u32::from_be_bytes(b.get(4..8)?.try_into().ok()?)&5!=0{return None}
-+    let mut i=8;let mut result=Vec::new();
-+    while i+26<=b.len(){
-+        let kind=u16at(b,i)?;
-+        if kind==0 || kind==3{
-+            let n=usize::from(u16at(b,i+2)?);
-+            if n==0 || n>4096 || i+26*(n+1)>b.len(){return None}
-+            let mut path=Subpath{operation:u16at(b,i+4)? as i16,origin:i32at(b,i+12)? as u32,closed:kind==0,knots:Vec::new()};
-+            if !(0..=3).contains(&path.operation){return None}
-+            for _ in 0..n{
-+                i+=26;let tag=u16at(b,i)?;
-+                if !(if kind==0{1..=2}else{4..=5}).contains(&tag){return None}
-+                let mut points=[[0;2];3];
-+                for (j,p) in points.iter_mut().enumerate(){p[1]=i32at(b,i+2+j*8)?;p[0]=i32at(b,i+6+j*8)?;}
-+                path.knots.push(Knot{linked:tag==1||tag==4,points});
++fn u16at(b: &[u8], i: usize) -> Option<u16> {
++    Some(u16::from_be_bytes(b.get(i..i + 2)?.try_into().ok()?))
++}
++fn i32at(b: &[u8], i: usize) -> Option<i32> {
++    Some(i32::from_be_bytes(b.get(i..i + 4)?.try_into().ok()?))
++}
++pub(super) fn paths(b: &[u8]) -> Option<Vec<Subpath>> {
++    if b.get(..4)? != [0, 0, 0, 3] || u32::from_be_bytes(b.get(4..8)?.try_into().ok()?) & 5 != 0 {
++        return None;
++    }
++    let mut i = 8;
++    let mut result = Vec::new();
++    while i + 26 <= b.len() {
++        let kind = u16at(b, i)?;
++        if kind == 0 || kind == 3 {
++            let n = usize::from(u16at(b, i + 2)?);
++            if n == 0 || n > 4096 || i + 26 * (n + 1) > b.len() {
++                return None;
++            }
++            let mut path = Subpath {
++                operation: u16at(b, i + 4)? as i16,
++                origin: i32at(b, i + 12)? as u32,
++                closed: kind == 0,
++                knots: Vec::new(),
++            };
++            if !(0..=3).contains(&path.operation) {
++                return None;
++            }
++            for _ in 0..n {
++                i += 26;
++                let tag = u16at(b, i)?;
++                if !(if kind == 0 { 1..=2 } else { 4..=5 }).contains(&tag) {
++                    return None;
++                }
++                let mut points = [[0; 2]; 3];
++                for (j, p) in points.iter_mut().enumerate() {
++                    p[1] = i32at(b, i + 2 + j * 8)?;
++                    p[0] = i32at(b, i + 6 + j * 8)?;
++                }
++                path.knots.push(Knot { linked: tag == 1 || tag == 4, points });
 +            }
 +            result.push(path);
-+        }else if !matches!(kind,6..=8){return None}
-+        i+=26;
++        } else if !matches!(kind, 6..=8) {
++            return None;
++        }
++        i += 26;
 +    }
-+    (!result.is_empty() && b.len()-i<4).then_some(result)
++    (!result.is_empty() && b.len() - i < 4).then_some(result)
 +}
-+pub(super) fn update_paths(raw:&[u8],shape:&Shape)->Option<Vec<u8>>{
-+    let original=paths(raw)?;
-+    if original.len()!=shape.paths.len(){return None}
-+    let mut out=raw.to_vec();let mut i=8;
-+    for (a,b) in original.iter().zip(&shape.paths){
-+        if a.knots.len()!=b.knots.len() || a.operation!=b.operation || a.closed!=b.closed{return None}
-+        while !matches!(u16at(raw,i)?,0|3){i+=26;}
-+        i+=26;
++pub(super) fn update_paths(raw: &[u8], shape: &Shape) -> Option<Vec<u8>> {
++    let original = paths(raw)?;
++    if original.len() != shape.paths.len() {
++        return None;
++    }
++    let mut out = raw.to_vec();
++    let mut i = 8;
++    for (a, b) in original.iter().zip(&shape.paths) {
++        if a.knots.len() != b.knots.len() || a.operation != b.operation || a.closed != b.closed {
++            return None;
++        }
++        while !matches!(u16at(raw, i)?, 0 | 3) {
++            i += 26;
++        }
++        i += 26;
 +        for k in &b.knots {
-+            let tag:u16=if a.closed{if k.linked{1}else{2}}else if k.linked{4}else{5};
-+            out[i..i+2].copy_from_slice(&tag.to_be_bytes());
-+            for (j,&[x,y]) in k.points.iter().enumerate(){
-+                out[i+2+j*8..i+6+j*8].copy_from_slice(&y.to_be_bytes());
-+                out[i+6+j*8..i+10+j*8].copy_from_slice(&x.to_be_bytes());
++            let tag: u16 = if a.closed {
++                if k.linked { 1 } else { 2 }
++            } else if k.linked {
++                4
++            } else {
++                5
++            };
++            out[i..i + 2].copy_from_slice(&tag.to_be_bytes());
++            for (j, &[x, y]) in k.points.iter().enumerate() {
++                out[i + 2 + j * 8..i + 6 + j * 8].copy_from_slice(&y.to_be_bytes());
++                out[i + 6 + j * 8..i + 10 + j * 8].copy_from_slice(&x.to_be_bytes());
 +            }
-+            i+=26;
++            i += 26;
 +        }
 +    }
 +    Some(out)
 +}
 +
-+pub(super) fn fill(raw:&[u8],format:&Format)->Option<(u32,Option<[f64;4]>)>{
-+    if raw.get(..4)?!=b"SoCo"{return None}
-+    overlay::solid_content(raw,format)
++pub(super) fn fill(raw: &[u8], format: &Format) -> Option<(u32, Option<[f64; 4]>)> {
++    if raw.get(..4)? != b"SoCo" {
++        return None;
++    }
++    overlay::solid_content(raw, format)
 +}
-+pub(super) fn update_fill(raw:&[u8],v:&Shape,f:&Format)->Option<Vec<u8>>{
-+    overlay::set_solid_content(raw,v.rgb,v.ink,f)
++pub(super) fn update_fill(raw: &[u8], v: &Shape, f: &Format) -> Option<Vec<u8>> {
++    overlay::set_solid_content(raw, v.rgb, v.ink, f)
 +}
 +
 +impl Shape {
-+    pub fn region(&self,w:u32,h:u32)->[u32;4]{
-+        let mut bounds=[w as f64,h as f64,0.,0.];
-+        for p in self.paths.iter().flat_map(|p|&p.knots).flat_map(|k|k.points) {
-+            let [x,y]=[p[0] as f64*w as f64/16777216.,p[1] as f64*h as f64/16777216.];
-+            bounds[0]=bounds[0].min(x-1.);bounds[1]=bounds[1].min(y-1.);bounds[2]=bounds[2].max(x+1.);bounds[3]=bounds[3].max(y+1.);
++    pub fn region(&self, w: u32, h: u32) -> [u32; 4] {
++        let mut bounds = [w as f64, h as f64, 0., 0.];
++        for p in self.paths.iter().flat_map(|p| &p.knots).flat_map(|k| k.points) {
++            let [x, y] = [p[0] as f64 * w as f64 / 16777216., p[1] as f64 * h as f64 / 16777216.];
++            bounds[0] = bounds[0].min(x - 1.);
++            bounds[1] = bounds[1].min(y - 1.);
++            bounds[2] = bounds[2].max(x + 1.);
++            bounds[3] = bounds[3].max(y + 1.);
 +        }
-+        [bounds[0].floor().clamp(0.,w as f64) as u32,bounds[1].floor().clamp(0.,h as f64) as u32,
-+         bounds[2].ceil().clamp(0.,w as f64) as u32,bounds[3].ceil().clamp(0.,h as f64) as u32]
++        [
++            bounds[0].floor().clamp(0., w as f64) as u32,
++            bounds[1].floor().clamp(0., h as f64) as u32,
++            bounds[2].ceil().clamp(0., w as f64) as u32,
++            bounds[3].ceil().clamp(0., h as f64) as u32,
++        ]
 +    }
 +    /// Compose the native component operations before applying the solid fill.
-+    pub fn coverage(&self,w:u32,h:u32,rect:[u32;4])->Option<Vec<u8>>{
-+        use tiny_skia::{FillRule,Mask,PathBuilder,Transform};
-+        let [x,y,r,b]=rect;let width=r.checked_sub(x)?;let height=b.checked_sub(y)?;
-+        let len=(width as usize).checked_mul(height as usize)?;
-+        if len==0{return Some(Vec::new())}
-+        let mut combined=vec![0;len];
-+        let pixel=|[px,py]:[i32;2]|( (px as f64*w as f64/16777216.-x as f64) as f32,(py as f64*h as f64/16777216.-y as f64) as f32);
-+        for (i,path) in self.paths.iter().enumerate(){
-+            let mut pb=PathBuilder::new();
-+            let first=path.knots.first()?;let (ax,ay)=pixel(first.points[1]);pb.move_to(ax,ay);
-+            for (from,to) in path.knots.iter().zip(path.knots.iter().cycle().skip(1)).take(if path.closed{path.knots.len()}else{path.knots.len().saturating_sub(1)}) {
-+                let (a,b)=pixel(from.points[2]);let (c,d)=pixel(to.points[0]);let (e,f)=pixel(to.points[1]);pb.cubic_to(a,b,c,d,e,f);
++    pub fn coverage(&self, w: u32, h: u32, rect: [u32; 4]) -> Option<Vec<u8>> {
++        use tiny_skia::{FillRule, Mask, PathBuilder, Transform};
++        let [x, y, r, b] = rect;
++        let width = r.checked_sub(x)?;
++        let height = b.checked_sub(y)?;
++        let len = (width as usize).checked_mul(height as usize)?;
++        if len == 0 {
++            return Some(Vec::new());
++        }
++        let mut combined = vec![0; len];
++        let pixel = |[px, py]: [i32; 2]| {
++            ((px as f64 * w as f64 / 16777216. - x as f64) as f32, (py as f64 * h as f64 / 16777216. - y as f64) as f32)
++        };
++        for (i, path) in self.paths.iter().enumerate() {
++            let mut pb = PathBuilder::new();
++            let first = path.knots.first()?;
++            let (ax, ay) = pixel(first.points[1]);
++            pb.move_to(ax, ay);
++            for (from, to) in path.knots.iter().zip(path.knots.iter().cycle().skip(1)).take(if path.closed {
++                path.knots.len()
++            } else {
++                path.knots.len().saturating_sub(1)
++            }) {
++                let (a, b) = pixel(from.points[2]);
++                let (c, d) = pixel(to.points[0]);
++                let (e, f) = pixel(to.points[1]);
++                pb.cubic_to(a, b, c, d, e, f);
 +            }
-+            pb.close();let Some(p)=pb.finish() else{continue};
-+            let mut mask=Mask::new(width,height)?;mask.fill_path(&p,FillRule::Winding,true,Transform::identity());
-+            for (a,&b) in combined.iter_mut().zip(mask.data()){
-+                let (left,right)=(u32::from(*a),u32::from(b));
-+                let both=(left*right+127)/255;
-+                let value=match path.operation{1=>left+right-both,2=>if i==0{255-right}else{left-both},3=>if i==0{right}else{both},_=>left+right-2*both};
-+                *a=value.min(255) as u8;
++            pb.close();
++            let Some(p) = pb.finish() else { continue };
++            let mut mask = Mask::new(width, height)?;
++            mask.fill_path(&p, FillRule::Winding, true, Transform::identity());
++            for (a, &b) in combined.iter_mut().zip(mask.data()) {
++                let (left, right) = (u32::from(*a), u32::from(b));
++                let both = (left * right + 127) / 255;
++                let value = match path.operation {
++                    1 => left + right - both,
++                    2 => {
++                        if i == 0 {
++                            255 - right
++                        } else {
++                            left - both
++                        }
++                    }
++                    3 => {
++                        if i == 0 {
++                            right
++                        } else {
++                            both
++                        }
++                    }
++                    _ => left + right - 2 * both,
++                };
++                *a = value.min(255) as u8;
 +            }
-+        }Some(combined)
++        }
++        Some(combined)
 +    }
 +}
-+
 diff --git a/crates/engine/src/psd/smart.rs b/crates/engine/src/psd/smart.rs
 new file mode 100644
 index 0000000..d9dbdbc
@@ -6860,10 +7130,10 @@ index 0000000..d9dbdbc
 +
 diff --git a/crates/engine/src/psd/smart/contents.rs b/crates/engine/src/psd/smart/contents.rs
 new file mode 100644
-index 0000000..c251945
+index 0000000..97c4d49
 --- /dev/null
 +++ b/crates/engine/src/psd/smart/contents.rs
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,195 @@
 +//! Read or replace one embedded document by asset UUID. Placement IDs and transforms
 +//! stay on their original layers; multiple placements refer to the same asset.
 +use super::*;
@@ -6871,142 +7141,200 @@ index 0000000..c251945
 +use std::ops::Range;
 +use std::path::PathBuf;
 +
-+pub fn asset_id(src:&impl Source,index:usize)->io::Result<String>{
-+    let p=parse(src).map_err(|_|bad())?;
-+    let r=p.records.get(index).ok_or_else(bad)?;
-+    Ok(placement(src,r,p.format.big)?.0)
++pub fn asset_id(src: &impl Source, index: usize) -> io::Result<String> {
++    let p = parse(src).map_err(|_| bad())?;
++    let r = p.records.get(index).ok_or_else(bad)?;
++    Ok(placement(src, r, p.format.big)?.0)
 +}
 +
-+pub(super) fn placement(src:&(impl Source+?Sized),r:&Record,big:bool)->io::Result<(String,[f64;8])>{
-+    if !r.smart{return Err(bad())}
-+    let mut c=Cursor::new(src,r.start,src.size());
-+    c.skip(18+(if big{10}else{6})*r.channels.len() as u64+12).ok_or_else(bad)?;
-+    let n=c.u32().ok_or_else(bad)?;let mut extra=c.sub(n.into()).ok_or_else(bad)?;
-+    for _ in 0..2{let n=extra.u32().ok_or_else(bad)?;extra.skip(n.into()).ok_or_else(bad)?;}
-+    let n=extra.u8().ok_or_else(bad)?;extra.skip((u64::from(n)+1).next_multiple_of(4)-1).ok_or_else(bad)?;
-+    while let Some(mut b)=next_block(&mut extra,big){
-+        if matches!(&b.key,b"PlLd"|b"plLd") && b.data.array::<4>()==Some(*b"plcL") && b.data.u32()==Some(3) {
-+            let n=b.data.u8().ok_or_else(bad)?;
-+            let id=String::from_utf8(b.data.bytes(n.into()).ok_or_else(bad)?).map_err(|_|bad())?;
-+            if !valid_id(&id){return Err(bad())}
-+            b.data.skip(16).ok_or_else(bad)?;let mut quad=[0.;8];
-+            for v in &mut quad{*v=f64::from_be_bytes(b.data.array().ok_or_else(bad)?);if !v.is_finite(){return Err(bad())}}
-+            return Ok((id,quad))
-+        }
-+    }Err(bad())
-+}
-+
-+pub fn valid_id(id:&str)->bool{
-+    id.len()==36 && id.bytes().enumerate().all(|(i,c)| if [8,13,18,23].contains(&i){c==b'-'}else{c.is_ascii_hexdigit()})
-+}
-+
-+struct Entry{
-+    id:String, record:Range<u64>, next:u64, size_at:u64, data:Range<u64>,
-+}
-+fn entries<S:Source+?Sized>(mut c:Cursor<'_,S>)->io::Result<Vec<Entry>>{
-+    let mut out=Vec::new();
-+    while c.remaining()>=8 {
-+        let begin=c.at;let n=c.u64().ok_or_else(bad)?;
-+        let mut v=c.sub(n).ok_or_else(bad)?;
-+        let end=v.end;let padding=(4-n%4)%4;
-+        if padding<=c.remaining(){c.skip(padding).ok_or_else(bad)?;}else if c.remaining()!=0{return Err(bad())}
-+        let kind=v.array::<4>().ok_or_else(bad)?;let version=v.u32().ok_or_else(bad)?;
-+        if kind!=*b"liFD" {continue}
-+        if !(1..=8).contains(&version){return Err(bad())}
-+        let len=v.u8().ok_or_else(bad)?;
-+        let id=String::from_utf8(v.bytes(len.into()).ok_or_else(bad)?).map_err(|_|bad())?;
-+        let chars=v.u32().ok_or_else(bad)?;v.skip(2*u64::from(chars)+8).ok_or_else(bad)?;
-+        let size_at=v.at;
-+        let size=v.u64().ok_or_else(bad)?;
-+        if v.u8().ok_or_else(bad)?!=0{
-+            let len=v.remaining().min(2<<20);
-+            let mut bytes=vec![0;len as usize];
-+            if !v.src.read_at(v.at,&mut bytes) || bytes.get(..4)!=Some(&[0,0,0,16]) {return Err(bad())}
-+            let end=overlay::descriptor_end(&bytes,4).ok_or_else(bad)?;v.skip(end as u64).ok_or_else(bad)?;
-+        }
-+        let data=v.sub(size).ok_or_else(bad)?;
-+        out.push(Entry{id,record:begin..end,next:c.at,size_at,data:data.at..data.end});
++pub(super) fn placement(src: &(impl Source + ?Sized), r: &Record, big: bool) -> io::Result<(String, [f64; 8])> {
++    if !r.smart {
++        return Err(bad());
 +    }
-+    if c.remaining()>3{return Err(bad())}
++    let mut c = Cursor::new(src, r.start, src.size());
++    c.skip(18 + (if big { 10 } else { 6 }) * r.channels.len() as u64 + 12).ok_or_else(bad)?;
++    let n = c.u32().ok_or_else(bad)?;
++    let mut extra = c.sub(n.into()).ok_or_else(bad)?;
++    for _ in 0..2 {
++        let n = extra.u32().ok_or_else(bad)?;
++        extra.skip(n.into()).ok_or_else(bad)?;
++    }
++    let n = extra.u8().ok_or_else(bad)?;
++    extra.skip((u64::from(n) + 1).next_multiple_of(4) - 1).ok_or_else(bad)?;
++    while let Some(mut b) = next_block(&mut extra, big) {
++        if matches!(&b.key, b"PlLd" | b"plLd") && b.data.array::<4>() == Some(*b"plcL") && b.data.u32() == Some(3) {
++            let n = b.data.u8().ok_or_else(bad)?;
++            let id = String::from_utf8(b.data.bytes(n.into()).ok_or_else(bad)?).map_err(|_| bad())?;
++            if !valid_id(&id) {
++                return Err(bad());
++            }
++            b.data.skip(16).ok_or_else(bad)?;
++            let mut quad = [0.; 8];
++            for v in &mut quad {
++                *v = f64::from_be_bytes(b.data.array().ok_or_else(bad)?);
++                if !v.is_finite() {
++                    return Err(bad());
++                }
++            }
++            return Ok((id, quad));
++        }
++    }
++    Err(bad())
++}
++
++pub fn valid_id(id: &str) -> bool {
++    id.len() == 36
++        && id
++            .bytes()
++            .enumerate()
++            .all(|(i, c)| if [8, 13, 18, 23].contains(&i) { c == b'-' } else { c.is_ascii_hexdigit() })
++}
++
++struct Entry {
++    id: String,
++    record: Range<u64>,
++    next: u64,
++    size_at: u64,
++    data: Range<u64>,
++}
++fn entries<S: Source + ?Sized>(mut c: Cursor<'_, S>) -> io::Result<Vec<Entry>> {
++    let mut out = Vec::new();
++    while c.remaining() >= 8 {
++        let begin = c.at;
++        let n = c.u64().ok_or_else(bad)?;
++        let mut v = c.sub(n).ok_or_else(bad)?;
++        let end = v.end;
++        let padding = (4 - n % 4) % 4;
++        if padding <= c.remaining() {
++            c.skip(padding).ok_or_else(bad)?;
++        } else if c.remaining() != 0 {
++            return Err(bad());
++        }
++        let kind = v.array::<4>().ok_or_else(bad)?;
++        let version = v.u32().ok_or_else(bad)?;
++        if kind != *b"liFD" {
++            continue;
++        }
++        if !(1..=8).contains(&version) {
++            return Err(bad());
++        }
++        let len = v.u8().ok_or_else(bad)?;
++        let id = String::from_utf8(v.bytes(len.into()).ok_or_else(bad)?).map_err(|_| bad())?;
++        let chars = v.u32().ok_or_else(bad)?;
++        v.skip(2 * u64::from(chars) + 8).ok_or_else(bad)?;
++        let size_at = v.at;
++        let size = v.u64().ok_or_else(bad)?;
++        if v.u8().ok_or_else(bad)? != 0 {
++            let len = v.remaining().min(2 << 20);
++            let mut bytes = vec![0; len as usize];
++            if !v.src.read_at(v.at, &mut bytes) || bytes.get(..4) != Some(&[0, 0, 0, 16]) {
++                return Err(bad());
++            }
++            let end = overlay::descriptor_end(&bytes, 4).ok_or_else(bad)?;
++            v.skip(end as u64).ok_or_else(bad)?;
++        }
++        let data = v.sub(size).ok_or_else(bad)?;
++        out.push(Entry { id, record: begin..end, next: c.at, size_at, data: data.at..data.end });
++    }
++    if c.remaining() > 3 {
++        return Err(bad());
++    }
 +    Ok(out)
 +}
 +
-+fn linked_tables<S:Source+?Sized>(src:&S,h:&Head)->io::Result<Vec<(u64,Vec<Entry>,u64,bool)>>{
-+    let mut section=Cursor::new(src,h.section.0,h.section.1);
-+    let size=section.len(h.format.big).ok_or_else(bad)?;section.skip(size).ok_or_else(bad)?;
-+    let mask=section.u32().ok_or_else(bad)?;section.skip(mask.into()).ok_or_else(bad)?;
-+    let mut tables=Vec::new();
-+    while section.remaining()>3 {
-+        let block=next_block(&mut section,h.format.big).ok_or_else(bad)?;
-+        if matches!(&block.key,b"lnk2"|b"lnk3"|b"lnkD"){
-+            let wide=h.format.big && block.key!=*b"lnkD";
-+            let (at,end)=(block.data.at,block.data.end);
-+            tables.push((at,entries(block.data)?,end,wide));
++fn linked_tables<S: Source + ?Sized>(src: &S, h: &Head) -> io::Result<Vec<(u64, Vec<Entry>, u64, bool)>> {
++    let mut section = Cursor::new(src, h.section.0, h.section.1);
++    let size = section.len(h.format.big).ok_or_else(bad)?;
++    section.skip(size).ok_or_else(bad)?;
++    let mask = section.u32().ok_or_else(bad)?;
++    section.skip(mask.into()).ok_or_else(bad)?;
++    let mut tables = Vec::new();
++    while section.remaining() > 3 {
++        let block = next_block(&mut section, h.format.big).ok_or_else(bad)?;
++        if matches!(&block.key, b"lnk2" | b"lnk3" | b"lnkD") {
++            let wide = h.format.big && block.key != *b"lnkD";
++            let (at, end) = (block.data.at, block.data.end);
++            tables.push((at, entries(block.data)?, end, wide));
 +        }
 +    }
 +    Ok(tables)
 +}
 +
-+pub fn extract(src:&impl Source,id:&str,out:&mut impl Write)->io::Result<()>{
-+    let h=head(src).map_err(|_|bad())?;
-+    let mut found=None;
-+    for (_,table,_,_) in linked_tables(src,&h)?{
-+        for e in table.into_iter().filter(|e|e.id==id){
-+            if found.replace(e.data).is_some(){return Err(bad())}
++pub fn extract(src: &impl Source, id: &str, out: &mut impl Write) -> io::Result<()> {
++    let h = head(src).map_err(|_| bad())?;
++    let mut found = None;
++    for (_, table, _, _) in linked_tables(src, &h)? {
++        for e in table.into_iter().filter(|e| e.id == id) {
++            if found.replace(e.data).is_some() {
++                return Err(bad());
++            }
 +        }
 +    }
-+    let range=found.ok_or_else(bad)?;
-+    let mut magic=[0;4];
-+    if (range.end-range.start)<26 || !src.read_at(range.start,&mut magic) || magic!=*b"8BPS"{return Err(bad())}
-+    copy_range(src,out,range.start,range.end)
++    let range = found.ok_or_else(bad)?;
++    let mut magic = [0; 4];
++    if (range.end - range.start) < 26 || !src.read_at(range.start, &mut magic) || magic != *b"8BPS" {
++        return Err(bad());
++    }
++    copy_range(src, out, range.start, range.end)
 +}
 +
-+pub fn replace(src:&impl Source,out:&mut (impl Write+Seek),files:&BTreeMap<String,PathBuf>)->io::Result<()>{
-+    if files.is_empty(){return preserve::copy_source(src,out)}
-+    let h=head(src).map_err(|_|bad())?;let (start,end)=h.section;
-+    let big=h.format.big;let width=if big{8}else{4};
-+    let tables=linked_tables(src,&h)?;
-+    let mut used=BTreeSet::new();
-+    copy_range(src,out,0,start-width)?;
-+    length_block(out,big,|out|{
-+        let mut copied=start;
-+        for (at,entries,table_end,wide) in tables{
-+            if !entries.iter().any(|e|files.contains_key(&e.id)){continue}
-+            copy_range(src,out,copied,at-if wide{8}else{4})?;
-+            length_block(out,wide,|out|{
-+                let mut last=at;
-+                for e in entries{
-+                    let Some(file)=files.get(&e.id) else {continue};
-+                    if !used.insert(e.id){return Err(bad())}
-+                    let input=FileSource::open(file)?;
-+                    head(&input).map_err(|_|bad())?;
-+                    copy_range(src,out,last,e.record.start)?;
-+                    let anchor=out.stream_position()?;
-+                    length_block(out,true,|out|{
-+                        copy_range(src,out,e.record.start+8,e.size_at)?;
++pub fn replace(src: &impl Source, out: &mut (impl Write + Seek), files: &BTreeMap<String, PathBuf>) -> io::Result<()> {
++    if files.is_empty() {
++        return preserve::copy_source(src, out);
++    }
++    let h = head(src).map_err(|_| bad())?;
++    let (start, end) = h.section;
++    let big = h.format.big;
++    let width = if big { 8 } else { 4 };
++    let tables = linked_tables(src, &h)?;
++    let mut used = BTreeSet::new();
++    copy_range(src, out, 0, start - width)?;
++    length_block(out, big, |out| {
++        let mut copied = start;
++        for (at, entries, table_end, wide) in tables {
++            if !entries.iter().any(|e| files.contains_key(&e.id)) {
++                continue;
++            }
++            copy_range(src, out, copied, at - if wide { 8 } else { 4 })?;
++            length_block(out, wide, |out| {
++                let mut last = at;
++                for e in entries {
++                    let Some(file) = files.get(&e.id) else { continue };
++                    if !used.insert(e.id) {
++                        return Err(bad());
++                    }
++                    let input = FileSource::open(file)?;
++                    head(&input).map_err(|_| bad())?;
++                    copy_range(src, out, last, e.record.start)?;
++                    let anchor = out.stream_position()?;
++                    length_block(out, true, |out| {
++                        copy_range(src, out, e.record.start + 8, e.size_at)?;
 +                        out.write_all(&input.size().to_be_bytes())?;
-+                        copy_range(src,out,e.size_at+8,e.data.start)?;
-+                        copy_range(&input,out,0,input.size())?;
-+                        copy_range(src,out,e.data.end,e.record.end)
++                        copy_range(src, out, e.size_at + 8, e.data.start)?;
++                        copy_range(&input, out, 0, input.size())?;
++                        copy_range(src, out, e.data.end, e.record.end)
 +                    })?;
-+                    let n=out.stream_position()?-anchor;pad(out,n,4)?;
-+                    last=e.next;
++                    let n = out.stream_position()? - anchor;
++                    pad(out, n, 4)?;
++                    last = e.next;
 +                }
-+                copy_range(src,out,last,table_end)
-+            })?;copied=table_end;
++                copy_range(src, out, last, table_end)
++            })?;
++            copied = table_end;
 +        }
-+        if used.len()!=files.len(){return Err(bad())}
-+        copy_range(src,out,copied,end)
++        if used.len() != files.len() {
++            return Err(bad());
++        }
++        copy_range(src, out, copied, end)
 +    })?;
-+    copy_range(src,out,end,src.size())
++    copy_range(src, out, end, src.size())
 +}
-+
 diff --git a/crates/engine/src/psd/smart/instances.rs b/crates/engine/src/psd/smart/instances.rs
 new file mode 100644
-index 0000000..a3068e3
+index 0000000..7a4fd5f
 --- /dev/null
 +++ b/crates/engine/src/psd/smart/instances.rs
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,253 @@
 +//! Cached placement pixels and the embedded file are separate in Photoshop. Only
 +//! pixels covered by a change in the embedded document may acquire a new ink recipe.
 +use super::*;
@@ -7019,119 +7347,247 @@ index 0000000..a3068e3
 +    planes: Vec<Vec<u8>>,
 +}
 +impl CachedPlacement {
-+    pub fn save(&self, out:&mut impl Write)->io::Result<()> {
++    pub fn save(&self, out: &mut impl Write) -> io::Result<()> {
 +        out.write_all(b"PCR1")?;
-+        for v in [self.rect.left,self.rect.top,self.rect.right,self.rect.bottom]{out.write_all(&v.to_be_bytes())?}
++        for v in [self.rect.left, self.rect.top, self.rect.right, self.rect.bottom] {
++            out.write_all(&v.to_be_bytes())?
++        }
 +        out.write_all(&(self.ids.len() as u16).to_be_bytes())?;
-+        for (&id,plane) in self.ids.iter().zip(&self.planes){
-+            let packed=miniz_oxide::deflate::compress_to_vec_zlib(plane,3);
-+            out.write_all(&id.to_be_bytes())?;out.write_all(&(packed.len() as u64).to_be_bytes())?;out.write_all(&packed)?;
-+        }Ok(())
++        for (&id, plane) in self.ids.iter().zip(&self.planes) {
++            let packed = miniz_oxide::deflate::compress_to_vec_zlib(plane, 3);
++            out.write_all(&id.to_be_bytes())?;
++            out.write_all(&(packed.len() as u64).to_be_bytes())?;
++            out.write_all(&packed)?;
++        }
++        Ok(())
 +    }
 +    /// Stream a stored set of PSD ZIP channels. Paper masks remain in the source parent.
-+    pub(in crate::psd) fn write_record(path:&Path,src:&(impl Source+?Sized),out:&mut(impl Write+Seek),at:u64,record:&Record,f:&Format)->io::Result<()> {
-+        let mut input=std::io::BufReader::new(std::fs::File::open(path)?);
-+        let mut magic=[0;4];input.read_exact(&mut magic)?;if &magic!=b"PCR1"{return Err(bad())}
-+        let mut rect=[0;16];input.read_exact(&mut rect)?;
-+        let end=out.stream_position()?;out.seek(SeekFrom::Start(at))?;
-+        for i in [4,0,12,8]{out.write_all(&rect[i..i+4])?}out.seek(SeekFrom::Start(end))?;
-+        let mut count=[0;2];input.read_exact(&mut count)?;
-+        if usize::from(u16::from_be_bytes(count))!=record.channels.iter().filter(|c|c.id>=-1).count(){return Err(bad())}
-+        for (i,c) in record.channels.iter().enumerate(){
-+            let start=out.stream_position()?;
-+            if c.id < -1 {copy_range(src,out,c.at,c.at+c.len)?}else{
-+                let mut id=[0;2];input.read_exact(&mut id)?;if i16::from_be_bytes(id)!=c.id{return Err(bad())}
-+                let mut size=[0;8];input.read_exact(&mut size)?;let size=u64::from_be_bytes(size);
-+                out.write_all(&2u16.to_be_bytes())?;if std::io::copy(&mut (&mut input).take(size),out)?!=size {return Err(bad())}
++    pub(in crate::psd) fn write_record(
++        path: &Path,
++        src: &(impl Source + ?Sized),
++        out: &mut (impl Write + Seek),
++        at: u64,
++        record: &Record,
++        f: &Format,
++    ) -> io::Result<()> {
++        let mut input = std::io::BufReader::new(std::fs::File::open(path)?);
++        let mut magic = [0; 4];
++        input.read_exact(&mut magic)?;
++        if &magic != b"PCR1" {
++            return Err(bad());
++        }
++        let mut rect = [0; 16];
++        input.read_exact(&mut rect)?;
++        let end = out.stream_position()?;
++        out.seek(SeekFrom::Start(at))?;
++        for i in [4, 0, 12, 8] {
++            out.write_all(&rect[i..i + 4])?
++        }
++        out.seek(SeekFrom::Start(end))?;
++        let mut count = [0; 2];
++        input.read_exact(&mut count)?;
++        if usize::from(u16::from_be_bytes(count)) != record.channels.iter().filter(|c| c.id >= -1).count() {
++            return Err(bad());
++        }
++        for (i, c) in record.channels.iter().enumerate() {
++            let start = out.stream_position()?;
++            if c.id < -1 {
++                copy_range(src, out, c.at, c.at + c.len)?
++            } else {
++                let mut id = [0; 2];
++                input.read_exact(&mut id)?;
++                if i16::from_be_bytes(id) != c.id {
++                    return Err(bad());
++                }
++                let mut size = [0; 8];
++                input.read_exact(&mut size)?;
++                let size = u64::from_be_bytes(size);
++                out.write_all(&2u16.to_be_bytes())?;
++                if std::io::copy(&mut (&mut input).take(size), out)? != size {
++                    return Err(bad());
++                }
 +            }
-+            let after=out.stream_position()?;
-+            set_length(out,preserve::channel_length_position(at,i,f.big),after-start,f.big)?;out.seek(SeekFrom::Start(after))?;
-+        }if input.read(&mut [0])?!=0{return Err(bad())} Ok(())
++            let after = out.stream_position()?;
++            set_length(out, preserve::channel_length_position(at, i, f.big), after - start, f.big)?;
++            out.seek(SeekFrom::Start(after))?;
++        }
++        if input.read(&mut [0])? != 0 {
++            return Err(bad());
++        }
++        Ok(())
 +    }
-+    pub fn screen(&self,press:&PrintPress,width:u32,height:u32)->Option<([u32;4],Vec<u8>)>{
-+        let x=self.rect.left.max(0) as u32;let y=self.rect.top.max(0) as u32;
-+        let w=(self.rect.right.clamp(0,width as i32) as u32).saturating_sub(x);
-+        let h=(self.rect.bottom.clamp(0,height as i32) as u32).saturating_sub(y);
-+        let order:Vec<_>=[0,1,2,3,-1].into_iter().map(|n|self.ids.iter().position(|&id|id==n)).collect();
-+        let mut rgba=Vec::with_capacity(w as usize*h as usize*4);let mut inks=vec![[0;4];w as usize];let mut colors=vec![[0;3];w as usize];
++    pub fn screen(&self, press: &PrintPress, width: u32, height: u32) -> Option<([u32; 4], Vec<u8>)> {
++        let x = self.rect.left.max(0) as u32;
++        let y = self.rect.top.max(0) as u32;
++        let w = (self.rect.right.clamp(0, width as i32) as u32).saturating_sub(x);
++        let h = (self.rect.bottom.clamp(0, height as i32) as u32).saturating_sub(y);
++        let order: Vec<_> = [0, 1, 2, 3, -1].into_iter().map(|n| self.ids.iter().position(|&id| id == n)).collect();
++        let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
++        let mut inks = vec![[0; 4]; w as usize];
++        let mut colors = vec![[0; 3]; w as usize];
 +        for dy in 0..h {
-+            let row=(i64::from(y+dy)-i64::from(self.rect.top)) as usize*self.rect.width()+(i64::from(x)-i64::from(self.rect.left)) as usize;
-+            for (i,s) in inks.iter_mut().enumerate(){for k in 0..4{s[k]=self.planes[order[k]?][row+i]}}
-+            press.display(&inks,&mut colors);
-+            for (i,&[r,g,b]) in colors.iter().enumerate(){let a=order[4].map_or(255,|k|self.planes[k][row+i]);rgba.extend(premultiply([r,g,b,a]));}
-+        }Some(([x,y,w,h],rgba))
++            let row = (i64::from(y + dy) - i64::from(self.rect.top)) as usize * self.rect.width()
++                + (i64::from(x) - i64::from(self.rect.left)) as usize;
++            for (i, s) in inks.iter_mut().enumerate() {
++                for k in 0..4 {
++                    s[k] = self.planes[order[k]?][row + i]
++                }
++            }
++            press.display(&inks, &mut colors);
++            for (i, &[r, g, b]) in colors.iter().enumerate() {
++                let a = order[4].map_or(255, |k| self.planes[k][row + i]);
++                rgba.extend(premultiply([r, g, b, a]));
++            }
++        }
++        Some(([x, y, w, h], rgba))
 +    }
 +}
 +
-+fn sample(child:&[u8],w:usize,h:usize,x:f64,y:f64)->[u8;4]{
-+    let (x,y)=(x-0.5,y-0.5);let (ix,iy)=(x.floor() as i64,y.floor() as i64);
-+    let (fx,fy)=(x-x.floor(),y-y.floor());let mut out=[0.;4];
-+    for (dx,dy,weight) in [(0,0,(1.-fx)*(1.-fy)),(1,0,fx*(1.-fy)),(0,1,(1.-fx)*fy),(1,1,fx*fy)]{
-+        let (a,b)=(ix+dx,iy+dy);if a<0 || b<0 || a>=w as i64 || b>=h as i64{continue}
-+        let at=(b as usize*w+a as usize)*4;let alpha=f64::from(child[at+3])/255.;
-+        for k in 0..3{out[k]+=weight*f64::from(child[at+k])*alpha}out[3]+=weight*alpha*255.;
++fn sample(child: &[u8], w: usize, h: usize, x: f64, y: f64) -> [u8; 4] {
++    let (x, y) = (x - 0.5, y - 0.5);
++    let (ix, iy) = (x.floor() as i64, y.floor() as i64);
++    let (fx, fy) = (x - x.floor(), y - y.floor());
++    let mut out = [0.; 4];
++    for (dx, dy, weight) in
++        [(0, 0, (1. - fx) * (1. - fy)), (1, 0, fx * (1. - fy)), (0, 1, (1. - fx) * fy), (1, 1, fx * fy)]
++    {
++        let (a, b) = (ix + dx, iy + dy);
++        if a < 0 || b < 0 || a >= w as i64 || b >= h as i64 {
++            continue;
++        }
++        let at = (b as usize * w + a as usize) * 4;
++        let alpha = f64::from(child[at + 3]) / 255.;
++        for k in 0..3 {
++            out[k] += weight * f64::from(child[at + k]) * alpha
++        }
++        out[3] += weight * alpha * 255.;
 +    }
-+    if out[3]>0.{for k in 0..3{out[k]*=255./out[3];}}
-+    out.map(|v|v.round().clamp(0.,255.) as u8)
++    if out[3] > 0. {
++        for k in 0..3 {
++            out[k] *= 255. / out[3];
++        }
++    }
++    out.map(|v| v.round().clamp(0., 255.) as u8)
 +}
 +
 +/// Both child pictures use straight alpha in the parent proof space. Comparing them
 +/// before replacing any target samples retains hidden inks and the original resampling.
-+pub fn visit(src:&impl Source,asset:&str,dims:(u32,u32),before:&[u8],after:&[u8],
-+             mut callback:impl FnMut(usize,&CachedPlacement,&PrintPress,u32,u32)->io::Result<()>)->io::Result<()>{
-+    let (cw,ch)=(dims.0 as usize,dims.1 as usize);
-+    if cw==0 || ch==0 || cw.checked_mul(ch).and_then(|n|n.checked_mul(4))!=Some(before.len()) || before.len()!=after.len(){return Err(bad())}
-+    if before==after{return Ok(())}
-+    let p=parse(src).map_err(|_|bad())?;let f=&p.format;let press=f.press.as_deref().ok_or_else(bad)?;
-+    if p.records_damaged || f.sample!=1{return Err(bad())}
-+    for (index,r) in p.records.iter().enumerate().filter(|(_,r)|r.smart){
-+        let (id,q)=contents::placement(src,r,f.big)?;if id!=asset{continue}
-+        let (ux,uy,vx,vy)=(q[2]-q[0],q[3]-q[1],q[6]-q[0],q[7]-q[1]);
-+        let det=ux*vy-uy*vx;
-+        if det.abs()<1e-9 || (q[0]+ux+vx-q[4]).abs()>0.001 || (q[1]+uy+vy-q[5]).abs()>0.001{return Err(bad())}
-+        let left=q.iter().step_by(2).copied().fold(f64::INFINITY,f64::min).floor() as i32;
-+        let right=q.iter().step_by(2).copied().fold(f64::NEG_INFINITY,f64::max).ceil() as i32;
-+        let top=q.iter().skip(1).step_by(2).copied().fold(f64::INFINITY,f64::min).floor() as i32;
-+        let bottom=q.iter().skip(1).step_by(2).copied().fold(f64::NEG_INFINITY,f64::max).ceil() as i32;
-+        let old=r.rect;
-+        let mut rect=Rect{left,top,right,bottom};
-+        if old.width()>0 && old.height()>0{rect.left=left.min(old.left);rect.top=top.min(old.top);rect.right=right.max(old.right);rect.bottom=bottom.max(old.bottom);}
-+        let w=rect.width();let h=rect.height();let n=w.checked_mul(h).filter(|&n|n<=64*1024*1024).ok_or_else(bad)?;
-+        let mut cached=CachedPlacement{rect,ids:Vec::new(),planes:Vec::new()};
-+        for c in r.channels.iter().filter(|c|c.id>=-1){
-+            if c.id>3{return Err(bad())}cached.ids.push(c.id);
-+            let mut plane=vec![if c.id<0{0}else{255};n];
-+            if old.width()>0 && old.height()>0 {
-+                let decoded=decode(src,c,old.width(),old.height(),f.big)?;
-+                for (y,row) in decoded.chunks_exact(old.width()).enumerate(){
-+                    let at=(y+(old.top-rect.top) as usize)*w+(old.left-rect.left) as usize;
-+                    plane[at..at+row.len()].copy_from_slice(row);
++pub fn visit(
++    src: &impl Source,
++    asset: &str,
++    dims: (u32, u32),
++    before: &[u8],
++    after: &[u8],
++    mut callback: impl FnMut(usize, &CachedPlacement, &PrintPress, u32, u32) -> io::Result<()>,
++) -> io::Result<()> {
++    let (cw, ch) = (dims.0 as usize, dims.1 as usize);
++    if cw == 0
++        || ch == 0
++        || cw.checked_mul(ch).and_then(|n| n.checked_mul(4)) != Some(before.len())
++        || before.len() != after.len()
++    {
++        return Err(bad());
++    }
++    if before == after {
++        return Ok(());
++    }
++    let p = parse(src).map_err(|_| bad())?;
++    let f = &p.format;
++    let press = f.press.as_deref().ok_or_else(bad)?;
++    if p.records_damaged || f.sample != 1 {
++        return Err(bad());
++    }
++    for (index, r) in p.records.iter().enumerate().filter(|(_, r)| r.smart) {
++        let (id, q) = contents::placement(src, r, f.big)?;
++        if id != asset {
++            continue;
++        }
++        let (ux, uy, vx, vy) = (q[2] - q[0], q[3] - q[1], q[6] - q[0], q[7] - q[1]);
++        let det = ux * vy - uy * vx;
++        if det.abs() < 1e-9 || (q[0] + ux + vx - q[4]).abs() > 0.001 || (q[1] + uy + vy - q[5]).abs() > 0.001 {
++            return Err(bad());
++        }
++        let left = q.iter().step_by(2).copied().fold(f64::INFINITY, f64::min).floor() as i32;
++        let right = q.iter().step_by(2).copied().fold(f64::NEG_INFINITY, f64::max).ceil() as i32;
++        let top = q.iter().skip(1).step_by(2).copied().fold(f64::INFINITY, f64::min).floor() as i32;
++        let bottom = q.iter().skip(1).step_by(2).copied().fold(f64::NEG_INFINITY, f64::max).ceil() as i32;
++        let old = r.rect;
++        let mut rect = Rect { left, top, right, bottom };
++        if old.width() > 0 && old.height() > 0 {
++            rect.left = left.min(old.left);
++            rect.top = top.min(old.top);
++            rect.right = right.max(old.right);
++            rect.bottom = bottom.max(old.bottom);
++        }
++        let w = rect.width();
++        let h = rect.height();
++        let n = w.checked_mul(h).filter(|&n| n <= 64 * 1024 * 1024).ok_or_else(bad)?;
++        let mut cached = CachedPlacement { rect, ids: Vec::new(), planes: Vec::new() };
++        for c in r.channels.iter().filter(|c| c.id >= -1) {
++            if c.id > 3 {
++                return Err(bad());
++            }
++            cached.ids.push(c.id);
++            let mut plane = vec![if c.id < 0 { 0 } else { 255 }; n];
++            if old.width() > 0 && old.height() > 0 {
++                let decoded = decode(src, c, old.width(), old.height(), f.big)?;
++                for (y, row) in decoded.chunks_exact(old.width()).enumerate() {
++                    let at = (y + (old.top - rect.top) as usize) * w + (old.left - rect.left) as usize;
++                    plane[at..at + row.len()].copy_from_slice(row);
 +                }
 +            }
 +            cached.planes.push(plane);
 +        }
-+        let order=[0,1,2,3].map(|n|cached.ids.iter().position(|&id|id==n));
-+        if order.contains(&None){return Err(bad())}let alpha=cached.ids.iter().position(|&id|id== -1);
-+        let mut changed=false;
-+        for py in top..bottom {
-+            let mut positions=Vec::new();let mut colors=Vec::new();
-+            for px in left..right{
-+                let (x,y)=(f64::from(px)+0.5-q[0],f64::from(py)+0.5-q[1]);
-+                let (sx,sy)=((x*vy-y*vx)/det*cw as f64,(y*ux-x*uy)/det*ch as f64);
-+                if sx < -0.5 || sy < -0.5 || sx>cw as f64+0.5 || sy>ch as f64+0.5{continue}
-+                let a=sample(before,cw,ch,sx,sy);let b=sample(after,cw,ch,sx,sy);if a==b{continue}
-+                let k=(py-rect.top) as usize*w+(px-rect.left) as usize;
-+                if a[3]!=b[3]{if let Some(c)=alpha{cached.planes[c][k]=b[3]}else if b[3]!=255{return Err(bad())}}
-+                if b[3]>0 && (a[..3]!=b[..3] || a[3]==0){positions.push(k);colors.push([b[0],b[1],b[2]]);}
-+                changed=true;
-+            }
-+            if !positions.is_empty(){let mut inks=vec![[0;4];positions.len()];press.separate(&colors,&mut inks);
-+                for (i,ink) in positions.into_iter().zip(inks){for k in 0..4{cached.planes[order[k].unwrap()][i]=ink[k];}}}
++        let order = [0, 1, 2, 3].map(|n| cached.ids.iter().position(|&id| id == n));
++        if order.contains(&None) {
++            return Err(bad());
 +        }
-+        if changed{callback(index,&cached,press,f.width,f.height)?}
-+    }Ok(())
++        let alpha = cached.ids.iter().position(|&id| id == -1);
++        let mut changed = false;
++        for py in top..bottom {
++            let mut positions = Vec::new();
++            let mut colors = Vec::new();
++            for px in left..right {
++                let (x, y) = (f64::from(px) + 0.5 - q[0], f64::from(py) + 0.5 - q[1]);
++                let (sx, sy) = ((x * vy - y * vx) / det * cw as f64, (y * ux - x * uy) / det * ch as f64);
++                if sx < -0.5 || sy < -0.5 || sx > cw as f64 + 0.5 || sy > ch as f64 + 0.5 {
++                    continue;
++                }
++                let a = sample(before, cw, ch, sx, sy);
++                let b = sample(after, cw, ch, sx, sy);
++                if a == b {
++                    continue;
++                }
++                let k = (py - rect.top) as usize * w + (px - rect.left) as usize;
++                if a[3] != b[3] {
++                    if let Some(c) = alpha {
++                        cached.planes[c][k] = b[3]
++                    } else if b[3] != 255 {
++                        return Err(bad());
++                    }
++                }
++                if b[3] > 0 && (a[..3] != b[..3] || a[3] == 0) {
++                    positions.push(k);
++                    colors.push([b[0], b[1], b[2]]);
++                }
++                changed = true;
++            }
++            if !positions.is_empty() {
++                let mut inks = vec![[0; 4]; positions.len()];
++                press.separate(&colors, &mut inks);
++                for (i, ink) in positions.into_iter().zip(inks) {
++                    for k in 0..4 {
++                        cached.planes[order[k].unwrap()][i] = ink[k];
++                    }
++                }
++            }
++        }
++        if changed {
++            callback(index, &cached, press, f.width, f.height)?
++        }
++    }
++    Ok(())
 +}
-+
 diff --git a/crates/engine/src/psd/tests.rs b/crates/engine/src/psd/tests.rs
 index 1c22fd2..95cb8ae 100644
 --- a/crates/engine/src/psd/tests.rs
@@ -7384,135 +7840,413 @@ index 8a2ee9b..e49ffcc 100644
  }
 diff --git a/crates/engine/src/psd/text/native.rs b/crates/engine/src/psd/text/native.rs
 new file mode 100644
-index 0000000..943ef27
+index 0000000..9d411d0
 --- /dev/null
 +++ b/crates/engine/src/psd/text/native.rs
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,403 @@
 +//! Edit the source type runs in place. Each run keeps all its Photoshop properties,
-+ //! including features unknown to the drawing engine, through a change in its words.
++//! including features unknown to the drawing engine, through a change in its words.
 +use super::{Engine, Parser, Style};
-+use crate::psd::{Format,overlay};
-+use serde::{Serialize,Deserialize};
++use crate::psd::{Format, overlay};
++use serde::{Deserialize, Serialize};
 +use std::ops::Range;
 +
-+#[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 +pub struct NativeType {
-+    pub transform:[f64;6], pub runs:Vec<Run>, pub align:i32,
-+    pub warp:String,pub bend:f64,pub bounds:[i32;4],
++    pub transform: [f64; 6],
++    pub runs: Vec<Run>,
++    pub align: i32,
++    pub warp: String,
++    pub bend: f64,
++    pub bounds: [i32; 4],
++    pub story: Option<usize>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub rendered: Option<[i32; 4]>,
 +}
-+#[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 +pub struct Run {
-+    pub text:String,pub font:String,pub size:f64,pub tracking:f64,pub leading:f64,
-+    pub baseline:f64,pub scale:[f64;2],pub ink:Option<[f64;4]>,pub rgb:u32,
++    pub text: String,
++    pub font: String,
++    pub size: f64,
++    pub tracking: f64,
++    pub leading: f64,
++    pub baseline: f64,
++    pub scale: [f64; 2],
++    pub ink: Option<[f64; 4]>,
++    pub rgb: u32,
 +}
-+fn table<'a>(root:&'a Engine,bank:&str,k:&str)->Option<&'a [Engine]>{
-+    match root.at(&["EngineDict",bank,k])?{Engine::List(v)=>Some(v),_=>None}
-+}
-+fn engine_field(data:&[u8])->Option<(Range<usize>,Range<usize>)>{
-+    if data.get(..2)!=Some(&[0,1]) || data.get(50..56)!=Some(&[0,50,0,0,0,16]){return None}
-+    Some((overlay::field_span(data,56,b"EngineData",b"tdta")?,overlay::field_span(data,56,b"Txt ",b"TEXT")?))
-+}
-+pub(in crate::psd) fn read(data:&[u8],f:&Format,bounds:[i32;4])->Option<NativeType>{
-+    let (ed,_)=engine_field(data)?;
-+    let engine=Engine::parse(data.get(ed.start+4..ed.end)?)?;
-+    let text=engine.at(&["EngineDict","Editor","Text"])?.text()?;
-+    let mut units:Vec<u16>=text.encode_utf16().collect();
-+    if units.last()!=Some(&13){return None}
-+    let lens=table(&engine,"StyleRun","RunLengthArray")?;let styles=table(&engine,"StyleRun","RunArray")?;
-+    if lens.is_empty() || lens.len()!=styles.len(){return None}
-+    let normal=Style::of(&engine).normal;
-+    let mut at=0;let mut runs=Vec::new();
-+    for (i,(len,raw)) in lens.iter().zip(styles).enumerate(){
-+        let n=len.number()? as usize;let end=at+n;
-+        let mut v=units.get_mut(at..end)?;
-+        if i+1==lens.len(){if v.last()!=Some(&13){return None}v=&mut v[..n-1]}
-+        let text=String::from_utf16(v).ok()?;at=end;
-+        let style=Style{run:raw.at(&["StyleSheet","StyleSheetData"]),normal};
-+        let font=style.font(&engine)?;
-+        let fill=style.get("FillColor");let kind=fill.and_then(|v|v.get("Type")).and_then(Engine::number);
-+        let values=fill.and_then(|v|v.get("Values"));
-+        let channel=|n|values.and_then(|s|s.item(n)).and_then(Engine::number).unwrap_or(0.);
-+        let ink=(kind==Some(2.)).then(||[channel(1),channel(2),channel(3),channel(4)].map(|v|v*100.));
-+        let rgb=if let Some((press,inks))=f.press.as_ref().zip(ink){press.proof_p3(inks)}
-+            else if kind==Some(1.){let [r,g,b]=[channel(1),channel(2),channel(3)].map(|v|(v*255.).round().clamp(0.,255.) as u32);r<<16|g<<8|b}
-+            else{0};
-+        runs.push(Run{text,font,size:style.number("FontSize").unwrap_or(12.),tracking:style.number("Tracking").unwrap_or(0.),
-+            leading:if style.flag("AutoLeading")==Some(false){style.number("Leading").unwrap_or(0.)}else{0.},
-+            baseline:style.number("BaselineShift").unwrap_or(0.),scale:[style.number("HorizontalScale").unwrap_or(1.),style.number("VerticalScale").unwrap_or(1.)],ink,rgb});
++fn table<'a>(root: &'a Engine, bank: &str, k: &str) -> Option<&'a [Engine]> {
++    match root.at(&["EngineDict", bank, k])? {
++        Engine::List(v) => Some(v),
++        _ => None,
 +    }
-+    if at!=units.len(){return None}
-+    let mut transform=[0.;6];for (i,n) in transform.iter_mut().enumerate(){*n=f64::from_be_bytes(data.get(2+8*i..10+8*i)?.try_into().ok()?);}
-+    let end=overlay::descriptor_end(data,56)?;
-+    if data.get(end..end+6)?!=[0,1,0,0,0,16]{return None}
-+    let mut reader=crate::psd::Reader{bytes:data,at:end+6};
-+    let warp=super::descriptor(&mut reader,0)?;
-+    let style=match warp.get(b"warpStyle"){Some(super::Item::Enum(v))=>String::from_utf8(v.to_vec()).ok()?,_=>"warpNone".into()};
-+    let bend=match warp.get(b"warpValue"){Some(super::Item::Number(v))=>*v,_=>0.};
-+    Some(NativeType{transform,runs,bounds,warp:style,bend,align:super::paragraph(&engine,"Justification").unwrap_or(0.) as i32})
++}
++fn engine_field(data: &[u8]) -> Option<(Range<usize>, Range<usize>)> {
++    if data.get(..2) != Some(&[0, 1]) || data.get(50..56) != Some(&[0, 50, 0, 0, 0, 16]) {
++        return None;
++    }
++    Some((overlay::field_span(data, 56, b"EngineData", b"tdta")?, overlay::field_span(data, 56, b"Txt ", b"TEXT")?))
++}
++pub(in crate::psd) fn read(data: &[u8], f: &Format, bounds: [i32; 4]) -> Option<NativeType> {
++    let (ed, _) = engine_field(data)?;
++    let engine = Engine::parse(data.get(ed.start + 4..ed.end)?)?;
++    let text = engine.at(&["EngineDict", "Editor", "Text"])?.text()?;
++    let mut units: Vec<u16> = text.encode_utf16().collect();
++    if units.last() != Some(&13) {
++        return None;
++    }
++    let lens = table(&engine, "StyleRun", "RunLengthArray")?;
++    let styles = table(&engine, "StyleRun", "RunArray")?;
++    if lens.is_empty() || lens.len() != styles.len() {
++        return None;
++    }
++    let normal = Style::of(&engine).normal;
++    let mut at = 0;
++    let mut runs = Vec::new();
++    for (i, (len, raw)) in lens.iter().zip(styles).enumerate() {
++        let n = len.number()? as usize;
++        let end = at + n;
++        let mut v = units.get_mut(at..end)?;
++        if i + 1 == lens.len() {
++            if v.last() != Some(&13) {
++                return None;
++            }
++            v = &mut v[..n - 1]
++        }
++        let text = String::from_utf16(v).ok()?;
++        at = end;
++        let style = Style { run: raw.at(&["StyleSheet", "StyleSheetData"]), normal };
++        let font = style.font(&engine)?;
++        let fill = style.get("FillColor");
++        let kind = fill.and_then(|v| v.get("Type")).and_then(Engine::number);
++        let values = fill.and_then(|v| v.get("Values"));
++        let channel = |n| values.and_then(|s| s.item(n)).and_then(Engine::number).unwrap_or(0.);
++        let ink = (kind == Some(2.)).then(|| [channel(1), channel(2), channel(3), channel(4)].map(|v| v * 100.));
++        let rgb = if let Some((press, inks)) = f.press.as_ref().zip(ink) {
++            press.proof_p3(inks)
++        } else if kind == Some(1.) {
++            let [r, g, b] = [channel(1), channel(2), channel(3)].map(|v| (v * 255.).round().clamp(0., 255.) as u32);
++            r << 16 | g << 8 | b
++        } else {
++            0
++        };
++        runs.push(Run {
++            text,
++            font,
++            size: style.number("FontSize").unwrap_or(12.),
++            tracking: style.number("Tracking").unwrap_or(0.),
++            leading: if style.flag("AutoLeading") == Some(false) { style.number("Leading").unwrap_or(0.) } else { 0. },
++            baseline: style.number("BaselineShift").unwrap_or(0.),
++            scale: [style.number("HorizontalScale").unwrap_or(1.), style.number("VerticalScale").unwrap_or(1.)],
++            ink,
++            rgb,
++        });
++    }
++    if at != units.len() {
++        return None;
++    }
++    let mut transform = [0.; 6];
++    for (i, n) in transform.iter_mut().enumerate() {
++        *n = f64::from_be_bytes(data.get(2 + 8 * i..10 + 8 * i)?.try_into().ok()?);
++    }
++    let end = overlay::descriptor_end(data, 56)?;
++    if data.get(end..end + 6)? != [0, 1, 0, 0, 0, 16] {
++        return None;
++    }
++    let mut reader = crate::psd::Reader { bytes: data, at: end + 6 };
++    let warp = super::descriptor(&mut reader, 0)?;
++    let style = match warp.get(b"warpStyle") {
++        Some(super::Item::Enum(v)) => String::from_utf8(v.to_vec()).ok()?,
++        _ => "warpNone".into(),
++    };
++    let bend = match warp.get(b"warpValue") {
++        Some(super::Item::Number(v)) => *v,
++        _ => 0.,
++    };
++    let story = overlay::field_span(data, 56, b"TextIndex", b"long")
++        .and_then(|r| i32::from_be_bytes(data.get(r)?.try_into().ok()?).try_into().ok());
++    Some(NativeType {
++        transform,
++        runs,
++        bounds,
++        warp: style,
++        bend,
++        story,
++        rendered: None,
++        align: super::paragraph(&engine, "Justification").unwrap_or(0.) as i32,
++    })
 +}
 +
 +/// Spans refer to the original serialized dictionary, including nested opaque values.
-+fn key(bytes:&[u8],at:usize,keys:&[&str])->Option<Range<usize>>{
-+    let mut p=Parser{bytes,at};p.skip_space();let start=p.at;
-+    let Some((first,tail))=keys.split_first() else {p.value(0)?;return Some(start..p.at)};
-+    if !p.starts(b"<<"){return None}p.at+=2;
-+    loop {p.skip_space();if p.peek()?!=b'/'{return None}p.at+=1;let yes=p.word()==first.as_bytes();p.skip_space();
-+        if yes{return key(bytes,p.at,tail)}p.value(0)?;}
-+}
-+fn items(bytes:&[u8],r:Range<usize>)->Option<Vec<Range<usize>>>{
-+    let mut p=Parser{bytes,at:r.start};if p.peek()?!=b'['{return None}p.at+=1;let mut result=Vec::new();
-+    loop{p.skip_space();if p.peek()?==b']'{return Some(result)}let start=p.at;p.value(0)?;result.push(start..p.at);}
-+}
-+fn string(s:&str)->Vec<u8>{
-+    let mut out=vec![b'(',0xFE,0xFF];for b in s.encode_utf16().flat_map(u16::to_be_bytes){
-+        if matches!(b,b'(' | b')' | b'\\'){out.push(b'\\')}out.push(b);
-+    }out.push(b')');out
-+}
-+fn array(v:impl Iterator<Item=usize>)->Vec<u8>{format!("[ {} ]",v.map(|n|n.to_string()).collect::<Vec<_>>().join(" ")).into_bytes()}
-+fn splice(data:&[u8],mut changes:Vec<(Range<usize>,Vec<u8>)>)->Vec<u8>{
-+    changes.sort_by_key(|v|v.0.start);let mut out=data.to_vec();for (range,v) in changes.into_iter().rev(){out.splice(range,v);}out
-+}
-+pub(in crate::psd) fn update(data:&[u8],old:&NativeType,new:&NativeType)->Option<Vec<u8>>{
-+    if old.transform!=new.transform || old.align!=new.align || old.runs.len()!=new.runs.len(){return None}
-+    let (ed,txt)=engine_field(data)?;let engine=data.get(ed.start+4..ed.end)?;
-+    let mut replacement=String::new();let mut lengths=Vec::new();let mut old_pos=0;let mut source_for=Vec::new();
-+    for (a,b) in old.runs.iter().zip(&new.runs){
-+        if (Run{text:b.text.clone(),..a.clone()})!=*b || b.text.contains('\0'){return None}
-+        let orig:Vec<u16>=a.text.encode_utf16().collect();let dest:Vec<u16>=b.text.encode_utf16().collect();
-+        let pre=orig.iter().zip(&dest).take_while(|(a,b)|a==b).count();
-+        let suf=orig[pre..].iter().rev().zip(dest[pre..].iter().rev()).take_while(|(a,b)|a==b).count();
-+        for j in 0..dest.len(){let offset=if j<pre{j}else if j>=dest.len()-suf{orig.len()-(dest.len()-j)}else{pre.min(orig.len().saturating_sub(1))};source_for.push(old_pos+offset);}
-+        old_pos+=orig.len();lengths.push(dest.len());replacement.push_str(&b.text);
++fn key(bytes: &[u8], at: usize, keys: &[&str]) -> Option<Range<usize>> {
++    let mut p = Parser { bytes, at };
++    p.skip_space();
++    let start = p.at;
++    let Some((first, tail)) = keys.split_first() else {
++        p.value(0)?;
++        return Some(start..p.at);
++    };
++    if !p.starts(b"<<") {
++        return None;
 +    }
-+    source_for.push(old_pos);*lengths.last_mut()?+=1;
-+    let mut editor=replacement.clone();editor.push('\r');
-+    let mut changes=vec![
-+        (key(engine,0,&["EngineDict","Editor","Text"])?,string(&editor)),
-+        (key(engine,0,&["EngineDict","StyleRun","RunLengthArray"])?,array(lengths.into_iter())),
++    p.at += 2;
++    loop {
++        p.skip_space();
++        if p.peek()? != b'/' {
++            return None;
++        }
++        p.at += 1;
++        let yes = p.word() == first.as_bytes();
++        p.skip_space();
++        if yes {
++            return key(bytes, p.at, tail);
++        }
++        p.value(0)?;
++    }
++}
++fn items(bytes: &[u8], r: Range<usize>) -> Option<Vec<Range<usize>>> {
++    let mut p = Parser { bytes, at: r.start };
++    if p.peek()? != b'[' {
++        return None;
++    }
++    p.at += 1;
++    let mut result = Vec::new();
++    loop {
++        p.skip_space();
++        if p.peek()? == b']' {
++            return Some(result);
++        }
++        let start = p.at;
++        p.value(0)?;
++        result.push(start..p.at);
++    }
++}
++fn string(s: &str) -> Vec<u8> {
++    let mut out = vec![b'(', 0xFE, 0xFF];
++    for b in s.encode_utf16().flat_map(u16::to_be_bytes) {
++        if matches!(b, b'(' | b')' | b'\\') {
++            out.push(b'\\')
++        }
++        out.push(b);
++    }
++    out.push(b')');
++    out
++}
++fn array(v: impl Iterator<Item = usize>) -> Vec<u8> {
++    format!("[ {} ]", v.map(|n| n.to_string()).collect::<Vec<_>>().join(" ")).into_bytes()
++}
++fn splice(data: &[u8], mut changes: Vec<(Range<usize>, Vec<u8>)>) -> Vec<u8> {
++    changes.sort_by_key(|v| v.0.start);
++    let mut out = data.to_vec();
++    for (range, v) in changes.into_iter().rev() {
++        out.splice(range, v);
++    }
++    out
++}
++pub(in crate::psd) fn update(data: &[u8], old: &NativeType, new: &NativeType) -> Option<Vec<u8>> {
++    if old.transform != new.transform || old.align != new.align || old.runs.len() != new.runs.len() {
++        return None;
++    }
++    let (ed, txt) = engine_field(data)?;
++    let engine = data.get(ed.start + 4..ed.end)?;
++    let mut replacement = String::new();
++    let mut lengths = Vec::new();
++    let mut old_pos = 0;
++    let mut source_for = Vec::new();
++    for (a, b) in old.runs.iter().zip(&new.runs) {
++        if (Run { text: b.text.clone(), ..a.clone() }) != *b || b.text.contains('\0') {
++            return None;
++        }
++        let orig: Vec<u16> = a.text.encode_utf16().collect();
++        let dest: Vec<u16> = b.text.encode_utf16().collect();
++        let pre = orig.iter().zip(&dest).take_while(|(a, b)| a == b).count();
++        let suf = orig[pre..].iter().rev().zip(dest[pre..].iter().rev()).take_while(|(a, b)| a == b).count();
++        for j in 0..dest.len() {
++            let offset = if j < pre {
++                j
++            } else if j >= dest.len() - suf {
++                orig.len() - (dest.len() - j)
++            } else {
++                pre.min(orig.len().saturating_sub(1))
++            };
++            source_for.push(old_pos + offset);
++        }
++        old_pos += orig.len();
++        lengths.push(dest.len());
++        replacement.push_str(&b.text);
++    }
++    source_for.push(old_pos);
++    *lengths.last_mut()? += 1;
++    let mut editor = replacement.clone();
++    editor.push('\r');
++    let mut changes = vec![
++        (key(engine, 0, &["EngineDict", "Editor", "Text"])?, string(&editor)),
++        (key(engine, 0, &["EngineDict", "StyleRun", "RunLengthArray"])?, array(lengths.into_iter())),
 +    ];
-+    let original=Engine::parse(engine)?;
-+    let par=table(&original,"ParagraphRun","RunLengthArray")?;
-+    let values=items(engine,key(engine,0,&["EngineDict","ParagraphRun","RunArray"])?)?;
-+    if par.len()!=values.len() || par.is_empty(){return None}
-+    let mut breaks=Vec::new();let mut total=0;for n in par{total+=n.number()? as usize;breaks.push(total);}
-+    if total!=old_pos+1{return None}
-+    let mut new_lengths=Vec::new();let mut indices=Vec::new();let mut start=0;
-+    for (i,u) in editor.encode_utf16().enumerate(){if u==13{
-+        new_lengths.push(i+1-start);
-+        indices.push(breaks.partition_point(|&limit|limit<=source_for[start]).min(values.len()-1));start=i+1;
-+    }}
-+    changes.push((key(engine,0,&["EngineDict","ParagraphRun","RunLengthArray"])?,array(new_lengths.into_iter())));
-+    if indices.iter().copied().ne(0..values.len()){
-+        let mut pars=b"[ ".to_vec();for i in indices{pars.extend(&engine[values[i].clone()]);pars.push(b' ')}pars.push(b']');
-+        changes.push((key(engine,0,&["EngineDict","ParagraphRun","RunArray"])?,pars));
++    let original = Engine::parse(engine)?;
++    let par = table(&original, "ParagraphRun", "RunLengthArray")?;
++    let values = items(engine, key(engine, 0, &["EngineDict", "ParagraphRun", "RunArray"])?)?;
++    if par.len() != values.len() || par.is_empty() {
++        return None;
 +    }
-+    let new_engine=splice(engine,changes);
-+    let mut ed_block=(new_engine.len() as u32).to_be_bytes().to_vec();ed_block.extend(new_engine);
-+    let mut text=(replacement.encode_utf16().count() as u32+1).to_be_bytes().to_vec();
++    let mut breaks = Vec::new();
++    let mut total = 0;
++    for n in par {
++        total += n.number()? as usize;
++        breaks.push(total);
++    }
++    if total != old_pos + 1 {
++        return None;
++    }
++    let mut new_lengths = Vec::new();
++    let mut indices = Vec::new();
++    let mut start = 0;
++    for (i, u) in editor.encode_utf16().enumerate() {
++        if u == 13 {
++            new_lengths.push(i + 1 - start);
++            indices.push(breaks.partition_point(|&limit| limit <= source_for[start]).min(values.len() - 1));
++            start = i + 1;
++        }
++    }
++    changes.push((key(engine, 0, &["EngineDict", "ParagraphRun", "RunLengthArray"])?, array(new_lengths.into_iter())));
++    if indices.iter().copied().ne(0..values.len()) {
++        let mut pars = b"[ ".to_vec();
++        for i in indices {
++            pars.extend(&engine[values[i].clone()]);
++            pars.push(b' ')
++        }
++        pars.push(b']');
++        changes.push((key(engine, 0, &["EngineDict", "ParagraphRun", "RunArray"])?, pars));
++    }
++    let new_engine = splice(engine, changes);
++    let mut ed_block = (new_engine.len() as u32).to_be_bytes().to_vec();
++    ed_block.extend(new_engine);
++    let mut text = (replacement.encode_utf16().count() as u32 + 1).to_be_bytes().to_vec();
 +    text.extend(replacement.encode_utf16().chain(std::iter::once(0)).flat_map(u16::to_be_bytes));
-+    Some(splice(data,vec![(ed,ed_block),(txt,text)]))
++    Some(splice(data, vec![(ed, ed_block), (txt, text)]))
 +}
 +
++/// Photoshop stores the stories it actively edits in a document-wide type engine
++/// dictionary as well as in each TySh block. TextIndex identifies even identical words.
++pub(in crate::psd) fn update_stories(raw: &[u8], edits: &[(usize, &NativeType, &NativeType)]) -> Option<Vec<u8>> {
++    let mut wrapped = b"<< ".to_vec();
++    wrapped.extend(raw);
++    wrapped.extend(b" >>");
++    let s = items(&wrapped, key(&wrapped, 0, &["1", "1"])?)?;
++    let mut changes = Vec::new();
++    let mut seen = std::collections::BTreeSet::new();
++    for &(i, old, new) in edits {
++        if !seen.insert(i) {
++            return None;
++        }
++        let story = s.get(i)?.start;
++        let text = key(&wrapped, story, &["0", "0"])?;
++        let original = old.runs.iter().map(|r| r.text.as_str()).collect::<String>() + "\r";
++        let updated = new.runs.iter().map(|r| r.text.as_str()).collect::<String>() + "\r";
++        if Engine::parse(&wrapped[text.clone()])?.text()? != original {
++            return None;
++        }
++        changes.push((text, string(&updated)));
++        let style = items(&wrapped, key(&wrapped, story, &["0", "6", "0"])?)?;
++        let source: Vec<usize> = old
++            .runs
++            .iter()
++            .enumerate()
++            .map(|(j, r)| r.text.encode_utf16().count() + usize::from(j + 1 == old.runs.len()))
++            .collect();
++        let sizes: Vec<usize> = new
++            .runs
++            .iter()
++            .enumerate()
++            .map(|(j, r)| r.text.encode_utf16().count() + usize::from(j + 1 == new.runs.len()))
++            .collect();
++        // The global engine can split the same style into more segments than TySh.
++        // Preserve those segments and map their boundaries through the actual run edits.
++        let mut owner = Vec::new();
++        let mut pos = 0;
++        for (a, b) in old.runs.iter().zip(&new.runs) {
++            let x: Vec<_> = a.text.encode_utf16().collect();
++            let y: Vec<_> = b.text.encode_utf16().collect();
++            let pre = x.iter().zip(&y).take_while(|(x, y)| x == y).count();
++            let suf = x[pre..].iter().rev().zip(y[pre..].iter().rev()).take_while(|(x, y)| x == y).count();
++            for k in 0..y.len() {
++                owner.push(
++                    pos + if k < pre {
++                        k
++                    } else if k >= y.len() - suf {
++                        x.len() - (y.len() - k)
++                    } else {
++                        pre.min(x.len().saturating_sub(1))
++                    },
++                );
++            }
++            pos += x.len();
++        }
++        owner.push(pos);
++        let read_len = |r: &Range<usize>| -> Option<usize> {
++            Engine::parse(&wrapped[key(&wrapped, r.start, &["1"])?])?.number().map(|v| v as usize)
++        };
++        let oldlens = style.iter().map(read_len).collect::<Option<Vec<_>>>()?;
++        let mapped = if oldlens == source {
++            sizes
++        } else {
++            if oldlens.iter().sum::<usize>() != pos + 1 {
++                return None;
++            }
++            let mut end = 0;
++            oldlens
++                .iter()
++                .map(|n| {
++                    end += n;
++                    owner.iter().filter(|&&x| x >= end - n && x < end).count()
++                })
++                .collect()
++        };
++        for (item, len) in style.iter().zip(mapped) {
++            changes.push((key(&wrapped, item.start, &["1"])?, len.to_string().into_bytes()));
++        }
++        let mut counts = Vec::new();
++        let mut first = 0;
++        for (j, u) in updated.encode_utf16().enumerate() {
++            if u == 13 {
++                counts.push((first, j - first + 1));
++                first = j + 1;
++            }
++        }
++        for route in [&["0", "5", "0"][..], &["1", "1", "0"][..]] {
++            let Some(list) = key(&wrapped, story, route) else { continue };
++            let records = items(&wrapped, list.clone())?;
++            if records.is_empty() {
++                continue;
++            }
++            let lengths = records.iter().map(read_len).collect::<Option<Vec<_>>>()?;
++            if lengths.iter().sum::<usize>() != pos + 1 {
++                return None;
++            }
++            let mut end = 0;
++            let ends: Vec<_> = lengths
++                .iter()
++                .map(|n| {
++                    end += n;
++                    end
++                })
++                .collect();
++            let mut out = b"[ ".to_vec();
++            for &(a, n) in &counts {
++                let src = &records[ends.partition_point(|&x| x <= owner[a]).min(records.len() - 1)];
++                let field = key(&wrapped, src.start, &["1"])?;
++                out.extend(&wrapped[src.start..field.start]);
++                out.extend(n.to_string().bytes());
++                out.extend(&wrapped[field.end..src.end]);
++                out.push(b' ');
++            }
++            out.push(b']');
++            changes.push((list, out));
++        }
++    }
++    let out = splice(&wrapped, changes);
++    Some(out[3..out.len() - 3].to_vec())
++}
 diff --git a/crates/engine/tests/large_document_return.rs b/crates/engine/tests/large_document_return.rs
 new file mode 100644
 index 0000000..d942d0d
@@ -11577,7 +12311,7 @@ index 0000000..dda6c17
 +    }
 +}
 diff --git a/ios/ProCraft/LayersPanel.swift b/ios/ProCraft/LayersPanel.swift
-index 4467be3..47561a2 100644
+index 4467be3..df28e76 100644
 --- a/ios/ProCraft/LayersPanel.swift
 +++ b/ios/ProCraft/LayersPanel.swift
 @@ -2,6 +2,17 @@ import PhotosUI
@@ -12075,9 +12809,27 @@ index 4467be3..47561a2 100644
      let onTap: () -> Void
      let onBlend: () -> Void
      /// On a model: how far in it sits under its mesh, what it says under its name, the button that
-@@ -1524,13 +1683,14 @@ private struct LayerRow: View {
-                 .padding(.leading, 4)
-                 .offset(y: mask ? 2 : masked ? -2 : 0)
+@@ -1520,17 +1679,29 @@ private struct LayerRow: View {
+                 PcIconView(PcIcons.clip, size: 16, color: ink)
+             }
+             // a mask's thumbnail and its layer's join into one, rounded only at the outer corners
+-            Thumb(model: model, layer: l, top: !masked, bottom: !mask, held: held)
+-                .padding(.leading, 4)
+-                .offset(y: mask ? 2 : masked ? -2 : 0)
++            if l.importedSmartObject || l.nativeType || l.nativeShape || !l.nativeAdjustmentKind.isEmpty {
++                Thumb(model:model,layer:l,top:!masked,bottom:!mask,held:held)
++                    .padding(.leading,4).offset(y:mask ? 2 : masked ? -2 : 0)
++                    .contentShape(Rectangle())
++                    .gesture(TapGesture(count:2).onEnded {
++                        if l.importedSmartObject {model.openEmbedded(l)}
++                        else if l.nativeType {model.openNativeType(l)}
++                        else if l.nativeShape {model.openNativeShape(l)}
++                        else {model.openNativeAdjustment(l)}
++                    }.exclusively(before:TapGesture().onEnded {onTap()}))
++            } else {
++                Thumb(model:model,layer:l,top:!masked,bottom:!mask,held:held)
++                    .padding(.leading,4).offset(y:mask ? 2 : masked ? -2 : 0)
++            }
              ZStack(alignment: .leading) {
 -                LockedName(layer: l, ink: ink, renaming: renaming, onRenamed: onRenamed)
 +                LockedName(layer: l, ink: ink,
@@ -12092,7 +12844,7 @@ index 4467be3..47561a2 100644
                          .offset(y: 17.5)
                  }
              }
-@@ -1549,21 +1709,24 @@ private struct LayerRow: View {
+@@ -1549,21 +1720,24 @@ private struct LayerRow: View {
              if mask {
                  Spacer().frame(width: 36)
              } else {
@@ -12123,7 +12875,7 @@ index 4467be3..47561a2 100644
          .background(RowFill(shape: shape, fill: fill, layer: l))
          .contentShape(Rectangle())
          .onTapGesture(perform: onTap)
-@@ -1605,9 +1768,54 @@ private func blendLetters(_ model: CanvasModel, _ blend: UInt32) -> String {
+@@ -1605,9 +1779,54 @@ private func blendLetters(_ model: CanvasModel, _ blend: UInt32) -> String {
      return String(words[0].prefix(1)) + words[1].prefix(1).lowercased()
  }
  
@@ -12180,7 +12932,7 @@ index 4467be3..47561a2 100644
      let model: CanvasModel
      let layer: LayerInfo
      let fill: Color
-@@ -1615,7 +1823,7 @@ private struct VisibilityBox: View {
+@@ -1615,7 +1834,7 @@ private struct VisibilityBox: View {
  
      var body: some View {
          CheckBox(checked: layer.visible && !layer.soloedOut, fill: fill)
@@ -12189,7 +12941,7 @@ index 4467be3..47561a2 100644
              .contentShape(Rectangle())
              .onTapGesture { model.toggleVisible(layer) }
              .onLongPressGesture { model.toggleSolo(layer) }
-@@ -1626,12 +1834,14 @@ private struct VisibilityBox: View {
+@@ -1626,12 +1845,14 @@ private struct VisibilityBox: View {
  /// a window on its layers' rows drawn small; its name, its open or closed arrow and its box. Held
  /// over by a dragged row long enough to take it (`held`), the line or window is outlined.
  private struct GroupRow: View, Animatable {
@@ -12206,7 +12958,7 @@ index 4467be3..47561a2 100644
      let held: Bool
      /// 0 open, 1 closed, between as it opens or closes.
      var closed: CGFloat
-@@ -1651,10 +1861,10 @@ private struct GroupRow: View, Animatable {
+@@ -1651,10 +1872,10 @@ private struct GroupRow: View, Animatable {
          HStack(spacing: 0) {
              window
                  .fill(groupLine)
@@ -12219,7 +12971,7 @@ index 4467be3..47561a2 100644
                      }
                  }
                  .clipShape(window)
-@@ -1664,17 +1874,26 @@ private struct GroupRow: View, Animatable {
+@@ -1664,17 +1885,26 @@ private struct GroupRow: View, Animatable {
                      }
                  }
                  .padding(.leading, 4)
@@ -12251,7 +13003,7 @@ index 4467be3..47561a2 100644
          .frame(maxWidth: .infinity)
          .frame(height: height)
          .background(RowFill(shape: shape, fill: l.current ? Pc.rowSelected : l.picked ? pickedRow : Pc.layerRow, layer: l))
-@@ -1689,16 +1908,21 @@ private struct GroupRow: View, Animatable {
+@@ -1689,16 +1919,21 @@ private struct GroupRow: View, Animatable {
  private struct GroupContents: View {
      let model: CanvasModel
      let group: LayerInfo
@@ -12275,7 +13027,7 @@ index 4467be3..47561a2 100644
          .offset(x: 1, y: 1)
          .allowsHitTesting(false)
      }
-@@ -1719,6 +1943,9 @@ private struct MiniRow: View {
+@@ -1719,6 +1954,9 @@ private struct MiniRow: View {
          let chosen = l.current || l.picked
          let ink = chosen ? Color.white : Pc.panelTitle
          HStack(spacing: 0) {
@@ -12285,7 +13037,7 @@ index 4467be3..47561a2 100644
              if group {
                  RoundedRectangle(cornerRadius: 2, style: .circular)
                      .fill(groupLine)
-@@ -1743,6 +1970,9 @@ private struct MiniRow: View {
+@@ -1743,6 +1981,9 @@ private struct MiniRow: View {
              } else if mask {
                  Spacer().frame(width: 36)
              } else {
@@ -12295,7 +13047,7 @@ index 4467be3..47561a2 100644
                  Text(verbatim: blendLetters(model, l.blend))
                      .font(.system(size: 14, weight: .semibold))
                      .foregroundStyle(l.locked && !chosen ? lockedLetter : ink)
-@@ -1753,20 +1983,20 @@ private struct MiniRow: View {
+@@ -1753,20 +1994,20 @@ private struct MiniRow: View {
                  .frame(width: 44, height: 47)
              Spacer().frame(width: 8)
          }
@@ -12321,7 +13073,7 @@ index 4467be3..47561a2 100644
  
      var body: some View {
          ZStack(alignment: .leading) {
-@@ -1774,17 +2004,18 @@ private struct LockedName: View {
+@@ -1774,17 +2015,18 @@ private struct LockedName: View {
                  PcIconView(PcIcons.lockRow, size: 17, color: ink)
                      .offset(x: 3)
              }
@@ -12351,7 +13103,7 @@ index 4467be3..47561a2 100644
              .padding(.trailing, 6)
          }
      }
-@@ -1794,6 +2025,7 @@ private struct LockedName: View {
+@@ -1794,6 +2036,7 @@ private struct LockedName: View {
  /// grey, white for a mask, a checkerboard with alpha lock; a text layer's is its glyph. `top` and
  /// `bottom` say which corners are rounded.
  private struct Thumb: View {
@@ -12359,7 +13111,7 @@ index 4467be3..47561a2 100644
      let model: CanvasModel
      let layer: LayerInfo
      let top: Bool
-@@ -1815,18 +2047,32 @@ private struct Thumb: View {
+@@ -1815,18 +2058,32 @@ private struct Thumb: View {
                  Rectangle().fill(layer.kind == .mask ? Color.white : Pc.thumbBackground)
              }
              if layer.text {
@@ -12396,7 +13148,7 @@ index 4467be3..47561a2 100644
                  ZStack {
                      RoundedRectangle(cornerRadius: 4, style: .circular).fill(pluginBadgeBehind)
                      PluginBadgeView(badge: badge, ink: .white, width: 1.5)
-@@ -1842,6 +2088,9 @@ private struct Thumb: View {
+@@ -1842,6 +2099,9 @@ private struct Thumb: View {
              }
          }
          .clipShape(shape)
@@ -12406,7 +13158,7 @@ index 4467be3..47561a2 100644
      }
  }
  
-@@ -1890,6 +2139,7 @@ struct CheckBox: View {
+@@ -1890,6 +2150,7 @@ struct CheckBox: View {
  
  /// The background colour's row: its swatch (none shown while hidden) and its visibility box.
  private struct BackgroundRow: View {
@@ -12414,7 +13166,7 @@ index 4467be3..47561a2 100644
      let model: CanvasModel
  
      var body: some View {
-@@ -1900,10 +2150,10 @@ private struct BackgroundRow: View {
+@@ -1900,10 +2161,10 @@ private struct BackgroundRow: View {
              HStack(spacing: 0) {
                  RoundedRectangle(cornerRadius: 14, style: .circular)
                      .fill(swatch)
@@ -12427,7 +13179,7 @@ index 4467be3..47561a2 100644
                      .foregroundStyle(Pc.panelTitle)
                      .lineLimit(1)
                      .padding(.leading, 14)
-@@ -1912,10 +2162,10 @@ private struct BackgroundRow: View {
+@@ -1912,10 +2173,10 @@ private struct BackgroundRow: View {
              .contentShape(Rectangle())
              .onTapGesture { model.pickBackground() }
              CheckBox(checked: bg.visible, fill: Pc.checkFill)
@@ -12730,10 +13482,10 @@ index 0000000..cd35eaa
 +
 diff --git a/ios/ProCraft/NativeTypeEditor.swift b/ios/ProCraft/NativeTypeEditor.swift
 new file mode 100644
-index 0000000..1d5ae93
+index 0000000..1cc3128
 --- /dev/null
 +++ b/ios/ProCraft/NativeTypeEditor.swift
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,211 @@
 +import CoreText
 +import SwiftUI
 +import UniformTypeIdentifiers
@@ -12744,6 +13496,7 @@ index 0000000..1d5ae93
 +    var align: Int
 +    var warp: String
 +    var bend: Double
++    var rendered:[Int]?
 +    var bounds: [Int]
 +    struct TypeRun: Codable {
 +        var text: String
@@ -12850,8 +13603,9 @@ index 0000000..1d5ae93
 +        let old=try glyphs(original,fallback:fallback), draw=try glyphs(next,fallback:fallback)
 +        func bounds(_ glyphs:[Glyph])->CGRect {glyphs.reduce(CGRect.null){$0.union($1.path.boundingBoxOfPath)}}
 +        let reference=bounds(old)
-+        let offset = reference.isNull ? CGPoint.zero : CGPoint(x:CGFloat(original.bounds[0])-reference.minX,
-+                                                               y:CGFloat(original.bounds[1])-reference.minY)
++        let saved=original.rendered ?? original.bounds
++        let offset = reference.isNull ? CGPoint.zero : CGPoint(x:CGFloat(saved[0])-reference.minX,
++                                                               y:CGFloat(saved[1])-reference.minY)
 +        let rect=bounds(draw).offsetBy(dx:offset.x,dy:offset.y).insetBy(dx:-1,dy:-1).integral.intersection(CGRect(origin:.zero,size:size))
 +        if rect.isNull || rect.isEmpty {return Pixels(rect:.zero,bytes:Data())}
 +        let w=Int(rect.width),h=Int(rect.height)
