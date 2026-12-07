@@ -7808,7 +7808,7 @@ index 0000000..079f943
 +    Ok(())
 +}
 diff --git a/crates/engine/src/psd/tests.rs b/crates/engine/src/psd/tests.rs
-index 1c22fd2..7217e93 100644
+index 1c22fd2..9024ed9 100644
 --- a/crates/engine/src/psd/tests.rs
 +++ b/crates/engine/src/psd/tests.rs
 @@ -1,6 +1,70 @@
@@ -8003,7 +8003,28 @@ index 1c22fd2..7217e93 100644
      assert_eq!((unnamed.parent, feathered.parent), (Some(folder.id), Some(folder.id)));
  }
  
-@@ -1019,7 +1172,7 @@ fn past_the_layer_cap_the_whole_file_is_turned_away() {
+@@ -862,7 +1015,7 @@ fn a_layer_far_off_the_canvas_or_huge_brings_only_what_is_on_it() {
+         pack: Some(Pack::Rle),
+         ..Raw::default()
+     };
+-    // wholly off the canvas, of no size, and wider than any layer is: left out
++    // The empty paint record stays in the panel. Off-canvas and oversized data stays on disk.
+     let away = Raw { rect: [100, -100, 102, -98], name: "Away", ..Raw::default() }.filled([1, 2, 3, 255]);
+     let none = Raw { rect: [3, 3, 3, 3], name: "None", ..Raw::default() }.filled([1, 2, 3, 255]);
+     let too_wide = Raw {
+@@ -876,7 +1029,10 @@ fn a_layer_far_off_the_canvas_or_huge_brings_only_what_is_on_it() {
+     let counted = Counted::new(&bytes);
+     let art = open(&counted).unwrap();
+     let names: Vec<&str> = art.document.layers().iter().map(|l| l.name.as_str()).collect();
+-    assert_eq!(names, ["Base", "Wide"]);
++    assert_eq!(names, ["Base", "Wide", "None"]);
++    let empty_id = art.document.layers()[2].id;
++    assert!(!art.layers_with_pixels().contains(&empty_id));
++    assert!(art.source_record(empty_id).is_some());
+     let id = art.document.layers()[1].id;
+     let px = art.pixels(id).unwrap();
+     for y in 0..h as usize {
+@@ -1019,7 +1175,7 @@ fn past_the_layer_cap_the_whole_file_is_turned_away() {
      // five with pixels: the base, three layers and a mask; four when the base is the background
      for (bottom, count) in [(two, 5), (plain, 4)] {
          let bytes = raw_psd(w, h, &records(bottom), [0; 4]);
@@ -8012,7 +8033,7 @@ index 1c22fd2..7217e93 100644
          let doc = opened(count).unwrap();
          assert_eq!(doc.pixel_layer_ids().count(), count);
          assert_eq!(opened(count - 1).err(), Some(PsdError::TooManyLayers(count - 1)));
-@@ -1027,6 +1180,41 @@ fn past_the_layer_cap_the_whole_file_is_turned_away() {
+@@ -1027,6 +1183,41 @@ fn past_the_layer_cap_the_whole_file_is_turned_away() {
      }
  }
  
@@ -8088,10 +8109,10 @@ index 8a2ee9b..e49ffcc 100644
  }
 diff --git a/crates/engine/src/psd/text/native.rs b/crates/engine/src/psd/text/native.rs
 new file mode 100644
-index 0000000..dc2385c
+index 0000000..f9b9831
 --- /dev/null
 +++ b/crates/engine/src/psd/text/native.rs
-@@ -0,0 +1,512 @@
+@@ -0,0 +1,511 @@
 +//! Edit the source type runs in place. Each run keeps all its Photoshop properties,
 +//! including features unknown to the drawing engine, through a change in its words.
 +use super::{Engine, Parser, Style};
@@ -8313,8 +8334,6 @@ index 0000000..dc2385c
 +    }
 +}
 +
-+/// Touch just the selected native style's supplied numeric fields and keep the rest of
-+/// its serialized properties, including font axes and shaping features.
 +// Photoshop's global type engine rejects long floating-point literals. Use the
 +// compact decimal notation its own type writer uses, including for CMYK values.
 +fn engine_decimal(value: f64) -> Vec<u8> {
@@ -8336,6 +8355,7 @@ index 0000000..dc2385c
 +    assert_eq!(engine_decimal(0.), b"0.0");
 +}
 +
++/// Keep the original font axes, shaping features and every unchanged style field.
 +fn style_changes(
 +    bytes: &[u8],
 +    at: usize,
