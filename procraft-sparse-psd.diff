@@ -2088,10 +2088,10 @@ index 1e26bae..d462a94 100644
          let root = std::env::temp_dir().join(format!("procraft-package-preview-{}", std::process::id()));
 diff --git a/crates/core/src/project/preserved_psd.rs b/crates/core/src/project/preserved_psd.rs
 new file mode 100644
-index 0000000..d55bde4
+index 0000000..a14fc51
 --- /dev/null
 +++ b/crates/core/src/project/preserved_psd.rs
-@@ -0,0 +1,309 @@
+@@ -0,0 +1,337 @@
 +use super::*;
 +use procraft_engine::psd::{FileSource, PsdArtwork, Source, preserve};
 +use std::collections::{BTreeMap, BTreeSet};
@@ -2265,6 +2265,34 @@ index 0000000..d55bde4
 +        })
 +}
 +
++/// Opening a layer with no imported paint can create the gallery's one-clear-pixel
++/// PNG. Its Photoshop pixels still live in the source, including any off-canvas ones.
++fn empty_gallery_placeholder(path: &Path) -> Result<bool, MobileError> {
++    let input = fs::File::open(path).map_err(problem)?;
++    let mut png = png::Decoder::new(BufReader::new(input)).read_info().map_err(problem)?;
++    let info = png.info();
++    if (info.width, info.height) != (1, 1)
++        || info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
++        return Ok(false);
++    }
++    let mut pixel = [0; 4];
++    png.next_frame(&mut pixel).map_err(problem)?;
++    Ok(pixel == [0; 4])
++}
++
++#[cfg(test)]
++#[test]
++fn only_a_single_clear_gallery_pixel_is_a_placeholder() {
++    let file = std::env::temp_dir().join(format!("procraft-empty-placeholder-{}.png", std::process::id()));
++    for (rgba, expected) in [([0, 0, 0, 0], true), ([0, 0, 0, 1], false), ([1, 0, 0, 0], false)] {
++        write_png(&file, 1, 1, &rgba, &[]).unwrap();
++        assert_eq!(empty_gallery_placeholder(&file).unwrap(), expected);
++    }
++    write_png(&file, 2, 1, &[0; 8], &[]).unwrap();
++    assert!(!empty_gallery_placeholder(&file).unwrap());
++    fs::remove_file(file).unwrap();
++}
++
 +impl CanvasSession {
 +    /// Compare the two states on the same painted textures, so toggling a clipping base or
 +    /// an entire group also accounts for the layers depending on it. Keep unmodified inks.
@@ -2364,7 +2392,7 @@ index 0000000..d55bde4
 +                let different = if original.present.contains(&id) {
 +                    !same_file_bytes(&base.join(format!("{id}.png")), &file).map_err(problem)?
 +                } else {
-+                    file.try_exists().map_err(problem)?
++                    file.try_exists().map_err(problem)? && !empty_gallery_placeholder(&file)?
 +                };
 +                if different && !record.is_some_and(|n|derived.contains_key(&n)) && !(before.shape.is_some() && after.shape.is_some()) {
 +                    let index = record.ok_or_else(|| problem("修改的蒙版或特殊图层暂不支持保真回写。"))?;
